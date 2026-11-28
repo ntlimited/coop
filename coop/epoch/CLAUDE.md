@@ -43,7 +43,23 @@ concrete type and frees it however it was allocated (slab return, delete, etc.).
 
 Entries are appended to a FIFO tail and consumed from the head. Because retirement always
 stamps the current epoch, the queue is monotonically ordered by `m_retiredAt`. `Reclaim`
-stops at the first entry that is still protected — no full scan needed.
+scans the eligible prefix and stops at the first entry that is still protected.
+
+Before invoking any reclaim callback, `Reclaim` detaches that entire prefix and subtracts
+its size from the live queue's `PendingCount()`. The call owns this fixed batch even if a
+callback yields or reenters `Reclaim`. Newly retired entries stay in the live queue for a
+later call with a fresh boundary; a boundary computed before yielding cannot authorize
+reclamation of those new entries. Nested calls may reclaim the live queue but cannot take
+entries already admitted by an outer call. `PendingCount()` excludes detached batches,
+including callbacks that have not yet run.
+
+The callback loop saves each entry's successor before invocation because the callback may
+free or retire that entry again. If a callback throws, its entry remains consumed; the
+uninvoked suffix is prepended to the current live queue and restored to `PendingCount()`
+before the exception propagates. Its older retirement epochs precede entries retired while
+callbacks yielded or reentered the manager. Prefix admission and callback execution are two
+O(batch) passes with no additional allocation or manager state. Retirement observers remain
+attached to the live queue and receive every new `Retire` notification while a batch is active.
 
 Reclamation condition: `entry->m_retiredAt < SafeEpoch()`. Strict less-than means an entry
 retired at epoch E is not freed while any context is pinned at epoch E — it may still be

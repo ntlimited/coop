@@ -214,19 +214,23 @@ struct Manager
     //
     Epoch SafeEpoch();
 
-    // Reclaim all retired entries with retiredAt < SafeEpoch(). Returns the number
-    // of entries reclaimed. This is O(reclaimed) — the retire list is ordered by epoch,
-    // so we stop at the first entry that's still protected.
+    // Reclaim the queued prefix with retiredAt < SafeEpoch() at admission. The prefix
+    // is detached before callbacks run; entries retired by yielding or reentrant callbacks
+    // stay on the live queue for another call. Returns the number of entries reclaimed.
+    // This is O(reclaimed): the retire list is ordered by epoch.
     //
     size_t Reclaim();
 
-    // Reclaim all retired entries with retiredAt < the given boundary epoch. Used by
-    // externally managed cooperators where the boundary is computed externally rather than
-    // via SafeEpoch().
+    // Reclaim the queued prefix with retiredAt < boundary at admission, with the same
+    // frozen-batch contract as Reclaim(). Used when the boundary is computed externally
+    // rather than via SafeEpoch(). A nested call sees only the live queue. If a callback
+    // throws, its entry stays consumed and the uninvoked suffix returns to the live queue
+    // ahead of newer retirements before the exception propagates.
     //
     size_t Reclaim(Epoch boundary);
 
-    // Number of entries awaiting reclamation.
+    // Number of entries on the live retire queue. Excludes detached batches, including
+    // entries whose callbacks have not run yet.
     //
     size_t PendingCount() const { return m_retireCount; }
 

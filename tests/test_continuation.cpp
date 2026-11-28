@@ -1,4 +1,5 @@
 #include <memory>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -9,6 +10,9 @@
 #include "test_helpers.h"
 
 using namespace coop;
+
+static_assert(noexcept(std::declval<Continuation&>().Run()),
+              "continuations must enforce the nonthrowing invocation contract");
 
 // A continuation registered on a held coordinator fires (as a function call) when the
 // coordinator is released, and Await() returns its result.

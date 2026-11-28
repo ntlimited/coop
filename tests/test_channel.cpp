@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <memory>
+#include <stdexcept>
 #include <thread>
+#include <unistd.h>
 
 #include "coop/chan/channel.h"
 #include "coop/chan/select.h"
@@ -1978,6 +1980,169 @@ struct SubMsg
 };
 
 } // namespace
+
+
+namespace
+{
+
+void CheckSubscriptionFailureKeepsTail(bool courtesy)
+{
+    alarm(5);
+    test::RunInCooperator([&](coop::Context* ctx)
+    {
+        coop::chan::FixedChannel<std::unique_ptr<int>, 3> channel(ctx);
+        auto fill = [&]
+        {
+            for (int i = 0; i < 3; ++i)
+                EXPECT_TRUE(channel.TrySend(std::make_unique<int>(i)));
+        };
+        if (courtesy) fill();
+        int calls = 0;
+        auto subscription = coop::chan::Subscribe(ctx,
+            coop::chan::Drain<std::unique_ptr<int>>(channel, [&](std::unique_ptr<int>&& value)
+            {
+                EXPECT_EQ(*value, calls++);
+                if (*value == 1)
+                {
+                    EXPECT_TRUE(channel.TrySend(std::make_unique<int>(3)));
+                    throw std::runtime_error("subscription handler failed");
+                }
+            }));
+        if (!courtesy)
+        {
+            fill();
+            ctx->GetCooperator()->DrainContinuations();
+        }
+        subscription.Wait();
+        EXPECT_EQ(calls, 2);
+        std::unique_ptr<int> value;
+        ASSERT_TRUE(channel.TryRecv(value));
+        EXPECT_EQ(*value, 2);
+        ASSERT_TRUE(channel.TryRecv(value));
+        EXPECT_EQ(*value, 3);
+        EXPECT_FALSE(channel.TryRecv(value));
+        channel.Shutdown();
+    });
+    _exit(::testing::Test::HasFailure() ? 1 : 0);
+}
+
+} // namespace
+
+TEST(RuntimeExceptionDeathTest, SubscriptionFailureKeepsUndispatchedTail)
+{
+    EXPECT_EXIT(CheckSubscriptionFailureKeepsTail(false), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, SubscriptionCourtesyFailureKeepsUndispatchedTail)
+{
+    EXPECT_EXIT(CheckSubscriptionFailureKeepsTail(true), testing::ExitedWithCode(0), "");
+}
+
+TEST(ChannelTest, SubscribeSelectedControlHandlerKeepsTailOnStop)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::chan::FixedChannel<int, 3> channel(ctx);
+        struct Handler
+        {
+            int& calls;
+            void operator()(int&&) noexcept { ADD_FAILURE(); }
+            void operator()(int&&, coop::chan::Control& control) noexcept
+            {
+                ++calls;
+                control.Stop();
+            }
+        };
+        int calls = 0;
+        auto subscription = coop::chan::Subscribe(ctx,
+            coop::chan::Drain<int>(channel, Handler{calls}));
+        for (int i = 0; i < 3; ++i) EXPECT_TRUE(channel.TrySend(i));
+        ctx->GetCooperator()->DrainContinuations();
+        subscription.Wait();
+        EXPECT_EQ(calls, 1);
+        int value = -1;
+        ASSERT_TRUE(channel.TryRecv(value));
+        EXPECT_EQ(value, 1);
+        ASSERT_TRUE(channel.TryRecv(value));
+        EXPECT_EQ(value, 2);
+        EXPECT_FALSE(channel.TryRecv(value));
+        channel.Shutdown();
+    });
+}
+
+TEST(ChannelTest, SubscribeNoexceptHandlerDrainsMultipleBatches)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::chan::FixedChannel<int, 40> channel(ctx);
+        int calls = 0;
+        auto subscription = coop::chan::Subscribe(ctx,
+            coop::chan::Drain<int>(channel, [&](int&& value) noexcept
+            {
+                EXPECT_EQ(value, calls++);
+            }));
+        for (int i = 0; i < 35; ++i) EXPECT_TRUE(channel.TrySend(i));
+        ctx->GetCooperator()->DrainContinuations();
+        EXPECT_EQ(calls, 35);
+        EXPECT_TRUE(channel.IsEmpty());
+        channel.Shutdown();
+        subscription.Wait();
+    });
+}
+
+TEST(RuntimeExceptionDeathTest, SubscriptionFailureRetiresQueuedSibling)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        bool joined = false;
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            coop::chan::FixedChannel<SubMsg, 4> first(ctx);
+            coop::chan::FixedChannel<SubMsg, 4> second(ctx);
+            int siblingCalls = 0;
+            auto subscription = coop::chan::Subscribe(
+                ctx,
+                coop::chan::Drain<SubMsg>(first,
+                    [](SubMsg&&) { throw std::runtime_error("subscription handler failed"); }),
+                coop::chan::Drain<SubMsg>(second, [&](SubMsg&&) { ++siblingCalls; }));
+            EXPECT_TRUE(first.TrySend(SubMsg{0, 0}));
+            EXPECT_TRUE(second.TrySend(SubMsg{1, 0}));
+            ctx->GetCooperator()->DrainContinuations();
+            subscription.Wait();
+            joined = true;
+            EXPECT_EQ(siblingCalls, 0);
+            first.Shutdown();
+            second.Shutdown();
+        });
+        _exit(joined && !::testing::Test::HasFailure() ? 0 : 1);
+    }()), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, SubscriptionCourtesyFailureRetiresEarlierArm)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        bool joined = false;
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            coop::chan::FixedChannel<SubMsg, 4> first(ctx);
+            coop::chan::FixedChannel<SubMsg, 4> second(ctx);
+            EXPECT_TRUE(second.TrySend(SubMsg{1, 0}));
+            auto subscription = coop::chan::Subscribe(
+                ctx,
+                coop::chan::Drain<SubMsg>(first, [](SubMsg&&) {}),
+                coop::chan::Drain<SubMsg>(second,
+                    [](SubMsg&&) { throw std::runtime_error("courtesy handler failed"); }));
+            subscription.Wait();
+            joined = true;
+            first.Shutdown();
+            second.Shutdown();
+        });
+        _exit(joined && !::testing::Test::HasFailure() ? 0 : 1);
+    }()), testing::ExitedWithCode(0), "");
+}
 
 // Every item from both channels reaches its handler exactly once and in per-channel order, with no
 // parked consumer context: the handlers are continuations fired from the scheduler loop's drain.

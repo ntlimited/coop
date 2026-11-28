@@ -1,9 +1,12 @@
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <optional>
+#include <stdexcept>
 #include <cstdlib>
 #include <new>
 #include <thread>
+#include <utility>
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -127,6 +130,8 @@ struct CooperateSubmissionTestAccess
     static bool Waiting(CooperateSubmission& submission)
     { return submission.m_waiting.load(std::memory_order_acquire); }
     static void DrainRemaining(Cooperator& target) { target.DrainRemainingSubmissions(); }
+    static bool HasSubmissions(Cooperator& target)
+    { return target.m_hasSubmissions.load(std::memory_order_acquire); }
     struct CompletionProbe : SubmissionEntry
     {
         CooperateSubmission* submission;
@@ -1133,4 +1138,315 @@ TEST(CooperateDeathTest, OwnedConcurrentWaitersTerminateInEveryBuild)
             submission.Wait(ctx);
         });
     }, "permits one cooperative waiter");
+}
+
+TEST(CooperateSubmissionDeathTest, ThrowingBodyRetiresWithFailure)
+{
+    EXPECT_EXIT(
+    {
+        alarm(5);
+        bool retired = false;
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            struct Work
+            {
+                bool bodyRan = false;
+                bool childCleaned = false;
+                bool callbackRan = false;
+            } work;
+            coop::CooperateSubmission submission(
+                [](coop::Context* body, void* opaque)
+                {
+                    auto* work = static_cast<Work*>(opaque);
+                    work->bodyRan = true;
+                    EXPECT_TRUE(body->GetCooperator()->Spawn([work](coop::Context* child)
+                    {
+                        child->GetKilledSignal()->Wait(child);
+                        work->childCleaned = true;
+                    }));
+                    throw std::runtime_error("submission failed");
+                }, &work,
+                [](void* opaque, coop::CooperateSubmission::Status status)
+                {
+                    auto* work = static_cast<Work*>(opaque);
+                    EXPECT_TRUE(work->childCleaned);
+                    EXPECT_EQ(status, coop::CooperateSubmission::Status::Failed);
+                    work->callbackRan = true;
+                });
+            if (!ctx->GetCooperator()->Cooperate(submission)) _exit(2);
+            auto result = submission.Wait(ctx);
+            retired = submission.IsRetired()
+                && result == coop::CooperateSubmission::Status::Failed
+                && work.bodyRan && work.childCleaned && work.callbackRan;
+        });
+        _exit(retired ? 0 : 1);
+    }, testing::ExitedWithCode(0), "");
+}
+
+
+namespace
+{
+
+void CheckSubmittedChildLifetime(bool synchronous, bool throwing)
+{
+    alarm(5);
+    struct State
+    {
+        std::atomic<bool> childCleaned{false};
+        std::atomic<bool> grandchildCleaned{false};
+        std::atomic<bool> destroyed{false};
+        std::atomic<bool> destructionJoinedChildren{false};
+        std::binary_semaphore destructionComplete{0};
+    } state;
+    struct Lifetime
+    {
+        State& state;
+        ~Lifetime()
+        {
+            state.destructionJoinedChildren.store(
+                state.childCleaned.load() && state.grandchildCleaned.load());
+            state.destroyed.store(true);
+            state.destructionComplete.release();
+        }
+    };
+    coop::Cooperator target;
+    {
+        coop::Thread thread(&target);
+        auto body = [&, lifetime = std::make_unique<Lifetime>(state)](coop::Context* ctx)
+        {
+            EXPECT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* child)
+            {
+                EXPECT_TRUE(child->GetCooperator()->Spawn([&](coop::Context* grandchild)
+                {
+                    grandchild->GetKilledSignal()->Wait(grandchild);
+                    grandchild->Yield(true);
+                    EXPECT_FALSE(state.destroyed.load());
+                    state.grandchildCleaned.store(true);
+                }));
+                child->GetKilledSignal()->Wait(child);
+                EXPECT_FALSE(state.destroyed.load());
+                state.childCleaned.store(true);
+            }));
+            if (throwing) throw std::runtime_error("submitted body failed");
+        };
+        if (synchronous)
+        {
+            EXPECT_EQ(target.SubmitSync(std::move(body)), !throwing);
+            EXPECT_TRUE(state.childCleaned.load());
+            EXPECT_TRUE(state.grandchildCleaned.load());
+            EXPECT_TRUE(state.destroyed.load());
+        }
+        else
+        {
+            EXPECT_TRUE(target.Submit(std::move(body)));
+            state.destructionComplete.acquire();
+        }
+        EXPECT_TRUE(state.destructionJoinedChildren.load());
+        EXPECT_TRUE(target.SubmitSync([](coop::Context*) {}));
+        target.Shutdown();
+    }
+    _exit(::testing::Test::HasFailure() ? 1 : 0);
+}
+
+} // namespace
+
+TEST(RuntimeExceptionDeathTest, SubmitSyncFailureJoinsChildrenBeforeCallableAndCaller)
+{
+    EXPECT_EXIT(CheckSubmittedChildLifetime(true, true), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, SubmitSyncSuccessJoinsChildrenBeforeCallableAndCaller)
+{
+    EXPECT_EXIT(CheckSubmittedChildLifetime(true, false), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, AsyncSubmitFailureJoinsChildrenBeforeCallableDestruction)
+{
+    EXPECT_EXIT(CheckSubmittedChildLifetime(false, true), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, AsyncSubmitSuccessJoinsChildrenBeforeCallableDestruction)
+{
+    EXPECT_EXIT(CheckSubmittedChildLifetime(false, false), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, SubmitSyncFailureReleasesCallableAndCaller)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        std::atomic<int> destroyed{0};
+        struct Lifetime
+        {
+            std::atomic<int>& destroyed;
+            ~Lifetime() { ++destroyed; }
+        };
+        coop::Cooperator target;
+        {
+            coop::Thread thread(&target);
+            bool const completed = target.SubmitSync(
+                [lifetime = std::make_unique<Lifetime>(destroyed)](coop::Context*)
+                { throw std::runtime_error("synchronous submission failed"); });
+            EXPECT_FALSE(completed);
+            EXPECT_EQ(destroyed.load(), 1);
+            EXPECT_TRUE(target.SubmitSync([](coop::Context*) {}));
+            target.Shutdown();
+        }
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }()), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, AsyncSubmissionFailureReleasesCallable)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        std::atomic<int> destroyed{0};
+        struct Lifetime
+        {
+            std::atomic<int>& destroyed;
+            ~Lifetime() { ++destroyed; }
+        };
+        coop::Cooperator target;
+        {
+            coop::Thread thread(&target);
+            EXPECT_TRUE(target.Submit(
+                [lifetime = std::make_unique<Lifetime>(destroyed)](coop::Context*)
+                { throw std::runtime_error("asynchronous submission failed"); }));
+            EXPECT_TRUE(target.SubmitSync([](coop::Context*) {}));
+            EXPECT_EQ(destroyed.load(), 1);
+            target.Shutdown();
+        }
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }()), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, LegacyCooperateFailureReleasesCallable)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        std::atomic<int> destroyed{0};
+        struct Lifetime
+        {
+            std::atomic<int>& destroyed;
+            ~Lifetime() { ++destroyed; }
+        };
+        coop::Cooperator target;
+        {
+            coop::Thread thread(&target);
+            test::RunInCooperator([&](coop::Context* ctx)
+            {
+                coop::CooperateHandle handle(ctx);
+                EXPECT_TRUE(target.Cooperate(
+                    [lifetime = std::make_unique<Lifetime>(destroyed)](coop::Context*)
+                    { throw std::runtime_error("cooperative submission failed"); }, &handle));
+                handle.m_completion.Wait(ctx);
+                EXPECT_TRUE(handle.m_spawnOk);
+                EXPECT_EQ(destroyed.load(), 1);
+            });
+            target.Shutdown();
+        }
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }()), testing::ExitedWithCode(0), "");
+}
+
+namespace
+{
+
+struct FinalDrainState
+{
+    std::binary_semaphore destructorEntered{0};
+    std::binary_semaphore finishDestructor{0};
+    std::binary_semaphore callerReturned{0};
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> bodyRan{false};
+};
+
+struct FinalDrainCallable
+{
+    FinalDrainState* state;
+    explicit FinalDrainCallable(FinalDrainState* s) : state(s) {}
+    FinalDrainCallable(FinalDrainCallable&& other)
+    : state(std::exchange(other.state, nullptr)) {}
+    ~FinalDrainCallable()
+    {
+        if (!state) return;
+        state->destructorEntered.release();
+        state->finishDestructor.acquire();
+        state->destroyed.store(true, std::memory_order_release);
+    }
+    void operator()(coop::Context*) { state->bodyRan.store(true); }
+};
+
+void CheckFinalDrainReply(bool cooperate)
+{
+    alarm(8);
+    FinalDrainState state;
+    coop::Cooperator target;
+    bool result = true;
+    bool callerSawDestruction = false;
+    std::thread caller([&]
+    {
+        auto observe = [&]
+        {
+            callerSawDestruction = state.destroyed.load(std::memory_order_acquire);
+            state.callerReturned.release();
+        };
+        if (cooperate)
+        {
+            test::RunInCooperator([&](coop::Context* ctx)
+            {
+                coop::CooperateHandle handle(ctx);
+                EXPECT_TRUE(target.Cooperate(FinalDrainCallable(&state), &handle));
+                result = handle.Wait(ctx);
+                observe();
+            });
+        }
+        else
+        {
+            result = target.SubmitSync(FinalDrainCallable(&state));
+            observe();
+        }
+    });
+
+    // Keep the unlaunched target alive while its accepted caller waits. Select its final-drain
+    // path directly so shutdown cannot race ordinary execution of the queued body.
+    auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!coop::CooperateSubmissionTestAccess::HasSubmissions(target)
+           && std::chrono::steady_clock::now() < until)
+        std::this_thread::yield();
+    if (!coop::CooperateSubmissionTestAccess::HasSubmissions(target)) _exit(2);
+    target.Shutdown();
+    std::thread drainer([&] { coop::CooperateSubmissionTestAccess::DrainRemaining(target); });
+    if (!state.destructorEntered.try_acquire_for(std::chrono::seconds(2))) _exit(3);
+
+    // A held destructor makes early completion observable without freeing borrowed test state.
+    // Release it on either result so the regression fails without leaving blocked threads behind.
+    bool const returnedEarly = state.callerReturned.try_acquire_for(std::chrono::seconds(1));
+    state.finishDestructor.release();
+    drainer.join();
+    caller.join();
+    EXPECT_FALSE(returnedEarly);
+    EXPECT_FALSE(result);
+    EXPECT_FALSE(state.bodyRan.load());
+    EXPECT_TRUE(callerSawDestruction);
+}
+
+} // namespace
+
+TEST(CooperateDeathTest, FinalDrainDestroysCallableBeforeSubmitSyncReply)
+{
+    EXPECT_EXIT({
+        CheckFinalDrainReply(false);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, testing::ExitedWithCode(0), "");
+}
+
+TEST(CooperateDeathTest, FinalDrainDestroysCallableBeforeLegacyCooperateReply)
+{
+    EXPECT_EXIT({
+        CheckFinalDrainReply(true);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, testing::ExitedWithCode(0), "");
 }

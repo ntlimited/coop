@@ -8,6 +8,7 @@
 #include "coop/context.h"
 #include "coop/coordinate_with.h"
 #include "coop/coordinator.h"
+#include "coop/detail/exception.h"
 #include "coop/time/sleep.h"
 
 namespace coop
@@ -74,7 +75,14 @@ void Grid::StealerLoop(Context* ctx, int shard)
         //
         if (Erg* e = m_shards.Pull(shard, true /* oldestFirst */))
         {
-            RunErg(e);                                       // run-to-completion on this stealer
+            try
+            {
+                RunErg(e);                                   // run-to-completion on this stealer
+            }
+            catch (...)
+            {
+                ::coop::detail::ReportUnhandledException("grid work item");
+            }
             m_pulls.fetch_add(1, std::memory_order_relaxed);
             interval = m_recheckMin;                         // work found: snap back to aggressive
             idleRun = 0;

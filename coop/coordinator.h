@@ -18,10 +18,14 @@ struct Signal;
 // wait on a Coordinator in place of a blocked Context. When the coordinator is Released, Run executes
 // as a function call (no context switch) on the releasing cooperator. Continuations are
 // single-cooperator -- registered, fired, and cancelled on one cooperator, never migrating -- which
-// is what keeps them atomic-free. See continuation.h for the lambda helper.
+// is what keeps them atomic-free. Run must not throw or suspend: implementations must declare
+// their override noexcept and keep every callback/result construction within that contract.
+// Escaping an exception terminates the process; scheduler invocation does not catch it.
+// See continuation.h for the lambda helpers.
 //
 struct Continuation : Thunk
 {
+    virtual void Run() noexcept override = 0;
 };
 
 // Coordinated is the link between a waiter and the Coordinator it is waiting on. Each instance

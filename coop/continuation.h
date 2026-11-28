@@ -70,6 +70,7 @@ struct CompletionLatch
 // Lifecycle: fired ⇒ result discarded on destruction; unfired ⇒ cancelled (unhooked) on
 // destruction. Await() blocks the calling context until it fires and returns the result; Cancel()
 // detaches it early. There is no kill special-casing — a kill-aware caller cancels if it cares.
+// The callable and stored-result construction must not throw: Run is a noexcept boundary.
 //
 template<typename Fn>
 struct ContinuationImpl final : Continuation
@@ -105,7 +106,7 @@ struct ContinuationImpl final : Continuation
         Cancel();
     }
 
-    void Run() final
+    void Run() noexcept final
     {
         // Runs from the cooperator loop's continuation drain — there is no current context, so
         // m_coord (the coordinator this fired on) is passed to fn, and the latch wake is
@@ -175,6 +176,7 @@ auto Coordinator::Continue(Fn&& fn)
 // no parked context awaiting it — the high-fan-out win. Registered on a coordinator at creation,
 // it fires once from the loop drain, runs fn to completion, and frees itself. fn is terminal
 // (no result is collected); to continue a pipeline it registers the next detached continuation.
+// The callable must not throw: Run is a noexcept boundary, not an exception-recovery surface.
 //
 // Lifetime is owner-managed, exactly like a blocked context: whoever registers it must guarantee
 // it fires or is cancelled before the coordinator dies (for IO, the Handle does this). This first
@@ -219,7 +221,7 @@ struct DetachedContinuationImpl final : Continuation
         CoordinatorExtension().AddAsBlocked(coord, &m_coordinated);
     }
 
-    void Run() final
+    void Run() noexcept final
     {
         m_fn(m_coord);
         delete this;            // self-free once fired (its node was already popped by the drain)

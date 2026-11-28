@@ -4,7 +4,9 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -21,6 +23,65 @@
 
 using namespace coop;
 using Clock = std::chrono::steady_clock;
+
+namespace
+{
+struct ThrowingErg : work::Erg
+{
+    std::atomic<int>& destroyed;
+    explicit ThrowingErg(std::atomic<int>& count) : destroyed(count) {}
+    ~ThrowingErg() override { ++destroyed; }
+    void Run() override { throw std::runtime_error("erg failed"); }
+};
+}
+
+TEST(RuntimeExceptionTest, RunErgFailureReleasesOnlyOwnedStorage)
+{
+    std::atomic<int> destroyed{0};
+    EXPECT_THROW(work::RunErg(new ThrowingErg(destroyed)), std::runtime_error);
+    EXPECT_EQ(destroyed.load(), 1);
+    {
+        ThrowingErg borrowed(destroyed);
+        borrowed.m_stealerOwned = false;
+        EXPECT_THROW(work::RunErg(&borrowed), std::runtime_error);
+        EXPECT_EQ(destroyed.load(), 1);
+    }
+    EXPECT_EQ(destroyed.load(), 2);
+}
+
+TEST(RuntimeExceptionDeathTest, GridFailureReleasesErgAndKeepsStealerRunning)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        std::atomic<int> destroyed{0};
+        std::atomic<bool> laterRan{false};
+        work::Grid grid;
+        grid.Init(1);
+        Cooperator target;
+        {
+            Thread thread(&target);
+            grid.Join(&target);
+            EXPECT_TRUE(target.SubmitSync([&](Context*)
+            {
+                auto* failed = new ThrowingErg(destroyed);
+                if (!Shed(failed))
+                {
+                    delete failed;
+                    ADD_FAILURE() << "grid rejected the first item";
+                }
+                Shed([&] { laterRan.store(true, std::memory_order_release); });
+            }));
+            auto const until = Clock::now() + std::chrono::seconds(2);
+            while (!laterRan.load(std::memory_order_acquire) && Clock::now() < until)
+                std::this_thread::yield();
+            EXPECT_TRUE(laterRan.load(std::memory_order_acquire));
+            EXPECT_EQ(destroyed.load(), 1);
+            target.Shutdown();
+        }
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }()), testing::ExitedWithCode(0), "");
+}
 
 static inline uint64_t NowNs()
 {
@@ -48,6 +109,12 @@ TEST(GridTest, ShedBalancesAcrossCooperators)
     work::Grid grid;
     grid.Init(M);
     for (int m = 0; m < M; m++) grid.Join(coops[m]);
+
+    // Join posts setup asynchronously. Let every owner start its stealer before the finite
+    // burst, so inherited affinity and thread startup order cannot hide work from its peers.
+    //
+    for (int m = 0; m < M; m++)
+        EXPECT_TRUE(coops[m]->SubmitSync([](Context*) {}));
 
     std::atomic<int> remaining{N};
     std::vector<std::atomic<int>> ranOn(M);

@@ -63,7 +63,17 @@ inline void RunErg(Erg* e)
     // peer during Run(). The retiring invocation must not access caller-owned e afterward.
     //
     const bool owned = e->m_stealerOwned;
-    e->Run();
+    // Preserve synchronous exception delivery while retiring owned storage. Grid stealers catch
+    // this boundary to keep consuming work; an inline caller may catch the exception itself.
+    try
+    {
+        e->Run();
+    }
+    catch (...)
+    {
+        if (owned) delete e;
+        throw;
+    }
     if (owned)
     {
         delete e;

@@ -3,6 +3,7 @@
 #include "coop/cooperator.h"
 #include "coop/context.h"
 #include "coop/detail/memory_order.h"
+#include "coop/detail/exception.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -106,11 +107,21 @@ void CooperateSubmission::Run(Context* ctx)
     if (!invoke)
         return;
 
-    m_body(ctx, m_state);
+    Status result;
+    try
+    {
+        m_body(ctx, m_state);
+        result = ctx->IsKilled() ? Status::Killed : Status::Completed;
+    }
+    catch (...)
+    {
+        result = Status::Failed;
+        detail::ReportUnhandledException("caller-owned submission");
+        ctx->KillSelf(KillCause::Exception);
+    }
     // Only the owner can deliver this context's kill. Capture it immediately at body
     // return: a remote cancellation request still queued at that point is not an outcome.
     // Freeze before joining children, whose teardown may yield and receive a later kill.
-    Status const result = ctx->IsKilled() ? Status::Killed : Status::Completed;
     {
         std::lock_guard<std::mutex> lock(m_lock);
         m_result = result;

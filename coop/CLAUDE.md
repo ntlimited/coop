@@ -189,8 +189,9 @@ parental cancellation and joining; its caller must provide the independent lifet
 
 This boundary does not preserve task locals, callable captures, Launchable members, or ContextVars:
 their cleanup runs before `~Context()`. Drain children explicitly before destroying any such state
-they borrow. A cleared Handle, `SubmitSync` return, or `Group::Wait()` return is also not a
-transitive Context join; these report their respective earlier task-completion boundaries.
+they borrow. A cleared Handle or `Group::Wait()` return is also not a transitive Context join; these
+report their respective earlier task-completion boundaries. `SubmitSync` joins attached child
+subtrees before callable destruction and return, but its own ContextVars and Context retire later.
 
 `Context::JoinChildren(KillCause cancel = KillCause::None)` exposes this retirement boundary
 before borrowed state unwinds. By default it only joins; an explicit cause first cancels attached
@@ -206,6 +207,39 @@ full).
 destructors run via `m_cleanup` (a typed destructor trampoline set by `Launch<T>`) after
 `m_entry` returns but before `~Context()`. This allows Launchable members (Descriptor,
 PlaintextStream, etc.) to use RAII normally — their destructors may do cooperative IO.
+
+## Exception boundaries
+
+An exception escaping a context body stops at `CoopContextEntry`: the runtime diagnoses it,
+requests `KillCause::Exception` for that context tree and runs ordinary callable, ContextVar,
+child and stack retirement. An earlier kill cause remains authoritative. Body-local state has
+already unwound; callers must still join children before destroying any state those children borrow.
+User destructors, kill hooks and completion callbacks must not throw.
+
+Caller-owned submissions freeze `Status::Failed` when their body throws and join attached children
+before publishing retirement. Legacy heap submissions cancel and join attached children on either
+exit path before destroying their callable; `SubmitSync` publishes false on failure after that
+destruction. Asynchronous and legacy Cooperate admission results retain their existing meaning and
+do not become body-success results.
+
+`Spawn`/`Launch` construction runs synchronously before context entry. A throwing callable,
+Launchable or ContextVar constructor rolls back completed ContextVars, the handle, parent-child
+registration and stack allocation, then rethrows to the caller. A submitted context that cannot be
+constructed follows its existing spawn-failure notification path.
+
+Continuations are nonthrowing: `Continuation::Run` and every override are `noexcept`. The frame
+and detached helpers require their callable and result construction to honor that boundary; the
+scheduler does not catch continuation failures or retain an exception for Await. A contract
+violation terminates. Construction before a continuation is registered remains ordinary caller code.
+
+Subscription message handlers have their own failure boundary: they diagnose failure and retire
+all arms, through the same helper for ordinary and initial buffered delivery. Undispatched items
+remain in the channels. Handlers that can throw or take Control consume one item at a time;
+nonthrowing value-only handlers retain batched delivery. Their continuation adapter stays
+nonthrowing. Grid stealers diagnose failed Ergs, free stealer-owned storage and keep
+consuming work; direct `RunErg` calls clean up owned storage and rethrow. Message-type construction
+and assignment retain their existing channel contracts; these boundaries do not provide
+transactional rollback for arbitrary user operations.
 
 ## Placement storage alignment
 

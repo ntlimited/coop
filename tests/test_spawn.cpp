@@ -1,10 +1,13 @@
 #include <atomic>
 #include <thread>
+#include <stdexcept>
+#include <unistd.h>
 
 #include <gtest/gtest.h>
 
 #include "coop/cooperator.h"
 #include "coop/context.h"
+#include "coop/context_var.h"
 #include "coop/coordinate_with.h"
 #include "coop/coordinator.h"
 #include "coop/launchable.h"
@@ -923,4 +926,151 @@ TEST(SpawnTest, JoinChildrenObservesParentDeadlineThenDrains)
         EXPECT_TRUE(ctx->IsKilled());
         EXPECT_EQ(ctx->WhyKilled(), coop::KillCause::Deadline);
     });
+}
+
+// A fiber boundary has no C++ caller to unwind into. Cleanup must still retire its stack.
+//
+TEST(SpawnTest, ThrowingBodyRunsCleanupAndLeavesOwnerUsable)
+{
+    EXPECT_EXIT(
+    {
+        bool cleaned = false;
+        bool killed = false;
+        test::RunInCooperator([&](coop::Context* parent)
+        {
+            struct Task : coop::Launchable
+            {
+                bool& cleaned;
+                bool& killed;
+                Task(coop::Context* ctx, bool& c, bool& k)
+                : coop::Launchable(ctx), cleaned(c), killed(k) {}
+                void Launch() override { throw std::runtime_error("body failed"); }
+                ~Task() override
+                {
+                    cleaned = true;
+                    killed = coop::Self()->IsKilled();
+                }
+            };
+            parent->GetCooperator()->Launch<Task>(cleaned, killed);
+            parent->JoinChildren();
+        });
+        _exit(cleaned && killed ? 0 : 1);
+    }, testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, SpawnConstructorFailureRollsBackRegistration)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        test::RunInCooperator([](coop::Context* ctx)
+        {
+            struct Callable
+            {
+                Callable() = default;
+                Callable(Callable&&) { throw std::runtime_error("callable move failed"); }
+                void operator()(coop::Context*) {}
+            };
+            auto* owner = ctx->GetCooperator();
+            size_t const contexts = owner->ContextsCount();
+            coop::Context::Handle handle;
+            EXPECT_THROW(owner->Spawn(Callable{}, &handle), std::runtime_error);
+            EXPECT_FALSE(handle);
+            EXPECT_TRUE(ctx->m_children.IsEmpty());
+            EXPECT_EQ(owner->ContextsCount(), contexts);
+            bool ran = false;
+            EXPECT_TRUE(owner->Spawn([&](coop::Context*) { ran = true; }));
+            EXPECT_TRUE(ran);
+            ctx->JoinChildren();
+        });
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }()), testing::ExitedWithCode(0), "");
+}
+
+TEST(RuntimeExceptionDeathTest, LaunchConstructorFailureRollsBackRegistration)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        test::RunInCooperator([](coop::Context* ctx)
+        {
+            struct Task : coop::Launchable
+            {
+                explicit Task(coop::Context* ctx) : coop::Launchable(ctx)
+                { throw std::runtime_error("launchable construction failed"); }
+                void Launch() override {}
+            };
+            auto* owner = ctx->GetCooperator();
+            size_t const contexts = owner->ContextsCount();
+            coop::Context::Handle handle;
+            EXPECT_THROW(owner->Launch<Task>(coop::s_defaultConfiguration, &handle),
+                         std::runtime_error);
+            EXPECT_FALSE(handle);
+            EXPECT_TRUE(ctx->m_children.IsEmpty());
+            EXPECT_EQ(owner->ContextsCount(), contexts);
+            bool ran = false;
+            EXPECT_TRUE(owner->Spawn([&](coop::Context*) { ran = true; }));
+            EXPECT_TRUE(ran);
+            ctx->JoinChildren();
+        });
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }()), testing::ExitedWithCode(0), "");
+}
+
+namespace
+{
+std::atomic<bool> failContextVarConstruction{false};
+std::atomic<int> trackedContextVarsConstructed{0};
+std::atomic<int> trackedContextVarsDestroyed{0};
+std::atomic<int> failedContextVarsDestroyed{0};
+
+struct TrackedContextVar
+{
+    bool tracked = failContextVarConstruction.load();
+    TrackedContextVar() { if (tracked) ++trackedContextVarsConstructed; }
+    ~TrackedContextVar() { if (tracked) ++trackedContextVarsDestroyed; }
+};
+
+struct FailingContextVar
+{
+    bool tracked = failContextVarConstruction.load();
+    FailingContextVar()
+    {
+        if (tracked) throw std::runtime_error("context variable failed");
+    }
+    ~FailingContextVar() { if (tracked) ++failedContextVarsDestroyed; }
+};
+
+// Register at static initialization, before the process-wide registry freezes. Fault injection
+// stays inert outside the subprocess and the tracked predecessor records only the failed round.
+coop::ContextVar<TrackedContextVar> trackedContextVar;
+coop::ContextVar<FailingContextVar> failingContextVar;
+}
+
+TEST(RuntimeExceptionDeathTest, ContextVarConstructionRollsBackCompletedSlots)
+{
+    EXPECT_EXIT(([]
+    {
+        alarm(5);
+        test::RunInCooperator([](coop::Context* ctx)
+        {
+            auto* owner = ctx->GetCooperator();
+            size_t const contexts = owner->ContextsCount();
+            coop::Context::Handle handle;
+            failContextVarConstruction.store(true);
+            EXPECT_THROW(owner->Spawn([](coop::Context*) {}, &handle), std::runtime_error);
+            failContextVarConstruction.store(false);
+            EXPECT_EQ(trackedContextVarsConstructed.load(), 1);
+            EXPECT_EQ(trackedContextVarsDestroyed.load(), 1);
+            EXPECT_EQ(failedContextVarsDestroyed.load(), 0);
+            EXPECT_FALSE(handle);
+            EXPECT_TRUE(ctx->m_children.IsEmpty());
+            EXPECT_EQ(owner->ContextsCount(), contexts);
+            bool ran = false;
+            EXPECT_TRUE(owner->Spawn([&](coop::Context*) { ran = true; }));
+            EXPECT_TRUE(ran);
+            ctx->JoinChildren();
+        });
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }()), testing::ExitedWithCode(0), "");
 }

@@ -177,6 +177,7 @@ cc_library(
         "uname",
         "mmap",
         "munmap",
+        "sendfile",
     ]],
     deps = [
         ":test_completion_dispatch",

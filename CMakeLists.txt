@@ -366,7 +366,8 @@ target_link_options(coop_tests PRIVATE -rdynamic
     -Wl,--wrap=_ZnamSt11align_val_tRKSt9nothrow_t
     -Wl,--wrap=uname
     -Wl,--wrap=mmap
-    -Wl,--wrap=munmap)
+    -Wl,--wrap=munmap
+    -Wl,--wrap=sendfile)
 # The introspection fixture asserts that its named caller remains on the blocked stack.
 # noinline alone still permits a tail call, and coop's frame-pointer flags are PRIVATE.
 # Preserve the fixture's frames without changing codegen for the runtime or other tests.

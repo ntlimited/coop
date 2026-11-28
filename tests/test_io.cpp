@@ -1,6 +1,11 @@
 #include <arpa/inet.h>
+#include <algorithm>
+#include <atomic>
 #include <array>
+#include <sys/sendfile.h>
 #include <cerrno>
+#include <csignal>
+#include <pthread.h>
 #include <cstring>
 #include <fcntl.h>
 #include <iterator>
@@ -40,6 +45,54 @@
 #include "coop/time/interval.h"
 
 #include "test_helpers.h"
+
+namespace
+{
+std::atomic<bool> interruptNextSendfile{false};
+std::atomic<int> cancelAfterSendfilePrefix{0};
+std::atomic<size_t> signalAfterSendfilePrefix{0};
+std::atomic<bool> failAfterSendfilePrefix{false};
+std::atomic<bool> failNextSendfile{false};
+std::atomic<off_t> failedSendfileOffset{-1};
+}
+
+extern "C" ssize_t __real_sendfile(int, int, off_t*, size_t);
+extern "C" ssize_t __wrap_sendfile(int out, int in, off_t* offset, size_t count)
+{
+    if (interruptNextSendfile.exchange(false)) { errno = EINTR; return -1; }
+    if (int cancel = cancelAfterSendfilePrefix.exchange(0))
+    {
+        ssize_t result = __real_sendfile(out, in, offset, std::min(size_t{3}, count));
+        if (result > 0)
+        {
+            auto* ctx = coop::Self();
+            if (cancel == 1) ctx->KillSelf(coop::KillCause::Kill);
+            else ctx->SetDeadline(ctx->GetCooperator()->NowUs() - 1);
+        }
+        return result;
+    }
+    if (failNextSendfile.exchange(false))
+    {
+        failedSendfileOffset.store(*offset);
+        pthread_kill(pthread_self(), SIGPIPE);
+        errno = EPIPE;
+        return -1;
+    }
+    if (size_t prefix = signalAfterSendfilePrefix.exchange(0))
+    {
+        // Model a later splice failure after the syscall accepted an earlier chunk.
+        // The prefix is sent through the real syscall and must remain observable.
+        ssize_t result = __real_sendfile(out, in, offset, std::min(prefix, count));
+        if (result > 0)
+        {
+            failNextSendfile.store(failAfterSendfilePrefix.exchange(false));
+            pthread_kill(pthread_self(), SIGPIPE);
+            errno = EPIPE;
+        }
+        return result;
+    }
+    return __real_sendfile(out, in, offset, count);
+}
 
 namespace
 {
@@ -1546,4 +1599,205 @@ TEST(IoTest, ArmedAcceptTeardownClosesQueuedFds)
             close(fd);
         }
     });
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+TEST(IoDeathTest, UntimedSendfileSuppressesDefaultSigpipe)
+{
+    EXPECT_EXIT(
+    {
+        struct sigaction action{};
+        action.sa_handler = SIG_DFL;
+        sigemptyset(&action.sa_mask);
+        sigaction(SIGPIPE, &action, nullptr);
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGPIPE);
+        pthread_sigmask(SIG_UNBLOCK, &signals, nullptr);
+        bool failedSafely = false;
+        test::RunInCooperator([&](coop::Context*)
+        {
+            SocketPair pair;
+            coop::io::Descriptor output(coop::io::borrowed, pair.fds[0]);
+            close(pair.fds[1]);
+            pair.fds[1] = -1;
+            char path[] = "/tmp/coop-sendfile-signal-XXXXXX";
+            coop::io::Descriptor file(mkstemp(path));
+            unlink(path);
+            char byte = 'x';
+            ASSERT_EQ(::write(file.m_fd, &byte, 1), 1);
+            failedSafely = coop::io::Sendfile(output, file.m_fd, 0, 1) == -EPIPE;
+        });
+        _exit(failedSafely ? 0 : 1);
+    }, testing::ExitedWithCode(0), "");
+}
+
+TEST(IoTest, UntimedSendfileRetriesInterruptedSyscall)
+{
+    test::RunInCooperator([](coop::Context*)
+    {
+        SocketPair pair;
+        coop::io::Descriptor output(coop::io::borrowed, pair.fds[0]);
+        char path[] = "/tmp/coop-sendfile-interrupt-XXXXXX";
+        coop::io::Descriptor file(mkstemp(path));
+        unlink(path);
+        char byte = 'x';
+        ASSERT_EQ(::write(file.m_fd, &byte, 1), 1);
+        interruptNextSendfile.store(true);
+        EXPECT_EQ(coop::io::Sendfile(output, file.m_fd, 0, 1), 1);
+        EXPECT_FALSE(interruptNextSendfile.load());
+    });
+}
+
+namespace
+{
+
+void CheckAcceptedSendfilePrefix(bool all, bool killAware)
+{
+    test::RunInCooperator([=](coop::Context*)
+    {
+        SocketPair pair;
+        coop::io::Descriptor output(coop::io::borrowed, pair.fds[0]);
+        char path[] = "/tmp/coop-sendfile-prefix-XXXXXX";
+        coop::io::Descriptor file(mkstemp(path));
+        unlink(path);
+        ASSERT_GE(file.m_fd, 0);
+        ASSERT_EQ(::write(file.m_fd, "0123456789", 10), 10);
+        failedSendfileOffset.store(-1);
+        failAfterSendfilePrefix.store(all);
+        signalAfterSendfilePrefix.store(3);
+        int sent = all
+            ? (killAware ? coop::io::SendfileAllKill(output, file.m_fd, 2, 6)
+                         : coop::io::SendfileAll(output, file.m_fd, 2, 6))
+            : (killAware ? coop::io::SendfileKill(output, file.m_fd, 2, 6)
+                         : coop::io::Sendfile(output, file.m_fd, 2, 6));
+        EXPECT_EQ(sent, 3);
+        if (all) EXPECT_EQ(failedSendfileOffset.load(), 5);
+        sigset_t pending;
+        ASSERT_EQ(sigpending(&pending), 0);
+        EXPECT_EQ(sigismember(&pending, SIGPIPE), 0);
+        char received[3]{};
+        ASSERT_EQ(::recv(pair.fds[1], received, sizeof(received), MSG_DONTWAIT), 3);
+        EXPECT_EQ(std::string(received, sizeof(received)), "234");
+        // A caller resumes from the reported prefix, without duplicating socket bytes.
+        if (sent > 0)
+        {
+            EXPECT_EQ(coop::io::Sendfile(output, file.m_fd, 2 + sent, 3), 3);
+            ASSERT_EQ(::recv(pair.fds[1], received, sizeof(received), MSG_DONTWAIT), 3);
+            EXPECT_EQ(std::string(received, sizeof(received)), "567");
+        }
+    });
+}
+
+}
+
+TEST(IoDeathTest, UntimedSendfilePreservesAcceptedPrefixWithQueuedSigpipe)
+{
+    for (bool ignored : {false, true})
+    {
+        EXPECT_EXIT(
+        {
+            struct sigaction action{};
+            action.sa_handler = ignored ? SIG_IGN : SIG_DFL;
+            sigemptyset(&action.sa_mask);
+            sigaction(SIGPIPE, &action, nullptr);
+            CheckAcceptedSendfilePrefix(false, false);
+            CheckAcceptedSendfilePrefix(false, true);
+            _exit(testing::Test::HasFailure() ? 1 : 0);
+        }, testing::ExitedWithCode(0), "");
+    }
+}
+
+TEST(IoDeathTest, UntimedSendfileAllPreservesAcceptedPrefixAndResumeOffset)
+{
+    for (bool ignored : {false, true})
+    {
+        EXPECT_EXIT(
+        {
+            struct sigaction action{};
+            action.sa_handler = ignored ? SIG_IGN : SIG_DFL;
+            sigemptyset(&action.sa_mask);
+            sigaction(SIGPIPE, &action, nullptr);
+            CheckAcceptedSendfilePrefix(true, false);
+            CheckAcceptedSendfilePrefix(true, true);
+            _exit(testing::Test::HasFailure() ? 1 : 0);
+        }, testing::ExitedWithCode(0), "");
+    }
+}
+
+TEST(IoTest, UntimedSendfileAllReportsPrefixBeforeEof)
+{
+    for (bool killAware : {false, true})
+    {
+        test::RunInCooperator([=](coop::Context*)
+        {
+            SocketPair pair;
+            coop::io::Descriptor output(coop::io::borrowed, pair.fds[0]);
+            char path[] = "/tmp/coop-sendfile-eof-XXXXXX";
+            coop::io::Descriptor file(mkstemp(path));
+            unlink(path);
+            ASSERT_GE(file.m_fd, 0);
+            ASSERT_EQ(::write(file.m_fd, "abcdef", 6), 6);
+            int sent = killAware ? coop::io::SendfileAllKill(output, file.m_fd, 2, 9)
+                                 : coop::io::SendfileAll(output, file.m_fd, 2, 9);
+            EXPECT_EQ(sent, 4);
+            char received[4]{};
+            ASSERT_EQ(::recv(pair.fds[1], received, sizeof(received), MSG_DONTWAIT), 4);
+            EXPECT_EQ(std::string(received, sizeof(received)), "cdef");
+        });
+    }
+}
+
+namespace
+{
+
+void CheckSendfileCanceledPrefix(bool deadline)
+{
+    test::RunInCooperator([=](coop::Context* ctx)
+    {
+        SocketPair pair;
+        coop::io::Descriptor output(coop::io::borrowed, pair.fds[0]);
+        char path[] = "/tmp/coop-sendfile-cancel-XXXXXX";
+        coop::io::Descriptor file(mkstemp(path));
+        unlink(path);
+        ASSERT_GE(file.m_fd, 0);
+        ASSERT_EQ(::write(file.m_fd, "0123456789", 10), 10);
+        cancelAfterSendfilePrefix.store(deadline ? 2 : 1);
+        int sent = coop::io::SendfileAllKill(output, file.m_fd, 2, 6);
+        // Preserve the accepted offset, but cancellation prevents the next write.
+        EXPECT_EQ(sent, 3);
+        EXPECT_TRUE(ctx->IsKilled());
+        EXPECT_EQ(ctx->WhyKilled(), deadline ? coop::KillCause::Deadline : coop::KillCause::Kill);
+        EXPECT_EQ(coop::io::SendfileKill(output, file.m_fd, 5, 3), -ECANCELED);
+        EXPECT_EQ(coop::io::SendfileAllKill(output, file.m_fd, 5, 3), -ECANCELED);
+        char received[10]{};
+        int bytes = ::recv(pair.fds[1], received, sizeof(received), MSG_DONTWAIT);
+        ASSERT_EQ(bytes, 3);
+        EXPECT_EQ(std::string(received, bytes), "234");
+        EXPECT_EQ(::recv(pair.fds[1], received, sizeof(received), MSG_DONTWAIT), -1);
+        EXPECT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+    });
+}
+
+}
+
+TEST(IoTest, SendfileAllKillStopsAfterCanceledPrefixAndOnResume)
+{
+    CheckSendfileCanceledPrefix(false);
+}
+
+TEST(IoTest, SendfileAllKillStopsAfterDeadlinePrefixAndOnResume)
+{
+    CheckSendfileCanceledPrefix(true);
 }

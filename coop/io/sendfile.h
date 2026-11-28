@@ -17,15 +17,20 @@ namespace detail { struct SendProgress; }
 // Send file data directly from a file descriptor to a socket. Uses the sendfile() syscall
 // with io::Poll fallback on EAGAIN. The socket must be non-blocking.
 //
-// Returns bytes sent on success, 0 at EOF, -1 on error.
+// Returns socket-accepted bytes, 0 at EOF before any progress, or negative errno.
+// A queued SIGPIPE is consumed without discarding a positive syscall count.
 //
 int Sendfile(Descriptor& desc, int in_fd, off_t offset, size_t count);
 
-// Loop Sendfile until all `count` bytes are sent.
+// Loop Sendfile until all `count` bytes are sent, EOF, or an error. A delivered prefix
+// is returned even when a later iteration fails; resume at offset + returned bytes.
 //
 int SendfileAll(Descriptor& desc, int in_fd, off_t offset, size_t count);
 
-// Kill-aware variants. Return -ECANCELED when kill wins while waiting for socket writability.
+// Kill-aware variants check kill and the context deadline before each syscall, including
+// retries. Return -ECANCELED when cancelled before progress; All preserves an accepted
+// prefix if cancellation follows progress. Resuming in that cancelled context returns
+// -ECANCELED without sending more bytes.
 //
 int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count);
 

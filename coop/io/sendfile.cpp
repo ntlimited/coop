@@ -39,47 +39,12 @@ static int WaitForSendfileWritable(Descriptor& desc, bool killAware)
     return Poll(desc, POLLOUT);
 }
 
-static int SendfileImpl(Descriptor& desc, int in_fd, off_t offset, size_t count, bool killAware)
-{
-    SPDLOG_TRACE("sendfile fd={} in_fd={} offset={} count={}", desc.m_fd, in_fd, offset, count);
-    for (;;)
-    {
-        ssize_t ret = ::sendfile(desc.m_fd, in_fd, &offset, count);
-        if (ret > 0)
-        {
-            SPDLOG_TRACE("sendfile fd={} sent={}", desc.m_fd, ret);
-            return (int)ret;
-        }
-        if (ret == 0) return 0;
-
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-        {
-            SPDLOG_TRACE("sendfile fd={} EAGAIN", desc.m_fd);
-            int r = WaitForSendfileWritable(desc, killAware);
-            if (r == -ECANCELED) return -ECANCELED;
-            if (r < 0) return -1;
-            continue;
-        }
-
-        spdlog::warn("sendfile fd={} errno={}", desc.m_fd, errno);
-        return -1;
-    }
-}
-
-int Sendfile(Descriptor& desc, int in_fd, off_t offset, size_t count)
-{
-    return SendfileImpl(desc, in_fd, offset, count, false);
-}
-
-int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count)
-{
-    return SendfileImpl(desc, in_fd, offset, count, true);
-}
-
-// splice has no MSG_NOSIGNAL flag. Keep its SIGPIPE local to this immediate syscall;
-// the original thread mask is restored before the caller can yield or wait.
+// File-transfer syscalls have no MSG_NOSIGNAL flag. Keep a generated SIGPIPE
+// local to this thread and restore its original mask before any cooperative wait.
+// An already pending signal remains owned by its original producer.
 //
-static ssize_t SpliceWithoutSigpipe(int in_fd, int out_fd, size_t count, bool ktls)
+template<typename Fn>
+static ssize_t WithoutSigpipe(Fn&& operation)
 {
     sigset_t signals, saved, pending;
     sigemptyset(&signals);
@@ -94,8 +59,7 @@ static ssize_t SpliceWithoutSigpipe(int in_fd, int out_fd, size_t count, bool kt
         return -1;
     }
     const bool consume = sigismember(&pending, SIGPIPE) != 1;
-    ssize_t result = ::splice(in_fd, nullptr, out_fd, nullptr, count,
-        SPLICE_F_MOVE | SPLICE_F_NONBLOCK | (ktls ? SPLICE_F_MORE : 0));
+    ssize_t result = operation();
     error = errno;
     if (consume)
     {
@@ -103,17 +67,70 @@ static ssize_t SpliceWithoutSigpipe(int in_fd, int out_fd, size_t count, bool kt
         int signal;
         do { signal = sigtimedwait(&signals, nullptr, &immediate); }
         while (signal < 0 && errno == EINTR);
-        if (signal == SIGPIPE)
-        {
-            // kTLS can accept pages and raise SIGPIPE while flushing their record.
-            // That record was not delivered, even if splice reports a positive count.
-            result = -1;
-            error = EPIPE;
-        }
+        // Consuming a generated signal does not change the syscall's byte accounting:
+        // a positive result retains the prefix accepted before a later chunk failed.
     }
     pthread_sigmask(SIG_SETMASK, &saved, nullptr);
     errno = error;
     return result;
+}
+
+static int SendfileImpl(Descriptor& desc, int in_fd, off_t offset, size_t count, bool killAware)
+{
+    SPDLOG_TRACE("sendfile fd={} in_fd={} offset={} count={}", desc.m_fd, in_fd, offset, count);
+    Context* const ctx = killAware ? Self() : nullptr;
+    for (;;)
+    {
+        // An All call may return an accepted prefix after cancellation. Check before
+        // every new syscall so neither its next iteration nor a caller retry can write.
+        if (ctx)
+        {
+            if (ctx->DeadlineUs() != 0 && ctx->RemainingUs() <= 0)
+                ctx->KillSelf(KillCause::Deadline);
+            if (ctx->IsKilled()) return -ECANCELED;
+        }
+        ssize_t ret = WithoutSigpipe([&]
+        { return ::sendfile(desc.m_fd, in_fd, &offset, count); });
+        if (ret > 0)
+        {
+            SPDLOG_TRACE("sendfile fd={} sent={}", desc.m_fd, ret);
+            return (int)ret;
+        }
+        if (ret == 0) return 0;
+        if (errno == EINTR) continue;
+
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        {
+            SPDLOG_TRACE("sendfile fd={} EAGAIN", desc.m_fd);
+            int r = WaitForSendfileWritable(desc, killAware);
+            if (r == -ECANCELED) return -ECANCELED;
+            if (r < 0) return r;
+            continue;
+        }
+
+        int const error = errno;
+        spdlog::warn("sendfile fd={} errno={}", desc.m_fd, error);
+        return -error;
+    }
+}
+
+int Sendfile(Descriptor& desc, int in_fd, off_t offset, size_t count)
+{
+    return SendfileImpl(desc, in_fd, offset, count, false);
+}
+
+int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count)
+{
+    return SendfileImpl(desc, in_fd, offset, count, true);
+}
+
+static ssize_t SpliceWithoutSigpipe(int in_fd, int out_fd, size_t count, bool ktls)
+{
+    return WithoutSigpipe([&]
+    {
+        return ::splice(in_fd, nullptr, out_fd, nullptr, count,
+            SPLICE_F_MOVE | SPLICE_F_NONBLOCK | (ktls ? SPLICE_F_MORE : 0));
+    });
 }
 
 // Flush a short kTLS record explicitly so both this flush and any kernel retry use
@@ -248,7 +265,7 @@ static int SendfileAllImpl(Descriptor& desc, int in_fd, off_t offset, size_t cou
         int sent = killAware
             ? SendfileKill(desc, in_fd, offset + (off_t)total, count - total)
             : Sendfile(desc, in_fd, offset + (off_t)total, count - total);
-        if (sent <= 0) return sent;
+        if (sent <= 0) return total ? static_cast<int>(total) : sent;
         total += sent;
         if (total < count)
         {

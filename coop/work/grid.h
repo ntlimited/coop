@@ -98,7 +98,8 @@ class Grid
     // Stealer instrumentation, summed across all shards. Written only by the idle daemon stealers
     // (off the in-cooperator Shed hot path); meant to be read after quiescence. Parks counts idle
     // timer arms -- one per idle-core wakeup, the cost the backoff exists to cut. Pulls counts work
-    // units a stealer ran. MaxIdleRun is the longest observed run of consecutive empty re-checks.
+    // units a stealer attempted, including throwing bodies. MaxIdleRun is the longest observed run
+    // of consecutive empty re-checks.
     // A production build would route these through the perf system rather than carry the atomics.
     //
     uint64_t Parks() const { return m_parks.load(std::memory_order_relaxed); }

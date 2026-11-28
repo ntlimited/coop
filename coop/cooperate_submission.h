@@ -30,15 +30,18 @@ class CooperateSubmission : private SubmissionEntry
 public:
     // Cancelled and Refused guarantee the body was never invoked. Killed means the body
     // was invoked and its context was killed before it returned: effects may have occurred.
-    // Completed means the body returned without kill. Its result is frozen at body return;
-    // cancellation during child/context cleanup cannot change it.
-    enum class Status { Idle, Queued, Running, Completed, Cancelled, Killed, Refused };
+    // Failed means the body threw; the exception is diagnosed and the attached children are
+    // cancelled and joined before retirement. Completed means the body returned without kill.
+    // Its result is frozen at body return; cancellation during child/context cleanup cannot
+    // change it.
+    enum class Status { Idle, Queued, Running, Completed, Cancelled, Killed, Refused, Failed };
     using Body = void (*)(Context*, void*);
     using Completion = void (*)(void*, Status);
 
-    // Body may cooperate but must not throw. Completion must not throw, yield or block;
-    // it runs exactly once on the thread retiring the work. Executed work completes on the
-    // target owner after worker retirement; Self() may be null or another valid runtime context.
+    // Body may cooperate; an escaping exception produces Failed. Completion must not throw,
+    // yield or block; it runs exactly once on the thread retiring the work. Executed work completes
+    // on the target owner after worker retirement; Self() may be null or another valid runtime
+    // context.
     // Refusal completes on the admission, shutdown or destruction thread. Completion must
     // not free the slot or borrowed state, or signal a successor to free them immediately:
     // the library still accesses the completion latch after the callback. A successor on

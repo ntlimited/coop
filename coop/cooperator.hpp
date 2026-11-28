@@ -110,8 +110,21 @@ bool Cooperator::Spawn(SpawnConfiguration const& config, Fn&& fn, Context::Handl
         m_stackPool.Free(alloc, actual.stackSize);
         return false;
     }
-    detail::ContextVarRegistry::Instance().ConstructAll(spawnCtx->m_segment.Bottom());
-    new (launchBase) Decayed(std::forward<Fn>(fn));
+    bool variablesConstructed = false;
+    try
+    {
+        detail::ContextVarRegistry::Instance().ConstructAll(spawnCtx->m_segment.Bottom());
+        variablesConstructed = true;
+        new (launchBase) Decayed(std::forward<Fn>(fn));
+    }
+    catch (...)
+    {
+        if (variablesConstructed)
+            detail::ContextVarRegistry::Instance().DestructAll(spawnCtx->m_segment.Bottom());
+        spawnCtx->~Context();
+        m_stackPool.Free(alloc, actual.stackSize);
+        throw;
+    }
 
     uintptr_t heapStart = reinterpret_cast<uintptr_t>(launchBase) + sizeof(Decayed);
     heapStart = (heapStart + 15) & ~uintptr_t(15);
@@ -163,11 +176,22 @@ LaunchResult<T> Cooperator::Launch(SpawnConfiguration const& config, Context::Ha
         m_stackPool.Free(alloc, actual.stackSize);
         return {};
     }
-    detail::ContextVarRegistry::Instance().ConstructAll(spawnCtx->m_segment.Bottom());
-    auto* launchable = new (launchBase) T(
-        spawnCtx,
-        std::forward<Args>(args)...
-    );
+    bool variablesConstructed = false;
+    T* launchable;
+    try
+    {
+        detail::ContextVarRegistry::Instance().ConstructAll(spawnCtx->m_segment.Bottom());
+        variablesConstructed = true;
+        launchable = new (launchBase) T(spawnCtx, std::forward<Args>(args)...);
+    }
+    catch (...)
+    {
+        if (variablesConstructed)
+            detail::ContextVarRegistry::Instance().DestructAll(spawnCtx->m_segment.Bottom());
+        spawnCtx->~Context();
+        m_stackPool.Free(alloc, actual.stackSize);
+        throw;
+    }
 
     uintptr_t heapStart = reinterpret_cast<uintptr_t>(launchBase) + sizeof(T);
     heapStart = (heapStart + 15) & ~uintptr_t(15);

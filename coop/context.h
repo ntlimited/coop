@@ -27,6 +27,7 @@ enum class KillCause : uint8_t
     Kill,       // explicit Kill / parent tree kill
     Deadline,   // the context's deadline budget expired
     Drain,      // graceful shutdown draining
+    Exception,  // an exception escaped the context body
 };
 
 struct Segment
@@ -149,7 +150,7 @@ struct Context : EmbeddedListHookups<Context, int, CONTEXT_LIST_ALL>
     // Kill hook: fn(arg) runs when this context is killed (during kill propagation,
     // before waiters wake). The node is caller-owned and stack-resident. Generalizes the
     // watcher-context pattern (io::ShutdownOnKillGuard) for cheap cases: no context, no
-    // coordinator — one intrusive node. Hooks must not block. A plain intrusive
+    // coordinator — one intrusive node. Hooks must not block or throw. A plain intrusive
     // singly-linked stack (not an EmbeddedList) so a context that registers no hook —
     // the universal case — pays only a nullptr-initialized head pointer at spawn, not a
     // sentinel construction.
@@ -331,9 +332,9 @@ struct Context : EmbeddedListHookups<Context, int, CONTEXT_LIST_ALL>
     //
     void (*m_entry)(Context*);
 
-    // Optional cleanup function called after m_entry returns but before ~Context(). Set by Launch
-    // to a typed destructor trampoline so Launchable subclasses get proper C++ destruction. Null
-    // for Spawn (lambdas are memcpy'd, not constructed).
+    // Optional cleanup called after m_entry and its exception handler return, before ~Context().
+    // Spawn and Launch install a typed destructor for their stored callable or object. The
+    // context is still schedulable while cleanup runs.
     //
     void (*m_cleanup)(Context*);
 

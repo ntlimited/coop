@@ -25,6 +25,7 @@
 #include "cooperate_submission.h"
 #include "context_var.h"
 #include "detail/context_switch.h"
+#include "detail/exception.h"
 #include "detail/memory_order.h"
 #include "io/descriptor.h"
 #include "io/read.h"
@@ -72,6 +73,45 @@ Cooperator::RegistryList Cooperator::s_registry;
 
 namespace
 {
+
+// Spawn destroys its stored callable after the entry body and its exception handler return.
+// Keep the guard there so joining children neither holds a body frame nor suspends an exception.
+struct SubmittedBodyCleanup
+{
+    SubmissionEntry* entry;
+    bool entered = false;
+    bool completed = false;
+
+    ~SubmittedBodyCleanup()
+    {
+        // Unentered copies belong to the spawn attempt; its refusal path owns their reply.
+        if (!entered) return;
+
+        Cooperator::thread_cooperator->Scheduled()->JoinChildren(KillCause::Kill);
+        bool const cooperate = (reinterpret_cast<uintptr_t>(entry->m_completion) & 1) != 0;
+        auto* completion = cooperate ? nullptr : entry->m_completion;
+        auto* completionOk = cooperate ? nullptr : entry->m_completionOk;
+        entry->m_destroy(entry);
+        if (completionOk) *completionOk = completed;
+        if (completion) completion->release();
+    }
+};
+
+template<typename Fn>
+bool SpawnSubmission(Cooperator& owner, SpawnConfiguration const& config, Fn&& fn)
+{
+    try
+    {
+        return owner.Spawn(config, std::forward<Fn>(fn));
+    }
+    catch (...)
+    {
+        // Construction is synchronous and rolls back its unentered context. An accepted
+        // submission still owes its caller the ordinary spawn-failure notification.
+        detail::ReportUnhandledException("submission construction");
+        return false;
+    }
+}
 
 bool CooperatorUringLedgerEnabled()
 {
@@ -601,7 +641,7 @@ void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
             submission->Finish(CooperateSubmission::Status::Refused);
             return;
         }
-        bool spawned = Spawn(entry->m_config, [submission](Context* ctx)
+        bool spawned = SpawnSubmission(*this, entry->m_config, [submission](Context* ctx)
         { submission->Run(ctx); });
         if (!spawned)
             submission->Finish(CooperateSubmission::Status::Refused);
@@ -615,10 +655,12 @@ void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
         auto* handle = reinterpret_cast<CooperateHandle*>(
             reinterpret_cast<uintptr_t>(entry->m_completion) & ~uintptr_t(1));
 
-        bool spawned = Spawn(entry->m_config, [entry](Context* ctx)
+        bool spawned = SpawnSubmission(*this, entry->m_config,
+            [cleanup = SubmittedBodyCleanup{entry}](Context* ctx) mutable
         {
-            entry->m_invoke(entry, ctx);
-            entry->m_destroy(entry);
+            cleanup.entered = true;
+            cleanup.entry->m_invoke(cleanup.entry, ctx);
+            cleanup.completed = true;
         });
         if (!spawned)
             entry->m_destroy(entry);
@@ -633,24 +675,19 @@ void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
 
     auto* completion = entry->m_completion;
     auto* completionOk = entry->m_completionOk;
-    bool spawned = Spawn(entry->m_config, [entry, completion, completionOk](Context* ctx)
-    {
-        entry->m_invoke(entry, ctx);
-        entry->m_destroy(entry);
-        if (completionOk)
+    bool spawned = SpawnSubmission(*this, entry->m_config,
+        [cleanup = SubmittedBodyCleanup{entry}](Context* ctx) mutable
         {
-            *completionOk = true;
-        }
-        if (completion)
-        {
-            completion->release();
-        }
-    });
+            cleanup.entered = true;
+            cleanup.entry->m_invoke(cleanup.entry, ctx);
+            cleanup.completed = true;
+        });
 
     if (!spawned)
     {
-        // Spawn can fail during shutdown or allocation pressure; complete the submission
-        // bookkeeping here so SubmitSync callers do not block forever.
+        // A spawn refusal or throwing constructor still owes its caller completion. Destroy
+        // callable storage before publishing failure so the caller can release borrowed state.
+        entry->m_destroy(entry);
         if (completionOk)
         {
             *completionOk = false;
@@ -659,7 +696,6 @@ void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
         {
             completion->release();
         }
-        entry->m_destroy(entry);
     }
 }
 
@@ -695,25 +731,29 @@ void Cooperator::DrainRemainingSubmissions()
             auto* handle = reinterpret_cast<CooperateHandle*>(
                 reinterpret_cast<uintptr_t>(entry->m_completion) & ~uintptr_t(1));
 
+            entry->m_destroy(entry);
             if (handle)
             {
                 handle->m_spawnOk = false;
                 handle->m_completion.Arrive();
             }
 
-            entry->m_destroy(entry);
             continue;
         }
 
-        if (entry->m_completionOk)
-        {
-            *entry->m_completionOk = false;
-        }
-        if (entry->m_completion)
-        {
-            entry->m_completion->release();
-        }
+        // The caller may release its borrowed state as soon as completion is published.
+        // Cache the reply pointers and retire callable storage before allowing that handoff.
+        auto* completion = entry->m_completion;
+        auto* completionOk = entry->m_completionOk;
         entry->m_destroy(entry);
+        if (completionOk)
+        {
+            *completionOk = false;
+        }
+        if (completion)
+        {
+            completion->release();
+        }
     }
 }
 
@@ -1469,7 +1509,7 @@ void Cooperator::DrainContinuations()
     //
     while (auto* waiter = m_pendingContinuations.Pop())
     {
-        detail::ThunkScope inThunk;                  // debug: forbid suspending inside the Run
+        detail::ThunkScope inThunk;
         waiter->GetContinuation()->Run();
     }
 }
@@ -1494,10 +1534,8 @@ void Cooperator::DrainContinuationsPaced()
     uint32_t sinceCheck = 0;
     while (auto* waiter = m_pendingContinuations.Pop())
     {
-        {
-            detail::ThunkScope inThunk;              // debug: forbid suspending inside the Run
-            waiter->GetContinuation()->Run();
-        }
+        detail::ThunkScope inThunk;
+        waiter->GetContinuation()->Run();
         if (budget && --budget == 0)
         {
             break;
@@ -1647,7 +1685,15 @@ extern "C" void CoopContextEntry(coop::Context* ctx)
     //
     COOP_ASAN_SWITCH_FIRST_ENTRY();
 
-    ctx->m_entry(ctx);
+    try
+    {
+        ctx->m_entry(ctx);
+    }
+    catch (...)
+    {
+        coop::detail::ReportUnhandledException("context body");
+        ctx->KillSelf(coop::KillCause::Exception);
+    }
 
     // Run Launchable destructor (if any) while the context is still alive and schedulable,
     // since destruction may do cooperative IO (e.g. Descriptor Close).

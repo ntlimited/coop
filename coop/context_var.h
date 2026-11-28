@@ -94,9 +94,25 @@ struct ContextVarRegistry
     void ConstructAll(void* segmentBase)
     {
         m_frozen.store(true, std::memory_order_relaxed);
-        for (size_t i = 0; i < m_count; i++)
+        size_t constructed = 0;
+        try
         {
-            m_entries[i].construct(static_cast<char*>(segmentBase) + m_entries[i].offset);
+            for (; constructed < m_count; ++constructed)
+            {
+                auto const& entry = m_entries[constructed];
+                entry.construct(static_cast<char*>(segmentBase) + entry.offset);
+            }
+        }
+        catch (...)
+        {
+            // A failing constructor never creates its slot; destroy only its completed
+            // predecessors before the owner rolls back the unentered context.
+            while (constructed)
+            {
+                auto const& entry = m_entries[--constructed];
+                entry.destruct(static_cast<char*>(segmentBase) + entry.offset);
+            }
+            throw;
         }
     }
 

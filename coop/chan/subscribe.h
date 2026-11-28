@@ -8,6 +8,7 @@
 #include "coop/coordinate_with.h"
 #include "coop/coordinator.h"
 #include "coop/detail/coordinator_extension.h"
+#include "coop/detail/exception.h"
 #include "coop/self.h"
 #include "coop/thunk.h"
 
@@ -75,6 +76,9 @@
 // down, its Arm drains the tail, observes IsShutdown, and retires (no re-arm). When the LAST arm
 // retires, a completion coordinator is released; Wait()/WaitKill() block on it. ~Subscription()
 // Cancel()s every still-live arm, so the channels' m_recv wait lists are empty by the time they die.
+// A handler exception is diagnosed and retires the entire subscription, including during initial
+// buffered delivery. Wait joins that retirement; already-dispatched items are not retried, and
+// items not yet dispatched remain queued in their channels.
 //
 
 namespace coop
@@ -273,7 +277,15 @@ inline void ArmBase::Retire()
 template<typename T, typename H>
 struct Arm final : ArmBase
 {
-    static constexpr size_t kBatch = 16;
+    // Only a nonthrowing, value-only handler is guaranteed to visit its whole batch. Handlers
+    // that can throw or request retirement consume one item at a time, leaving their tail queued.
+    // Match Dispatch's preference for the control-taking overload when both signatures exist.
+    //
+    static constexpr bool kTakesControl = std::is_invocable_v<H&, T&&, Control&>;
+    static constexpr bool kHandlerNoexcept = kTakesControl
+        ? std::is_nothrow_invocable_v<H&, T&&, Control&>
+        : std::is_nothrow_invocable_v<H&, T&&>;
+    static constexpr size_t kBatch = kHandlerNoexcept && !kTakesControl ? 16 : 1;
 
     // The arm does NOT register in its constructor: it has no channel traffic to react to until the
     // SubscriptionCore is fully wired (m_arms/m_count/m_liveArms set), because a courtesy fire's
@@ -325,7 +337,7 @@ struct Arm final : ArmBase
         }
     }
 
-    void Run() final
+    void Run() noexcept final
     {
         // The drain popped our node off the pending queue to call us, so we are no longer listed.
         // (In release Pop leaves stale neighbour pointers; m_listed, not Disconnected(), is the
@@ -355,6 +367,20 @@ struct Arm final : ArmBase
     // once the handler asks to retire.
     //
     bool FireOnce()
+    {
+        try
+        {
+            return DrainReady();
+        }
+        catch (...)
+        {
+            ::coop::detail::ReportUnhandledException("subscription delivery");
+            m_core->RetireAll();
+            return false;
+        }
+    }
+
+    bool DrainReady()
     {
         T       batch[kBatch];
         Control ctl;

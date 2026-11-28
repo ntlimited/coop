@@ -169,7 +169,9 @@ callable/context-variable cleanup, context retirement, callback and queued cance
 notifications. A killed waiter requests cancellation and still joins; `CancelAndWait(ctx)` requests
 it explicitly. `Cancel()` alone is only a request and may run on any thread. Queued cancellation
 prevents body invocation. `Cancelled` and `Refused` guarantee no body invocation; `Killed` means
-an invoked body returned with its context killed, so effects may have occurred. `Completed` is
+an invoked body returned with its context killed, so effects may have occurred. `Failed` means
+the body threw: the exception is diagnosed and attached children are cancelled and joined before
+retirement. `Completed` is
 frozen when the body returns normally, including when cancellation arrives during later cleanup.
 Retain the slot and borrowed state until `Wait` returns or a plain-thread successor observes
 `IsRetired()`. The callback itself cannot free either: final latch publication follows it.
@@ -179,8 +181,11 @@ not borrow caller storage. A slot is not reusable: repeated submission returns f
 Idle Wait returns Idle; concurrent waiters and destruction before retirement terminate in all builds.
 
 `Submit` returns false if the cooperator is shutting down. `SubmitSync` returns false without
-blocking on shutdown. Submissions are drained on every scheduler iteration (after each Poll
-and resume batch), giving tighter pickup guarantees than the previous semaphore-based system.
+blocking on shutdown, and also reports false when its body throws. Accepted callable storage is
+destroyed before that completion is published. Attached child subtrees are cancelled and joined
+before callable destruction on both success and failure. Submissions are drained on every scheduler
+iteration (after each Poll and resume batch), giving tighter pickup guarantees than the previous
+semaphore-based system.
 
 ### Launchable (`coop/launchable.h`)
 OOP alternative to lambda spawning. Subclass, implement `virtual void Launch() final`. Instance is
@@ -241,8 +246,8 @@ Group drains up and can refuse/cancel work.
 `Context` carries an optional deadline (`SetDeadlineIn`/`SetDeadline`, absolute
 monotonic-us; children inherit at spawn, tightening-only) enforced at the
 `CoordinateWithKill` chokepoint: a wait past the budget kills the tree and reports
-`Killed()`. `WhyKilled()` returns the cause (`Kill`/`Deadline`/`Drain`) — the distinction
-that picks the HTTP status and metric bucket. `OnKill(hook)` registers a stack-resident
+`Killed()`. `WhyKilled()` returns the first cause (`Kill`/`Deadline`/`Drain`/`Exception`),
+which picks the HTTP status and metric bucket. `OnKill(hook)` registers a stack-resident
 kill hook (a cheap `ShutdownOnKillGuard` for the no-context case). All zero cost when
 unset (one predicted-not-taken branch; the deadline body is out-of-line).
 
@@ -367,6 +372,13 @@ Two stackless, run-to-completion units, both `coop::Thunk` (`virtual void Run()`
   io_uring CQEs.
 - **Erg** (`coop/work/erg.h`) — the cross-core species: shed into a `work::Grid`, run by a stealer
   on whatever cooperator pulls it.
+
+`Continuation::Run` is `noexcept`; custom overrides and the frame/detached helpers must not throw.
+The scheduler does not recover a continuation contract violation. A subscription message-handler exception
+diagnoses the failure and retires every subscription arm, including during initial buffered
+delivery. Grid stealers diagnose a throwing Erg, free stealer-owned storage and continue with later
+work. `RunErg` called directly or by an inline overflow path frees owned storage and rethrows to its
+caller. These boundaries do not add allocation to successful work.
 
 `work::Grid` is the **opt-in** work-sharing domain. Cooperators `Join` it, each getting a shard (a
 bounded Chase-Lev `work::detail::Deque`) and a daemon stealer that pulls local / steals from peers /

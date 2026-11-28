@@ -18,7 +18,7 @@ int_flag(name = "perf_mode", build_setting_default = 1)
 int_flag(name = "spdlog_active_level", build_setting_default = 2)
 string_flag(name = "perf_user_counters", build_setting_default = "")
 string_flag(name = "perf_user_families", build_setting_default = "")
-bool_flag(name = "workaround_ubuntu_pbuf_reserved_check", build_setting_default = False)
+bool_flag(name = "workaround_ubuntu_pbuf_reserved_check", build_setting_default = True)
 
 # A consumer can supply a cc_library with .def headers and their include paths.
 cc_library(name = "empty_perf_defs")

@@ -34,7 +34,7 @@ staged slots visible to the kernel in one ring advance.
 
 Some Ubuntu 6.8 backports invert the provided-buffer-ring reserved-field check
 (Ubuntu bug [2162843](https://bugs.launchpad.net/bugs/2162843)), rejecting liburing's
-zero-reserved registration. The default-off `COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK`
+zero-reserved registration. The default-on `COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK`
 option permits discovering that encoding only within the Ubuntu 6.8 family:
 `uname.release` must start with `6.8.0-` and `uname.version` must contain `-Ubuntu`.
 There is no list of individual package releases. This family bound avoids sending a nonzero
@@ -61,13 +61,13 @@ unregister fails, so kernel-owned buffers are never freed. Recovery concerns new
 a live change that invalidates an existing ring's paired unregister still fails loudly. A
 partial backport that changes register without matching unregister is unsupported.
 
-Enable it in a separate build directory:
+Both CMake and Bazel enable discovery by default. An explicit opt-out keeps registrations on
+the standard ABI only:
 
 ```bash
-cmake -S . -B build/debug-ubuntu-pbuf -DCMAKE_BUILD_TYPE=Debug \
-    -DCOOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK=ON
-cmake --build build/debug-ubuntu-pbuf -j
-./build/debug-ubuntu-pbuf/bin/coop_tests
+cmake -S . -B build/debug -DCMAKE_BUILD_TYPE=Debug \
+    -DCOOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK=OFF
+bazel build --//bazel:workaround_ubuntu_pbuf_reserved_check=false //:coop
 ```
 
 Both ordinary and workaround registration retain ownership until successful unregister.

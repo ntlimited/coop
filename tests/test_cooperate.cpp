@@ -5,11 +5,15 @@
 #include <new>
 #include <thread>
 #include <sys/syscall.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
+#include "coop/alloc.h"
 #include "coop/cooperator.h"
+#include "coop/http/connection.h"
+#include "coop/http/transport.h"
 #include "coop/cooperate.h"
 #include "coop/cooperate_submission.h"
 #include "test_helpers.h"
@@ -615,6 +619,56 @@ TEST(CooperateTest, OwnedSubmissionAndCompletionDoNotAllocate)
         target.Shutdown();
     }
     EXPECT_EQ(state.completions, 1u);
+}
+
+
+TEST(HttpSendPolicyTest, ImmediatePlaintextPolicySendDoesNotAllocate)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        int fds[2];
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds), 0);
+        coop::io::Descriptor client(fds[0]);
+        coop::io::Descriptor server(fds[1]);
+        using Connection = coop::http::Connection<coop::http::PlaintextTransport>;
+        auto conn = ctx->Allocate<Connection>(Connection::ExtraBytes(),
+            coop::http::PlaintextTransport(server), ctx, ctx->GetCooperator());
+        const char payload[] = "x";
+        struct Counters
+        {
+            size_t calls = 0;
+            size_t accepted = 0;
+            static coop::io::SendPolicy::Decision Update(void* user, size_t bytes, int64_t)
+            {
+                auto& counters = *static_cast<Counters*>(user);
+                ++counters.calls;
+                counters.accepted += bytes;
+                return {};
+            }
+        } counters;
+        coop::io::SendPolicy policy{Counters::Update, &counters};
+        // Warm the ordinary socket path before measuring the policy's first use.
+        ASSERT_TRUE(conn->SendRawBytes(payload, sizeof(payload) - 1));
+        char received;
+        ASSERT_EQ(recv(client.m_fd, &received, 1, MSG_DONTWAIT), 1);
+        bool installed = false, sent = false, cleared = false;
+        unsigned allocations;
+        {
+            SubmissionAllocationProbe probe(0);
+            installed = conn->SetSendPolicy(&policy);
+            sent = conn->SendRawBytes(payload, sizeof(payload) - 1);
+            cleared = conn->SetSendPolicy(nullptr);
+            allocations = probe.Count();
+        }
+        EXPECT_TRUE(installed);
+        EXPECT_TRUE(sent);
+        EXPECT_TRUE(cleared);
+        EXPECT_EQ(allocations, 0u);
+        EXPECT_GE(counters.calls, 2u);
+        EXPECT_EQ(counters.accepted, 1u);
+        EXPECT_EQ(recv(client.m_fd, &received, 1, MSG_DONTWAIT), 1);
+        EXPECT_EQ(received, payload[0]);
+    });
 }
 
 TEST(CooperateTest, OwnedAllocationWitnessCoversEveryAllocatorShape)

@@ -12,6 +12,7 @@ namespace io
 {
 
 struct Descriptor;
+namespace detail { struct SendProgress; }
 
 // Send file data directly from a file descriptor to a socket. Uses the sendfile() syscall
 // with io::Poll fallback on EAGAIN. The socket must be non-blocking.
@@ -38,6 +39,9 @@ int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count);
 //
 int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
                  time::Interval timeout);
+// Share socket progress and policy wakeups across nested file/transport waits.
+int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
+                 detail::SendProgress& progress);
 int SendfileAllKill(Descriptor& desc, int in_fd, off_t offset, size_t count);
 
 } // end namespace coop::io

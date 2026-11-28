@@ -60,27 +60,40 @@ int SendfileKill(Connection& conn, int in_fd, off_t offset, size_t count)
 int SendfileKill(Connection& conn, int in_fd, off_t offset, size_t count,
                  time::Interval timeout)
 {
+    io::detail::SendProgress progress(Self(), timeout);
+    return SendfileKill(conn, in_fd, offset, count, progress);
+}
+
+int SendfileKill(Connection& conn, int in_fd, off_t offset, size_t count,
+                 io::detail::SendProgress& progress)
+{
     if (conn.m_writeFailed || conn.m_finalSendAttempted) return -EPIPE;
     if (conn.m_ktlsTx)
     {
-        int result = io::SendfileKill(conn.m_desc, in_fd, offset, count, timeout);
+        int result;
+        do { result = io::SendfileKill(conn.m_desc, in_fd, offset, count, progress); }
+        while (progress.RetryTimeout(result));
         if (result < 0) conn.m_writeFailed = true;
         return result;
     }
 
     auto fail = [&](int error) { conn.m_writeFailed = true; return error; };
-    io::detail::SendProgress progress(Self(), timeout);
     time::Interval remaining;
-    if (int error = progress.Prepare(remaining); error < 0) return fail(error);
+    if (int error = progress.Check(remaining); error < 0) return fail(error);
     char buf[16384];
     size_t size = std::min(count, sizeof(buf));
     io::Descriptor file(io::borrowed, in_fd, conn.m_desc.m_ring);
-    int n = remaining.count() > 0
-        ? io::ReadKill(file, buf, size, offset, 0, remaining)
-        : io::ReadKill(file, buf, size, offset);
+    int n;
+    do
+    {
+        if (int error = progress.Check(remaining); error < 0) return fail(error);
+        n = remaining.count() > 0
+            ? io::ReadKill(file, buf, size, offset, 0, remaining)
+            : io::ReadKill(file, buf, size, offset);
+    } while (progress.RetryTimeout(n));
     if (n <= 0) return n < 0 ? fail(n) : n;
-    if (int error = progress.Prepare(remaining); error < 0) return fail(error);
-    return SendImpl(conn, buf, static_cast<size_t>(n), true, timeout, &progress);
+    if (int error = progress.Check(remaining); error < 0) return fail(error);
+    return SendImpl(conn, buf, static_cast<size_t>(n), true, {}, &progress);
 }
 
 static int SendfileAllImpl(Connection& conn, int in_fd, off_t offset, size_t count, bool killAware)

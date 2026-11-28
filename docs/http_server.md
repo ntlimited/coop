@@ -309,6 +309,36 @@ cancellation. Native transports retain `SendAll`/`SendfileAll` for the HTTP clie
 sends yield after each 2 MiB of progress, including progress spread over many response calls.
 No payload allocation or retained caller buffer is introduced.
 
+### Accepted-byte send policy
+
+`bool ConnectionBase::SetSendPolicy(io::SendPolicy const*)` installs a borrowed,
+optional policy for synchronous sends. Native plaintext and TLS transports support
+it. An adapter or custom transport without actual socket-progress support returns
+false without installing it. Clear the pointer with `SetSendPolicy(nullptr)` before
+the policy or its state dies, after all sends have retired; change it only between
+sends on the connection's owning cooperator. Installing and invoking it allocate
+no storage.
+
+The callback `Decision update(void*, size_t acceptedBytes, int64_t nowUs)` runs
+once before each socket-write attempt, after each positive socket write, and at a
+requested wakeup while blocked. HTTP dispatch and file or TLS staging do not repeat
+that pre-write check. Zero bytes mean a policy check, never progress. Encoding or copying into
+a userspace buffer does not count. For userspace TLS the count is the encrypted
+socket output, including record overhead; kernel TLS reports its socket syscall's
+accepted count. File sends count socket acceptance, not reading or staging pages.
+The callback must not yield, throw, or change the policy.
+
+Return `{0, nextWakeUs}` to continue, with an absolute `MonotonicMicros()` wakeup
+strictly after `nowUs`; zero requests no additional wakeup. Return a negative errno
+to fail the stream. A positive errno or a nonfuture wakeup is rejected with
+`-EINVAL`. The policy can implement a sliding rate floor or a separate duration
+bound without imposing either on other callers. Its timer wakes reevaluate the
+policy and retry socket readiness without refreshing the native inactivity clock.
+Context cancellation/deadlines and true socket inactivity remain independent. The
+policy is consulted before a cancellation's bounded final write too; a refusing
+policy suppresses it. As with other send failures, a policy refusal after entering
+the send makes the write stream terminal.
+
 ## Deterministic validation
 
 `coop_http_server_parser_tests` instantiates the production parser with a static scripted

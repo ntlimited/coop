@@ -23,6 +23,12 @@ namespace ssl
 
 int TrySend(Connection& conn, const void* buf, size_t size)
 {
+    return TrySend(conn, buf, size, nullptr);
+}
+
+int TrySend(Connection& conn, const void* buf, size_t size,
+             io::detail::SendProgress* progress)
+{
     if (conn.m_writeFailed || conn.m_finalSendAttempted) return -EPIPE;
     conn.m_finalSendAttempted = true;
     size = std::min(size, io::detail::SendProgress::MAX_WRITE);
@@ -31,13 +37,25 @@ int TrySend(Connection& conn, const void* buf, size_t size)
     {
         ssize_t n = ::send(conn.m_desc.m_fd, buf, size, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (n < 0) return fail(-errno);
+        if (n > 0 && progress)
+            if (int error = progress->Progress(static_cast<size_t>(n)); error < 0)
+                return fail(error);
         if (static_cast<size_t>(n) != size) conn.m_writeFailed = true;
         return static_cast<int>(n);
     }
+    BIO* output = SSL_get_wbio(conn.m_ssl);
+    uint64_t const before = conn.m_buffer ? 0 : BIO_number_written(output);
     errno = 0;
     int n = SSL_write(conn.m_ssl, buf, static_cast<int>(size));
     int savedErrno = errno;
     int error = n > 0 ? SSL_ERROR_NONE : SSL_get_error(conn.m_ssl, n);
+    if (!conn.m_buffer && progress)
+    {
+        uint64_t const written = BIO_number_written(output) - before;
+        if (written)
+            if (int refused = progress->Progress(static_cast<size_t>(written)); refused < 0)
+                return fail(refused);
+    }
     if (n <= 0)
     {
         if (error == SSL_ERROR_SYSCALL && savedErrno) return fail(-savedErrno);
@@ -52,6 +70,9 @@ int TrySend(Connection& conn, const void* buf, size_t size)
         if (bytes <= 0) return fail(-EIO);
         ssize_t sent = ::send(conn.m_desc.m_fd, conn.m_buffer, bytes,
                               MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent > 0 && progress)
+            if (int refused = progress->Progress(static_cast<size_t>(sent)); refused < 0)
+                return fail(refused);
         if (sent != bytes) return fail(sent < 0 ? -errno : -EAGAIN);
     }
     return n;
@@ -61,11 +82,15 @@ static int WaitSocket(Connection& conn, unsigned mask, bool killAware,
                       io::detail::SendProgress& progress)
 {
     time::Interval timeout;
-    if (int error = progress.Prepare(timeout); error < 0) return error;
-    if (timeout.count() > 0)
-        return killAware ? io::PollKill(conn.m_desc, mask, timeout)
-                         : io::Poll(conn.m_desc, mask, timeout);
-    return killAware ? io::PollKill(conn.m_desc, mask) : io::Poll(conn.m_desc, mask);
+    if (int error = progress.WaitTimeout(timeout); error < 0) return error;
+    int result = timeout.count() > 0
+        ? (killAware ? io::PollKill(conn.m_desc, mask, timeout)
+                     : io::Poll(conn.m_desc, mask, timeout))
+        : (killAware ? io::PollKill(conn.m_desc, mask) : io::Poll(conn.m_desc, mask));
+    // A policy wake must retry the write, not only re-arm readiness: a peer can
+    // free some socket space without crossing the writable notification mark.
+    // The caller reenters Prepare before its immediate write attempt.
+    return progress.RetryTimeout(result) ? 0 : result;
 }
 
 // Each send accepts at most one TLS record's plaintext. A successful return also
@@ -84,15 +109,25 @@ int SendImpl(Connection& conn, const void* buf, size_t size, bool killAware,
     for (;;)
     {
         time::Interval remaining;
-        if (int error = progress.Prepare(remaining); error < 0)
+        // A memory BIO retains its admission check through staging; FlushWrite
+        // consumes it before socket output. Socket BIO and kTLS write here.
+        int prepared = conn.m_buffer ? progress.Check(remaining) : progress.Prepare(remaining);
+        if (prepared < 0)
         {
-            if (error == -ECANCELED) return TrySend(conn, buf, size);
-            return fail(error);
+            if (prepared == -ECANCELED && !progress.PolicyFailed())
+                return TrySend(conn, buf, size, &progress);
+            return fail(prepared);
         }
         if (conn.m_ktlsTx)
         {
             ssize_t n = ::send(conn.m_desc.m_fd, buf, size, MSG_DONTWAIT | MSG_NOSIGNAL);
-            if (n >= 0) return static_cast<int>(n);
+            if (n >= 0)
+            {
+                if (n > 0)
+                    if (int error = progress.Progress(static_cast<size_t>(n)); error < 0)
+                        return fail(error);
+                return static_cast<int>(n);
+            }
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK) return fail(-errno);
             if (int error = WaitSocket(conn, POLLOUT, killAware, progress); error < 0)
@@ -109,7 +144,9 @@ int SendImpl(Connection& conn, const void* buf, size_t size, bool killAware,
         if (!conn.m_buffer)
         {
             uint64_t written = BIO_number_written(output) - before;
-            if (written) progress.Progress(static_cast<size_t>(written));
+            if (written)
+                if (int refused = progress.Progress(static_cast<size_t>(written)); refused < 0)
+                    return fail(refused);
         }
         if (n > 0)
         {
@@ -134,8 +171,9 @@ int SendImpl(Connection& conn, const void* buf, size_t size, bool killAware,
                 return fail(result);
             if (error == SSL_ERROR_WANT_READ)
             {
-                if (int result = progress.Prepare(remaining); result < 0) return fail(result);
+                if (int result = progress.WaitTimeout(remaining); result < 0) return fail(result);
                 int result = conn.FeedRead(killAware, remaining);
+                if (progress.RetryTimeout(result)) continue;
                 if (result <= 0) return fail(result < 0 ? result : -ECONNRESET);
             }
         }

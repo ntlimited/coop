@@ -13,6 +13,8 @@
 #include "detail/parser_buffer.hpp"
 #include "types.h"
 #include "coop/io/descriptor.h"
+#include "coop/io/send_policy.h"
+#include "coop/io/detail/send_progress.h"
 #include "coop/time/interval.h"
 
 namespace coop
@@ -143,6 +145,13 @@ struct ConnectionBase
         return Send(status, contentType,
                     std::span(static_cast<const std::byte*>(body), size));
     }
+    // Borrow until all synchronous sends using it retire; clear before its state
+    // dies. Set only between send calls on the connection's owning cooperator.
+    // False means the transport cannot provide actual socket progress; no policy
+    // was installed. Absent a policy, ordinary send behavior is unchanged.
+    //
+    virtual bool SetSendPolicy(io::SendPolicy const* policy) { return policy == nullptr; }
+
     virtual bool SendHeaders(int status, const char* contentType, size_t contentLength) = 0;
     // HTTP/1.0 streams are close-delimited: chunk markers and the terminator are omitted.
     // HTTP/1.1 retains chunked framing and persistence.
@@ -297,6 +306,12 @@ struct ConnectionImpl : ConnectionBase, detail::ParserBuffer<Derived>
     int64_t ReadBodyToFile(int fileFd, off_t offset) override;
     using ConnectionBase::Send;
     bool Send(int status, const char* contentType, std::span<const std::byte> body) override;
+    bool SetSendPolicy(io::SendPolicy const* policy) override
+    {
+        if (policy && (!policy->update || !Derived::kSupportsSendPolicy)) return false;
+        m_sendPolicy = policy;
+        return true;
+    }
     bool SendHeaders(int status, const char* contentType, size_t contentLength) override;
     bool BeginChunked(int status, const char* contentType) override;
     bool SendChunk(const void* data, size_t size) override;
@@ -342,19 +357,21 @@ struct ConnectionImpl : ConnectionBase, detail::ParserBuffer<Derived>
         return static_cast<Derived*>(this)->DoRecv(buf, size, flags, timeout);
     }
 
-    int TransportTrySend(const void* buf, size_t size)
+    int TransportTrySend(const void* buf, size_t size, io::detail::SendProgress& progress)
     {
-        return static_cast<Derived*>(this)->DoTrySend(buf, size);
+        return static_cast<Derived*>(this)->DoTrySend(buf, size, progress);
     }
 
-    int TransportSend(const void* buf, size_t size, time::Interval timeout)
+    int TransportSend(const void* buf, size_t size, time::Interval timeout,
+                      io::detail::SendProgress& progress)
     {
-        return static_cast<Derived*>(this)->DoSend(buf, size, timeout);
+        return static_cast<Derived*>(this)->DoSend(buf, size, timeout, progress);
     }
 
-    int TransportSendfile(int in_fd, off_t offset, size_t count, time::Interval timeout)
+    int TransportSendfile(int in_fd, off_t offset, size_t count, time::Interval timeout,
+                          io::detail::SendProgress& progress)
     {
-        return static_cast<Derived*>(this)->DoSendfile(in_fd, offset, count, timeout);
+        return static_cast<Derived*>(this)->DoSendfile(in_fd, offset, count, timeout, progress);
     }
 
     // Write buffer management
@@ -431,6 +448,7 @@ struct ConnectionImpl : ConnectionBase, detail::ParserBuffer<Derived>
     Context*        m_ctx;
     Cooperator*     m_co;
     time::Interval  m_timeout;
+    io::SendPolicy const* m_sendPolicy{nullptr};
 
     size_t          m_sendLen;
     size_t          m_sendSinceYield;
@@ -515,6 +533,14 @@ struct ConnectionImpl : ConnectionBase, detail::ParserBuffer<Derived>
 template<typename Transport>
 struct Connection final : ConnectionImpl<Connection<Transport>>
 {
+    static constexpr bool kSupportsSendPolicy = requires(
+        Transport& transport, const void* data, size_t size, int fd, off_t offset,
+        io::detail::SendProgress& progress)
+    {
+        transport.Send(data, size, progress);
+        transport.TrySend(data, size, progress);
+        transport.Sendfile(fd, offset, size, progress);
+    };
     static constexpr bool kSpliceable = Transport::kSpliceable;
 
     // Trailing bytes needed for Allocate: recv buffer + send buffer.
@@ -548,21 +574,35 @@ struct Connection final : ConnectionImpl<Connection<Transport>>
         return m_transport.Recv(buf, size, flags, timeout);
     }
 
-    int DoTrySend(const void* buf, size_t size)
+    int DoTrySend(const void* buf, size_t size, io::detail::SendProgress& progress)
     {
+        if constexpr (kSupportsSendPolicy)
+            if (progress.HasPolicy()) return m_transport.TrySend(buf, size, progress);
         if constexpr (requires { m_transport.TrySend(buf, size); })
             return m_transport.TrySend(buf, size);
         return -EAGAIN;
     }
 
-    int DoSend(const void* buf, size_t size, time::Interval timeout)
+    int DoSend(const void* buf, size_t size, time::Interval timeout,
+               io::detail::SendProgress& progress)
     {
-        return m_transport.Send(buf, size, timeout);
+        // Without a policy the transport owns its original nested timeout slice.
+        if constexpr (kSupportsSendPolicy)
+            if (progress.HasPolicy()) return m_transport.Send(buf, size, progress);
+        int result = m_transport.Send(buf, size, timeout);
+        if (result > 0) progress.Progress(static_cast<size_t>(result));
+        return result;
     }
 
-    int DoSendfile(int in_fd, off_t offset, size_t count, time::Interval timeout)
+    int DoSendfile(int in_fd, off_t offset, size_t count, time::Interval timeout,
+                   io::detail::SendProgress& progress)
     {
-        return m_transport.Sendfile(in_fd, offset, count, timeout);
+        if constexpr (kSupportsSendPolicy)
+            if (progress.HasPolicy())
+                return m_transport.Sendfile(in_fd, offset, count, progress);
+        int result = m_transport.Sendfile(in_fd, offset, count, timeout);
+        if (result > 0) progress.Progress(static_cast<size_t>(result));
+        return result;
     }
 
     Transport       m_transport;

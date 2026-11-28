@@ -11,6 +11,8 @@ namespace coop
 namespace io
 {
 
+namespace detail { struct SendProgress; }
+
 namespace ssl
 {
 
@@ -37,6 +39,8 @@ int SendfileKill(Connection& conn, int in_fd, off_t offset, size_t count);
 //
 int SendfileKill(Connection& conn, int in_fd, off_t offset, size_t count,
                  time::Interval timeout);
+int SendfileKill(Connection& conn, int in_fd, off_t offset, size_t count,
+                 io::detail::SendProgress& progress);
 int SendfileAllKill(Connection& conn, int in_fd, off_t offset, size_t count);
 
 } // end namespace coop::io::ssl

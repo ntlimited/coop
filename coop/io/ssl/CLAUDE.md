@@ -15,8 +15,9 @@ ssl::Connection conn(sslCtx, desc, buffer, sizeof(buffer));
 
 OpenSSL operates on the real socket fd via `SSL_set_fd`. The handshake uses `io::Poll` for
 cooperative waiting on WANT_READ/WANT_WRITE. After handshake, if kTLS activates,
-`ssl::Send`/`ssl::Recv` bypass OpenSSL entirely — `io::Send`/`io::Recv` go straight to the
-kernel which handles crypto transparently. No staging buffer needed.
+sending bypasses OpenSSL; receiving keeps OpenSSL record/alert interpretation while the
+kernel handles decryption. Bare TCP EOF is a truncation error, and only authenticated
+`close_notify` is a clean TLS close. No staging buffer needed.
 ```cpp
 sslCtx.EnableKTLS();  // must be called before creating connections
 ssl::Connection conn(sslCtx, desc, ssl::SocketBio{});
@@ -41,8 +42,8 @@ in benchmarks).
 ## Data Path Dispatch
 
 In `ssl::Send` and `ssl::Recv`:
-1. `m_ktlsTx`/`m_ktlsRx` true -> `write()`/`read()` directly + `io::Poll` on EAGAIN
-   (zero OpenSSL involvement; synchronous when socket buffer available)
+1. `m_ktlsTx` true -> direct socket writes + `io::Poll` on EAGAIN. kTLS RX uses
+   `SSL_read` over the kernel-decrypting socket BIO to retain TLS control-record semantics.
 2. `m_buffer == nullptr` (socket BIO, no kTLS) -> `SSL_write`/`SSL_read` + `io::Poll`
 3. `m_buffer != nullptr` (memory BIO) -> existing `FlushWrite`/`FeedRead` path
 

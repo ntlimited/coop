@@ -67,12 +67,12 @@ struct SendPair
     std::unique_ptr<coop::io::ssl::Connection> clientTls;
     std::unique_ptr<coop::io::ssl::Connection> serverTls;
 
-    explicit SendPair(SendTransport kind)
+    explicit SendPair(SendTransport kind, int protocolVersion = TLS1_2_VERSION, bool tcp = false)
     : fds{-1, -1}
     , client(coop::io::borrowed, -1)
     , server(coop::io::borrowed, -1)
     {
-        if (kind == SendTransport::Ktls)
+        if (kind == SendTransport::Ktls || tcp)
         {
             coop::io::Descriptor listener(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
             sockaddr_in address{};
@@ -102,7 +102,7 @@ struct SendPair
         int size = 4096;
         EXPECT_EQ(setsockopt(server.m_fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
         if (kind == SendTransport::Plaintext) return;
-        MakeCertificate();
+        MakeCertificate(protocolVersion);
         if (kind == SendTransport::Ktls)
         {
             clientContext.EnableKTLS();
@@ -146,7 +146,7 @@ struct SendPair
         }
     }
 
-    void MakeCertificate()
+    void MakeCertificate(int protocolVersion)
     {
         std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> generator(
             EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr), EVP_PKEY_CTX_free);
@@ -171,8 +171,8 @@ struct SendPair
         ASSERT_GT(X509_sign(cert.get(), key.get(), EVP_sha256()), 0);
         ASSERT_EQ(SSL_CTX_use_certificate(serverContext.m_ctx, cert.get()), 1);
         ASSERT_EQ(SSL_CTX_use_PrivateKey(serverContext.m_ctx, key.get()), 1);
-        ASSERT_EQ(SSL_CTX_set_max_proto_version(serverContext.m_ctx, TLS1_2_VERSION), 1);
-        ASSERT_EQ(SSL_CTX_set_max_proto_version(clientContext.m_ctx, TLS1_2_VERSION), 1);
+        ASSERT_EQ(SSL_CTX_set_max_proto_version(serverContext.m_ctx, protocolVersion), 1);
+        ASSERT_EQ(SSL_CTX_set_max_proto_version(clientContext.m_ctx, protocolVersion), 1);
     }
 
     static void Transfer(SSL* from, SSL* to)

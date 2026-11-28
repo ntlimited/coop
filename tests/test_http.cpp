@@ -4508,7 +4508,11 @@ TEST(HttpTest, TlsClosureAlertDoesNotWaitForPeerAndHonorsWriteBounds)
             EXPECT_EQ(expired->serverTls->ShutdownWriteKill(std::chrono::milliseconds(30)), 0);
             EXPECT_EQ(ctx->WhyKilled(), coop::KillCause::Deadline);
             EXPECT_NE(SSL_get_shutdown(expired->serverTls->m_ssl) & SSL_SENT_SHUTDOWN, 0);
-            EXPECT_EQ(expired->Recv(&byte, 1), 0);
+            // Observe the delivered alert through bounded cleanup IO: this context
+            // is killed, so an ordinary RecvKill correctly refuses even ready input.
+            EXPECT_EQ(coop::io::ssl::Recv(*expired->clientTls, &byte, 1,
+                                          std::chrono::milliseconds(30)), 0);
+            EXPECT_NE(SSL_get_shutdown(expired->clientTls->m_ssl) & SSL_RECEIVED_SHUTDOWN, 0);
         }, {.stackSize = 65536});
     }
 }

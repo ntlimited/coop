@@ -35,6 +35,23 @@ namespace detail
     template<typename>
     using AlwaysCoordinatorPtr = Coordinator*;
 
+    // Ready coordination waits must observe the same cancellation gate as waits that park.
+    // Completed IO observes the kill/deadline diagnosis while preserving its kernel result.
+    //
+    inline bool KillAwareWaitCancelled(Context* ctx)
+    {
+        if (ctx->IsKilled())
+        {
+            return true;
+        }
+        if (ctx->DeadlineUs() != 0 && ctx->RemainingUs() == 0) [[unlikely]]
+        {
+            ctx->KillSelf(KillCause::Deadline);
+            return true;
+        }
+        return false;
+    }
+
 } // end coop::detail
 
 // CoordinateWith blocks the calling context until one of the given coordinators or signals is
@@ -239,13 +256,18 @@ CoordinationResult CoordinateWith(Args... args)
 // Marked cold/noinline so its body (the timeout-append instantiation, which pulls in
 // io::Handle + Timeout) never bloats the hot CoordinateWithKill body — inlining it there
 // doubled the uncontended kill-aware wait in microbenchmarks. The no-deadline case (the
-// universal case today) pays only one predicted-not-taken branch on m_deadlineUs.
+// universal case today) does not construct a timeout.
 //
 template<typename... Args>
 [[gnu::noinline, gnu::cold]]
 CoordinationResult CoordinateWithKillDeadline(Context* ctx, Args... args)
 {
     int64_t remainingUs = ctx->RemainingUs();
+    if (remainingUs == 0)
+    {
+        ctx->KillSelf(KillCause::Deadline);
+        return CoordinationResult { static_cast<size_t>(-1), nullptr };
+    }
     auto budget = std::chrono::microseconds(remainingUs);
     auto result = CoordinateWith(ctx, ctx->GetKilledSignal(),
                                  std::forward<Args>(args)..., time::Interval(budget));
@@ -276,23 +298,23 @@ CoordinationResult CoordinateWithKillDeadline(Context* ctx, Args... args)
 template<typename... Args>
 CoordinationResult CoordinateWithKill(Context* ctx, Args... args)
 {
+    if (detail::KillAwareWaitCancelled(ctx))
+    {
+        return CoordinationResult { static_cast<size_t>(-1), nullptr };
+    }
+
     // Fast path for the common case: single Coordinator*, not killed, uncontended.
     // Bypasses MultiCoordinator construction entirely — avoids 2 Coordinated objects,
     // 2 array stores, and the TryAcquire loop overhead. This is the explicit kill-aware
     // IO hot path used by Handle::WaitKill and callsites that compose async handles directly.
     //
-    // Safety: scheduling is cooperative, so nothing can change between IsKilled() and
-    // TryAcquire(). If TryAcquire succeeds we never blocked, so the kill signal never
-    // had a chance to fire. If TryAcquire fails, we fall through to the full
+    // Safety: scheduling is cooperative, so another context cannot kill this one between
+    // the cancellation gate and TryAcquire(). If TryAcquire succeeds we never blocked.
+    // If TryAcquire fails, we fall through to the full
     // MultiCoordinator path which multiplexes the kill signal properly.
     //
     if constexpr (sizeof...(Args) == 1 && (std::is_same_v<Args, Coordinator*> && ...))
     {
-        if (ctx->IsKilled())
-        {
-            return CoordinationResult { static_cast<size_t>(-1), nullptr };
-        }
-
         Coordinator* coord = [](Coordinator* c) { return c; }(args...);
         if (coord->TryAcquire(ctx))
         {
@@ -300,8 +322,7 @@ CoordinationResult CoordinateWithKill(Context* ctx, Args... args)
         }
     }
 
-    // Deadline enforcement, zero-cost when unset: one predicted-not-taken branch on the
-    // context's deadline field, and the whole deadline body lives out-of-line (above).
+    // Bound a pending wait by the deadline; the timeout body lives out-of-line (above).
     // When a deadline is set and the caller passed no timeout of its own, the remaining
     // budget bounds the wait so a request's DNS + connect + TLS + read draw from one
     // inherited budget. The constexpr gate uses the same trailing-timeout predicate as

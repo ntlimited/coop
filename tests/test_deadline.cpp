@@ -4,6 +4,8 @@
 #include "coop/cooperator.h"
 #include "coop/coordinator.h"
 #include "coop/coordinate_with.h"
+#include "coop/io/handle.h"
+#include "coop/io/uring.h"
 #include "coop/self.h"
 
 #include "test_helpers.h"
@@ -83,6 +85,134 @@ TEST(DeadlineTest, CallerTimeoutNotDoubleApplied)
         auto result = coop::CoordinateWithKill(ctx, &coord,
                                                std::chrono::milliseconds(30));
         EXPECT_TRUE(result.TimedOut());
+        EXPECT_FALSE(ctx->IsKilled());
+    });
+}
+
+TEST(DeadlineTest, ExpiredDeadlineRejectsAvailableCoordinator)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Coordinator coord;
+        ctx->SetDeadline(ctx->GetCooperator()->NowUs() - 1);
+
+        auto result = coop::CoordinateWithKill(ctx, &coord);
+
+        EXPECT_TRUE(result.Killed());
+        EXPECT_TRUE(ctx->IsKilled());
+        EXPECT_EQ(ctx->WhyKilled(), coop::KillCause::Deadline);
+        EXPECT_FALSE(coord.IsHeld());
+    });
+}
+
+TEST(DeadlineTest, LiveDeadlineAcquiresAvailableCoordinator)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Coordinator coord;
+        ctx->SetDeadlineIn(std::chrono::seconds(10));
+
+        auto result = coop::CoordinateWithKill(ctx, &coord);
+
+        EXPECT_FALSE(result.Killed());
+        EXPECT_EQ(result.coordinator, &coord);
+        EXPECT_EQ(result.index, 0u);
+        EXPECT_FALSE(ctx->IsKilled());
+        EXPECT_TRUE(coord.IsHeld());
+        coord.Release(ctx, false);
+    });
+}
+
+TEST(DeadlineTest, ExpiredDeadlineRejectsAvailableCoordinatorWithTimeout)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Coordinator coord;
+        ctx->SetDeadline(ctx->GetCooperator()->NowUs() - 1);
+
+        auto result = coop::CoordinateWithKill(ctx, &coord, std::chrono::seconds(10));
+
+        EXPECT_TRUE(result.Killed());
+        EXPECT_EQ(ctx->WhyKilled(), coop::KillCause::Deadline);
+        EXPECT_FALSE(coord.IsHeld());
+    });
+}
+
+TEST(DeadlineTest, ExpiredDeadlineRejectsAvailableCoordinators)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Coordinator first;
+        coop::Coordinator second;
+        ctx->SetDeadline(ctx->GetCooperator()->NowUs() - 1);
+
+        auto result = coop::CoordinateWithKill(ctx, &first, &second);
+
+        EXPECT_TRUE(result.Killed());
+        EXPECT_EQ(ctx->WhyKilled(), coop::KillCause::Deadline);
+        EXPECT_FALSE(first.IsHeld());
+        EXPECT_FALSE(second.IsHeld());
+    });
+}
+
+TEST(DeadlineTest, WaitKillPreservesReapedCompletionAfterKill)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Coordinator coord;
+        auto* ring = coop::GetUring();
+        coop::io::Handle handle(ctx, ring, &coord);
+        auto* sqe = ring->GetSqe();
+        ASSERT_NE(sqe, nullptr);
+        io_uring_prep_nop(sqe);
+        handle.Submit(sqe);
+        ASSERT_EQ(handle.Wait(), 0);
+
+        ctx->KillSelf(coop::KillCause::Drain);
+
+        EXPECT_EQ(handle.WaitKill(), 0);
+        EXPECT_EQ(handle.Result(), 0);
+        EXPECT_EQ(ctx->WhyKilled(), coop::KillCause::Drain);
+    });
+}
+
+TEST(DeadlineTest, WaitKillPreservesReapedCompletionAfterDeadline)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Coordinator coord;
+        auto* ring = coop::GetUring();
+        coop::io::Handle handle(ctx, ring, &coord);
+        auto* sqe = ring->GetSqe();
+        ASSERT_NE(sqe, nullptr);
+        io_uring_prep_nop(sqe);
+        handle.Submit(sqe);
+        ASSERT_EQ(handle.Wait(), 0);
+        ctx->SetDeadline(ctx->GetCooperator()->NowUs() - 1);
+
+        EXPECT_EQ(handle.WaitKill(), 0);
+        EXPECT_EQ(handle.Result(), 0);
+        EXPECT_TRUE(ctx->IsKilled());
+        EXPECT_EQ(ctx->WhyKilled(), coop::KillCause::Deadline);
+    });
+}
+
+TEST(DeadlineTest, WaitKillPreservesReapedCompletionWithLiveDeadline)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Coordinator coord;
+        auto* ring = coop::GetUring();
+        coop::io::Handle handle(ctx, ring, &coord);
+        auto* sqe = ring->GetSqe();
+        ASSERT_NE(sqe, nullptr);
+        io_uring_prep_nop(sqe);
+        handle.Submit(sqe);
+        ASSERT_EQ(handle.Wait(), 0);
+        ctx->SetDeadlineIn(std::chrono::seconds(10));
+
+        EXPECT_EQ(handle.WaitKill(), 0);
+        EXPECT_EQ(handle.Result(), 0);
         EXPECT_FALSE(ctx->IsKilled());
     });
 }

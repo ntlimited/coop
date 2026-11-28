@@ -325,12 +325,13 @@ add_executable(coop_tests
     tests/test_coop_var.cpp
     tests/test_ws.cpp
 )
-# The completion observer wraps Handle::Callback at link time. LTO can inline that call
-# before wrapping, so tests use a native Uring object with the same runtime compile settings.
-# It resolves Uring symbols before the archive; production libcoop retains its LTO object.
-# Release tests therefore cover ordinary CQE dispatch without cross-TU optimization of Uring.
+# Completion and timeout-cleanup observers wrap Handle::Callback and the Handle destructor.
+# LTO can inline those calls before wrapping, so tests use native Uring and Handle objects
+# with the same runtime compile settings. They resolve those symbols before the archive;
+# production libcoop retains its LTO objects. Release tests cover ordinary CQE dispatch and
+# teardown without cross-TU optimization of these two implementations.
 #
-add_library(coop_test_completion_dispatch OBJECT coop/io/uring.cpp)
+add_library(coop_test_completion_dispatch OBJECT coop/io/uring.cpp coop/io/handle.cpp)
 set_property(TARGET coop_test_completion_dispatch PROPERTY INTERPROCEDURAL_OPTIMIZATION FALSE)
 target_link_libraries(coop_test_completion_dispatch PRIVATE coop)
 target_compile_options(coop_test_completion_dispatch PRIVATE

@@ -2,12 +2,15 @@
 #include <chrono>
 #include <cstdarg>
 #include <cerrno>
+#include <csignal>
+#include <fcntl.h>
 #include <liburing.h>
 #include <mutex>
 #include <new>
 #include <pthread.h>
 #include <random>
 #include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <sys/syscall.h>
@@ -394,17 +397,93 @@ void Cooperator::WakeCooperator(char const* site)
 
 bool Cooperator::RetireSubmissionDrainer(bool shutdownKillDone, Context::Handle& drainer)
 {
-    // Admitted replies and cleanup still need the eventfd wake source. Once only its own read
-    // remains, shutdown must cancel it before any kernel park, including after idle polling.
+    // Live contexts may still be completing unconditional waits or cleanup. Retain the wake
+    // source until the drainer is the only context and only its own read remains.
     //
     if (!shutdownKillDone || !drainer || m_completionWaits != 0 || !m_yielded.IsEmpty() ||
         !m_pendingContinuations.IsEmpty() || m_uring.PendingOps() != 1 ||
+        m_contexts.Peek() != drainer.m_context || m_contexts.Next(drainer.m_context) != nullptr ||
         drainer.m_context->IsKilled())
         return false;
 
     // Scheduler-owned cleanup cannot depend on another stack allocation.
     drainer.m_context->KillSelf(KillCause::Kill);
     return true;
+}
+
+// A wake service can receive more shutdown writes, but cannot complete an application wait.
+// Exclude only its actual blocked read. All other completion sources must drain first; timers
+// are separate because their kernel wake is deliberately not counted by PendingOps().
+//
+void Cooperator::CheckShutdownInvariant(bool shutdownKillDone, Context::Handle const& drainer)
+{
+    if (!shutdownKillDone || !m_yielded.IsEmpty() || !m_pendingContinuations.IsEmpty() ||
+        m_hasSubmissions.load(std::memory_order_acquire) || m_completionWaits != 0 ||
+        !m_timers.Empty())
+        return;
+
+    Context* wakeContext = drainer.m_context;
+    bool const wakeBlocked = wakeContext && wakeContext->m_state == SchedulerState::BLOCKED;
+    size_t const stuck = m_blocked.Size() - size_t(wakeBlocked);
+    if (stuck && m_uring.PendingOps() <= int(wakeBlocked))
+        FailShutdownInvariant(stuck, wakeContext);
+}
+
+[[noreturn]] void Cooperator::FailShutdownInvariant(size_t stuck, Context* wakeContext) noexcept
+{
+    // This frame is allocated only on failure, on the native scheduler stack. Keep the message
+    // bounded without allocating or borrowing any context after the handler is invoked.
+    //
+    char diagnostic[2048];
+    size_t used = snprintf(diagnostic, sizeof(diagnostic),
+                           "coop: shutdown invariant: %s: %zu stuck context(s)",
+                           m_name[0] ? m_name : "[unnamed]", stuck);
+    m_blocked.Visit([&](Context* ctx) -> bool
+    {
+        if (ctx != wakeContext)
+        {
+            int written = snprintf(diagnostic + used, sizeof(diagnostic) - used,
+                                   "; %s", ctx->GetName());
+            if (written > 0)
+                used += std::min(size_t(written), sizeof(diagnostic) - used - 1);
+        }
+        return used < sizeof(diagnostic) - 1;
+    });
+
+    // Applications can select an immediate process exit without touching a diagnostic sink.
+    // A returning handler cannot authorize abandoning the blocked contexts.
+    //
+    if (m_shutdownInvariantHandler)
+        m_shutdownInvariantHandler(*this, diagnostic);
+
+    // A fatal diagnostic cannot wait on stdio locks, pipe capacity or a remote file system.
+    // Pin the descriptor identity before inspecting it. Socket sends have a per-call nonblocking
+    // flag; pipes and pseudo-terminals can be reopened with a private nonblocking file description.
+    // Skip other sinks rather than risk delaying termination, and never change a shared OFD's flags.
+    //
+    diagnostic[used++] = '\n';
+    int const sink = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
+    if (sink >= 0 && send(sink, diagnostic, used, MSG_DONTWAIT | MSG_NOSIGNAL) < 0 &&
+        errno == ENOTSOCK)
+    {
+        char descriptorPath[64], target[64];
+        snprintf(descriptorPath, sizeof(descriptorPath), "/proc/self/fd/%d", sink);
+        ssize_t const length = readlink(descriptorPath, target, sizeof(target) - 1);
+        if (length >= 0)
+        {
+            target[length] = '\0';
+            if (strncmp(target, "pipe:[", 6) == 0 || strncmp(target, "/dev/pts/", 9) == 0)
+            {
+                int const output = open(descriptorPath, O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+                sigset_t signals;
+                sigemptyset(&signals);
+                sigaddset(&signals, SIGPIPE);
+                if (output >= 0 && pthread_sigmask(SIG_BLOCK, &signals, nullptr) == 0)
+                    (void)write(output, diagnostic, used);
+            }
+        }
+    }
+    abort();
 }
 
 // Only the final idle boundary uses the tiered protocol. Poll flushes pending native IO
@@ -418,7 +497,9 @@ void Cooperator::WaitTiered(bool shutdownKillDone, Context::Handle& submissionDr
         ServiceExpiredTimers();
         if (RetireSubmissionDrainer(shutdownKillDone, submissionDrainer))
             return true;
-        return (shutdownKillDone && m_completionWaits == 0 && m_uring.PendingOps() == 0) ||
+        CheckShutdownInvariant(shutdownKillDone, submissionDrainer);
+        return (shutdownKillDone && m_blocked.IsEmpty() && m_completionWaits == 0 &&
+                m_uring.PendingOps() == 0) ||
                (m_shutdown.load(detail::kLoadFlag) && !shutdownKillDone) ||
                m_hasSubmissions.load(std::memory_order_acquire) || !m_yielded.IsEmpty() ||
                !m_pendingContinuations.IsEmpty();
@@ -848,7 +929,7 @@ void Cooperator::Launch()
     bool shutdownKillDone = false;
 
     while (wakeReady &&
-           (!m_yielded.IsEmpty() || !m_shutdown.load(detail::kLoadFlag)
+           (!m_yielded.IsEmpty() || !m_blocked.IsEmpty() || !m_shutdown.load(detail::kLoadFlag)
                                  || !shutdownKillDone
                                  || !m_pendingContinuations.IsEmpty()
                                  || m_uring.PendingOps() > 0
@@ -862,8 +943,9 @@ void Cooperator::Launch()
         }
 
         // When shutdown is requested, kill all live contexts from within the cooperator's
-        // thread so they can exit naturally. This only needs to happen once; killed contexts
-        // will check IsKilled() when resumed and return.
+        // thread so they can exit naturally. Kill-aware waits wake immediately; unconditional
+        // waits retain their completion condition. Idle shutdown diagnoses a wait with no remaining
+        // completion source instead of abandoning it or parking forever.
         //
         if (m_shutdown.load(detail::kLoadFlag) && !shutdownKillDone)
         {
@@ -943,6 +1025,8 @@ void Cooperator::Launch()
             //
             if (RetireSubmissionDrainer(shutdownKillDone, submissionDrainer))
                 continue;
+
+            CheckShutdownInvariant(shutdownKillDone, submissionDrainer);
 
             // No runnable contexts. Sleep in io_uring until the next CQE instead of spinning.
             // The submission drainer's eventfd read is an ordinary in-flight uring op, so
@@ -1467,10 +1551,9 @@ void Cooperator::ArmTimerKernel(int64_t deadlineUs, bool update)
     assert(sqe);
     if (!update)
     {
-        // Fresh timeout. Deliberately not counted in Uring::PendingOps(): a lingering far-future
-        // timer must not hold the shutdown loop open. Queue registrations are passive during
-        // shutdown: metadata owners may cancel them after join. Counted IO and admitted
-        // completion replies govern teardown, independently of these deadlines.
+        // Fresh timeout. Deliberately not counted in Uring::PendingOps(): a passive far-future
+        // registration must not hold shutdown open. Contexts waiting on a timer retain the loop
+        // independently; metadata owners without waiters may cancel their registrations after join.
         //
         io_uring_prep_timeout(sqe, &m_timerTs, 0, IORING_TIMEOUT_ABS);
         io_uring_sqe_set_data(sqe, reinterpret_cast<void*>(detail::kTimerTag));

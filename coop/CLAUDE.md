@@ -45,11 +45,12 @@ and `BLOCKED` (waiting for a coordinator release, e.g. IO completion or lock acq
 
 The cooperator loop in `Cooperator::Launch()`:
 ```
-while (has yielded contexts OR not shutdown OR shutdown kill not done):
-    1. If shutdown requested and kill not done: drain submissions, spawn kill context
+while (has yielded/blocked contexts OR not shutdown OR shutdown kill not done OR pending work):
+    1. If shutdown requested and kill not done: drain submissions, deliver unscheduled kills
     2. If yielded list empty:
        a. Poll io_uring + opportunistically drain submissions
-       b. If still no runnable contexts: WaitAndPoll() blocks until the next CQE
+       b. After shutdown, diagnose blocked contexts when no application completion source remains
+       c. Otherwise WaitAndPoll() blocks until the next CQE
           (ordinary IO completion or the submission-drainer eventfd read)
     3. Drain submissions, then pop up to 16 yielded contexts, Resume each one:
        - After each Resume returns (context yielded/blocked/exited): poll io_uring
@@ -69,24 +70,44 @@ final idle wait; HOT and SEMI-COLD notifications increment an isolated doorbell 
 COLD notifications send MSG_RING from a separately serialized sender ring. The MSG_RING backend
 has no submission drainer or eventfd; unsupported kernels retain both through the eventfd fallback.
 The doorbell generation and state share one atomic word so the final COLD CAS cannot miss a
-store-only notification. Shutdown with pending
-cleanup IO may still park; shutdown with no blocked work or pending IO reaches loop exit.
+store-only notification. Shutdown with pending cleanup IO, timers or registered completion waits
+may still park. The inner readiness check diagnoses an unretirable blocked context before parking;
+shutdown with no live contexts or pending work reaches loop exit.
 See `docs/tiered_wake_01.md` for the ordering proof and ISA/power limits.
 
 **Shutdown sequence**: `Shutdown()` sets `m_shutdown` flag and writes to the eventfd.
-The owner loop visits all live contexts and fires their kill
-signals (`schedule=false` -> moved to yielded, not immediately switched to). Handlers that
+The owner loop visits all live application contexts and fires their kill
+signals (`schedule=false` -> kill-aware waiters move to yielded without immediately switching).
+Handlers that
 loop (accept loops, read loops) must use an explicit wake path — generated blocking `*Kill`
 wrappers, explicit `CoordinateWithKill` composition, timeouts, or a socket shutdown guard.
-Handle destructors run Cancel + Flash during stack unwind, draining in-flight IO.
-The eventfd drainer remains alive for registered countdown waits (including dispatch replies), runnable cleanup, continuations and
-other counted IO. Retirement is checked after idle polling and continuation draining,
-including polls inside the tiered wait, before kernel parking. Once only the drainer's own
-read remains, shutdown cancels it rather than parking on it indefinitely.
+Handle destructors run Cancel + Flash during stack unwind, draining in-flight IO. Ordinary waits
+remain unconditional: shutdown requests cancellation but cannot prove that a resource, child or
+borrowed state has finished. The scheduler retains every live context through actual retirement.
+Producers must still satisfy ordinary waits. Once kills, runnable work, continuations, submissions,
+counted application IO, timer registrations and registered completion waits have drained, remaining
+blocked contexts cannot retire: the scheduler invokes its shutdown-invariant handler instead of
+returning or waiting indefinitely. The wake service itself is excluded from this diagnostic.
 
-**Important**: the loop condition includes `!shutdownKillDone` (guarantees the kill logic runs
-even when all contexts are blocked) and `m_uring.PendingOps() > 0` (keeps the loop alive to
-poll io_uring for cancel CQEs while Handle destructors drain in-flight operations).
+`SetShutdownInvariantHandler` configures one cooperator, before Launch or on its owner thread. The
+handler receives a borrowed bounded diagnostic with the stuck count and available context names;
+spawn sites are not stored. It must not throw, block or return. A null or returning handler selects
+the default: best-effort nonblocking stderr output, then abort. Output uses socket/pipe/pseudo-terminal
+sinks only, so an unavailable sink or a potentially blocking file can lose the diagnostic but cannot
+delay the abort. Applications can choose an immediate exit without touching any output sink.
+
+The eventfd drainer remains alive for every other context, registered countdown waits (including
+dispatch replies), continuations and other counted IO. Retirement is checked after idle polling
+and continuation draining,
+including polls inside the tiered wait, before kernel parking. Once only the drainer's own
+read remains and every other context has retired, shutdown cancels it rather than parking on it
+indefinitely.
+
+**Important**: the loop condition includes blocked contexts (ordinary waits and retirement joins),
+`!shutdownKillDone` (guarantees the kill logic runs even when all contexts are blocked) and
+`m_uring.PendingOps() > 0` (keeps the loop alive to poll io_uring for cancel CQEs while Handle
+destructors drain in-flight operations). Passive timer registrations alone do not retain shutdown;
+contexts waiting on those timers do.
 
 **Context switch** (`detail/context_switch.{S,h,cpp}`): the asm core `_coop_switch_context`
 saves all callee-saved registers and swaps the stack; `ContextSwitch` is a plain compiler-visible

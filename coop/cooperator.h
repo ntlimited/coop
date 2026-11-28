@@ -68,6 +68,10 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
         return m_scheduled;
     }
 
+    // Run until shutdown has been requested and all contexts, continuations, counted IO and
+    // registered completion waits have retired. If only unretirable blocked contexts remain,
+    // invoke the shutdown-invariant handler instead of returning or parking indefinitely.
+    //
     void Launch();
 
     // Observation only: useful for diagnostics, never a substitute for publishing a notification.
@@ -293,7 +297,23 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     static constexpr uint32_t kDefaultDrainPeekStride = 16;
     static constexpr uint32_t kDefaultDrainBudget = 256;
 
+    // Close submission admission and request cancellation of live contexts on the owner thread.
+    // This does not satisfy unconditional waits: their producers must still complete them before
+    // Launch can return, including waits used by cleanup and attached-child retirement.
+    //
     void Shutdown();
+
+    // Configure before Launch, or on this cooperator's owner thread. A null handler selects
+    // the default: a best-effort diagnostic to stderr followed by abort. The handler runs on
+    // the scheduler thread after shutdown drains every available completion source. It must
+    // not block, throw or return; a returning handler falls back to the default. The diagnostic
+    // is borrowed for this call and includes the stuck count and available context names.
+    //
+    using ShutdownInvariantHandler = void (*)(Cooperator&, char const*) noexcept;
+    void SetShutdownInvariantHandler(ShutdownInvariantHandler handler) noexcept
+    {
+        m_shutdownInvariantHandler = handler;
+    }
 
     static void ShutdownAll();
 
@@ -606,6 +626,9 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     void SpawnFromSubmission(SubmissionEntry* entry);
     void DrainRemainingSubmissions();
 
+    ShutdownInvariantHandler m_shutdownInvariantHandler{nullptr};
+    void CheckShutdownInvariant(bool shutdownKillDone, Context::Handle const& drainer);
+    [[noreturn]] void FailShutdownInvariant(size_t stuck, Context* wakeContext) noexcept;
     bool RetireSubmissionDrainer(bool shutdownKillDone, Context::Handle& drainer);
     void WaitTiered(bool shutdownKillDone, Context::Handle& submissionDrainer);
     detail::Doorbell m_doorbell;

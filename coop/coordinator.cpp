@@ -16,15 +16,6 @@ namespace coop
 static_assert(alignof(Context) >= 4 && alignof(Continuation) >= 4,
     "Coordinated packs two flag bits into the low bits of the waiter pointer");
 
-namespace detail
-{
-bool CooperatorIsShuttingDown()
-{
-    auto* co = Cooperator::thread_cooperator;
-    return co != nullptr && co->IsShuttingDown();
-}
-}
-
 Coordinator::Coordinator()
 : m_held(false)
 {

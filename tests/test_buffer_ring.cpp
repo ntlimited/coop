@@ -355,6 +355,34 @@ TEST(BufferRingContractTest, InvertedKernelLearnsAcceptedAbiAndPairsCleanup)
         });
 }
 
+TEST(BufferRingContractTest, AffectedUbuntuKernelSupportsRegistrationByDefault)
+{
+    InFreshProcess(
+        []
+        {
+            BufferRingKernel fake;
+            fake.release = "6.8.0-142-generic";
+            fake.version = "#142-Ubuntu SMP PREEMPT_DYNAMIC";
+            coop::io::Uring uring;
+            uring.Ring()->ring_fd = 123;
+            {
+                coop::io::BufferRing ring(27, 16, 256);
+                ASSERT_EQ(ring.Register(uring), kWorkaroundEnabled ? 0 : -EINVAL);
+                ASSERT_EQ(fake.registrations.size(), kWorkaroundEnabled ? 2u : 1u);
+                EXPECT_EQ(fake.registrations.front().resv[0], 0u);
+                if (kWorkaroundEnabled)
+                {
+                    EXPECT_EQ(fake.registrations.back().resv[0], 1u);
+                    ExpectSeeded(ring, fake.mapping);
+                }
+            }
+            EXPECT_EQ(fake.compatUnregisters, kWorkaroundEnabled ? 1 : 0);
+            EXPECT_EQ(fake.compatUnmaps, kWorkaroundEnabled ? 1 : 0);
+            EXPECT_EQ(fake.normalUnregisters, 0);
+            ExpectUnmapped(fake.mapping);
+        });
+}
+
 TEST(BufferRingContractTest, UnrelatedKernelFamilyNeverRetriesOrCachesReservedFields)
 {
     for (const char* release : {"6.8.0", "6.8.1-149-generic", "6.9.0-149-generic", "6.18.36"})

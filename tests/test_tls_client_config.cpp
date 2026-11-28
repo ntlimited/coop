@@ -6,6 +6,7 @@
 
 #include <openssl/err.h>
 #include <openssl/pem.h>
+#include <openssl/sslerr.h>
 #include <openssl/x509v3.h>
 
 #include "coop/io/descriptor.h"
@@ -254,6 +255,69 @@ TEST_F(TlsClientConfigTest, TrustInputCanBeReleasedAndDoesNotEnableVerification)
     ASSERT_NO_FATAL_FAILURE(MakeConnections(true, false));
     ASSERT_TRUE(m_clientConnection->SetVerifyHost("server.test"));
     EXPECT_TRUE(Handshake());
+}
+
+TEST_F(TlsClientConfigTest, Tls12RenegotiationIsRefused)
+{
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(m_server.m_ctx, TLS1_2_VERSION), 1);
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(m_client.m_ctx, TLS1_2_VERSION), 1);
+    ASSERT_NO_FATAL_FAILURE(MakeConnections(false, false));
+    ASSERT_TRUE(Handshake());
+    EXPECT_EQ(SSL_renegotiate(m_serverConnection->m_ssl), 0);
+    EXPECT_EQ(SSL_renegotiate(m_clientConnection->m_ssl), 0);
+}
+
+TEST_F(TlsClientConfigTest, Tls12PeerRenegotiationIsRefusedBeforeSecondHandshake)
+{
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(m_server.m_ctx, TLS1_2_VERSION), 1);
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(m_client.m_ctx, TLS1_2_VERSION), 1);
+    // Permit client initiation at OpenSSL's lower policy gate so the runtime's refusal
+    // is the only difference from an otherwise renegotiating server.
+    SSL_CTX_set_options(m_server.m_ctx, SSL_OP_ALLOW_CLIENT_RENEGOTIATION);
+    ASSERT_NO_FATAL_FAILURE(MakeConnections(false, false));
+    ASSERT_TRUE(Handshake());
+    auto* client = m_clientConnection->m_ssl;
+    auto* server = m_serverConnection->m_ssl;
+    ASSERT_EQ(SSL_version(client), TLS1_2_VERSION);
+    ASSERT_EQ(SSL_version(server), TLS1_2_VERSION);
+    ASSERT_EQ(SSL_get_secure_renegotiation_support(client), 1);
+    long const completed = SSL_CTX_sess_accept_good(m_server.m_ctx);
+    ASSERT_EQ(completed, 1);
+
+    // Only the malicious peer opts out of the runtime policy. Its ClientHello must
+    // actually reach the server; a locally refused SSL_renegotiate proves nothing here.
+    SSL_clear_options(client, SSL_OP_NO_RENEGOTIATION);
+    ASSERT_EQ(SSL_renegotiate(client), 1);
+    bool refused = false;
+    for (int attempt = 0; attempt < 128; ++attempt)
+    {
+        ERR_clear_error();
+        int result = SSL_do_handshake(client);
+        int error = SSL_get_error(client, result);
+        if (result <= 0 && error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
+        {
+            refused = error == SSL_ERROR_SSL &&
+                ERR_GET_REASON(ERR_peek_last_error()) == SSL_R_NO_RENEGOTIATION;
+            break;
+        }
+        if (attempt == 0)
+        {
+            ASSERT_GT(BIO_ctrl_pending(SSL_get_wbio(client)), 0u);
+        }
+        ASSERT_TRUE(Transfer(client, server));
+
+        ERR_clear_error();
+        char byte;
+        result = SSL_read(server, &byte, 1);
+        error = SSL_get_error(server, result);
+        ASSERT_LE(result, 0);
+        ASSERT_TRUE(error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE);
+        ASSERT_TRUE(Transfer(server, client));
+        if (SSL_CTX_sess_accept_good(m_server.m_ctx) > completed) break;
+    }
+    EXPECT_TRUE(refused) << "peer did not receive the server's no_renegotiation alert";
+    EXPECT_EQ(SSL_CTX_sess_accept_good(m_server.m_ctx), completed);
+    ERR_clear_error();
 }
 
 } // namespace

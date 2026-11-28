@@ -40,6 +40,10 @@ Context::Context(Mode mode)
 , m_mode(mode)
 {
     assert(m_ctx);
+    // Renegotiation can restart peer authentication during an application stream.
+    // Connections admit one handshake; later handshake requests are refused.
+    //
+    SSL_CTX_set_options(m_ctx, SSL_OP_NO_RENEGOTIATION);
     spdlog::info("ssl context created mode={}",
         mode == Mode::Server ? "server" : "client");
 }

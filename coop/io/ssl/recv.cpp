@@ -67,7 +67,7 @@ static int RecvSocketBio(Connection& conn, void* buf, size_t size, bool killAwar
 
         case SSL_ERROR_WANT_WRITE:
         {
-            // Renegotiation
+            // TLS control records can require output before more input.
             //
             SPDLOG_TRACE("ssl socket-bio recv fd={} WANT_WRITE", conn.m_desc.m_fd);
             int r = WaitSocket(conn.m_desc, POLLOUT, killAware, timeout);
@@ -132,7 +132,7 @@ int RecvImpl(Connection& conn, void* buf, size_t size, bool killAware, time::Int
             break;
 
         case SSL_ERROR_WANT_WRITE:
-            // Can happen during TLS renegotiation.
+            // TLS control output can require draining before the read continues.
             //
             SPDLOG_TRACE("ssl recv fd={} WANT_WRITE", conn.m_desc.m_fd);
             if (int w = conn.FlushWrite(killAware, timeout); w < 0)

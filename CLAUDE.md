@@ -279,9 +279,12 @@ No `operator size_t()`. The `index` field is internal to `MultiCoordinator` / `C
 ### Scheduler Internals (`coop/cooperator.cpp`)
 Contexts have three states: `YIELDED` (runnable), `RUNNING` (active), `BLOCKED` (waiting on a
 coordinator). The cooperator loop pops yielded contexts, resumes them, and polls io_uring after
-each resume. Shutdown spawns a kill context that fires all kill signals. Handlers must check
-`IsKilled()` or use `CoordinateWithKill` explicitly for kill-aware IO. See `coop/CLAUDE.md`
-for the full loop, shutdown sequence, and loop condition details.
+each resume. Shutdown fires all application kill signals on the owner thread. Handlers must check
+`IsKilled()` or use `CoordinateWithKill` explicitly for kill-aware IO. Ordinary waits keep their
+completion conditions: shutdown retains every context through cleanup and retirement. After every
+completion source drains, blocked contexts invoke the cooperator's shutdown-invariant handler
+(default: bounded best-effort diagnostic and abort), rather than escaping the owner or waiting
+indefinitely. See `coop/CLAUDE.md` for the full loop and shutdown sequence.
 
 ### Context Lifecycle (`coop/context.cpp`)
 Contexts form a parent-child tree. Construction registers in parent's `m_children` list.

@@ -194,11 +194,9 @@ TEST(ContinuationTest, DetachedChain)
 }
 
 #ifndef NDEBUG
-// Red calibration for the ~Coordinator leak assert (the green case is
-// ShutdownTest.ShutdownWithBlockedContexts, where a waiter at teardown is tolerated). On a live,
-// not-shutting-down cooperator, destroying a coordinator with a waiter still queued — here a
-// detached continuation that is never fired or cancelled — trips the debug assert. The cooperator
-// must be running so the shutdown guard reads false and the pooled allocation has a thread to bind.
+// Destroying a coordinator with a waiter still queued — here a detached continuation that is
+// never fired or cancelled — trips the debug assert. ShutdownTest.ShutdownWithBlockedContexts
+// covers retaining gates until their ordinary waits complete during shutdown.
 //
 TEST(ContinuationDeathTest, LeakedWaiterTripsAssert)
 {
@@ -213,6 +211,19 @@ TEST(ContinuationDeathTest, LeakedWaiterTripsAssert)
                 coord.ContinueDetached([](Coordinator*) {});
             });                              // coord destructs while live -> assert fires
         },
+        "waiters still queued");
+}
+
+TEST(ContinuationDeathTest, LeakedWaiterDuringShutdownTripsAssert)
+{
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_DEATH(
+        test::RunInCooperator([](Context* ctx)
+        {
+            Coordinator coord;
+            coord.ContinueDetached([](Coordinator*) {});
+            ctx->GetCooperator()->Shutdown();
+        }),
         "waiters still queued");
 }
 #endif

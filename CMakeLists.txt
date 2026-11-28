@@ -317,6 +317,7 @@ add_executable(coop_tests
     tests/test_buffer_ring.cpp
     tests/test_stress.cpp
     tests/test_http.cpp
+    tests/test_http_send_policy.cpp
     tests/test_perf.cpp
     tests/test_alloc.cpp
     tests/test_topology.cpp

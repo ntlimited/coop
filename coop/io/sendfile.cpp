@@ -141,9 +141,10 @@ static int FlushKtlsRecord(Descriptor& desc, detail::SendProgress& progress, boo
         if (::sendmsg(desc.m_fd, &message, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0) return 0;
         if (errno == EINTR) { finish = true; continue; }
         if (errno != EAGAIN && errno != EWOULDBLOCK) return -errno;
-        if (int error = progress.Prepare(remaining); error < 0) return error;
+        if (int error = progress.WaitTimeout(remaining); error < 0) return error;
         int result = remaining.count() > 0
             ? PollKill(desc, POLLOUT, remaining) : PollKill(desc, POLLOUT);
+        if (progress.RetryTimeout(result)) continue;
         if (result < 0) return result;
     }
 }
@@ -155,8 +156,14 @@ int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
                  time::Interval timeout)
 {
     detail::SendProgress progress(Self(), timeout);
+    return SendfileKill(desc, in_fd, offset, count, progress);
+}
+
+int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
+                 detail::SendProgress& progress)
+{
     time::Interval remaining;
-    if (int error = progress.Prepare(remaining); error < 0) return error;
+    if (int error = progress.Check(remaining); error < 0) return error;
     if (count == 0) return 0;
     tls_crypto_info info{};
     socklen_t length = sizeof(info);
@@ -164,7 +171,7 @@ int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
     if (ktls)
     {
         if (int error = FlushKtlsRecord(desc, progress); error < 0) return error;
-        if (int error = progress.Prepare(remaining); error < 0) return error;
+        if (int error = progress.Check(remaining); error < 0) return error;
     }
     // Keep kTLS below its full-record boundary until FlushKtlsRecord supplies NOSIGNAL.
     const size_t limit = detail::SendProgress::MAX_WRITE - (ktls ? 1 : 0);
@@ -200,6 +207,10 @@ int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
         if (sent > 0)
         {
             if (sent < n) pipe.MarkDirty();
+            // A policy observes socket acceptance immediately. Without one, keep
+            // the ordinary inactivity clock unchanged until the record flush succeeds.
+            int const refused = progress.HasPolicy()
+                ? progress.Progress(static_cast<size_t>(sent), false) : 0;
             if (ktls)
             {
                 if (int error = FlushKtlsRecord(desc, progress, true); error < 0)
@@ -208,7 +219,9 @@ int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
                     return error;
                 }
             }
-            progress.Progress(static_cast<size_t>(sent));
+            if (refused < 0) return refused;
+            if (!progress.HasPolicy()) progress.Progress(static_cast<size_t>(sent), false);
+            progress.YieldIfNeeded();
             return static_cast<int>(sent);
         }
         if (sent < 0 && errno == EINTR) continue;
@@ -217,6 +230,7 @@ int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
             int result = remaining.count() > 0
                 ? PollKill(desc, POLLOUT, remaining) : PollKill(desc, POLLOUT);
             if (result >= 0) continue;
+            if (progress.RetryTimeout(result)) continue;
             pipe.MarkDirty();
             return result;
         }

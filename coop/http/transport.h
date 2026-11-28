@@ -105,9 +105,47 @@ struct PlaintextTransport
         return n < 0 ? -errno : static_cast<int>(n);
     }
 
+    int TrySend(const void* buf, size_t size, io::detail::SendProgress& progress)
+    {
+        int result = TrySend(buf, size);
+        if (result > 0)
+            if (int error = progress.Progress(static_cast<size_t>(result)); error < 0) return error;
+        return result;
+    }
+
+    int Send(const void* buf, size_t size, io::detail::SendProgress& progress)
+    {
+        for (;;)
+        {
+            time::Interval remaining;
+            if (int error = progress.Prepare(remaining); error < 0) return error;
+            int result;
+            if (!coop::GetCooperator()) result = TrySend(buf, size);
+            else if (remaining.count() > 0)
+                result = io::SendFastpathKill(m_desc, buf,
+                    std::min(size, io::detail::SendProgress::MAX_WRITE), 0, remaining);
+            else
+                result = io::SendFastpathKill(m_desc, buf,
+                    std::min(size, io::detail::SendProgress::MAX_WRITE), 0);
+            if (progress.RetryTimeout(result)) continue;
+            if (result > 0)
+                if (int error = progress.Progress(static_cast<size_t>(result)); error < 0)
+                    return error;
+            return result;
+        }
+    }
+
     int Sendfile(int in_fd, off_t offset, size_t count, time::Interval timeout)
     {
         return io::SendfileKill(m_desc, in_fd, offset, count, timeout);
+    }
+
+    int Sendfile(int in_fd, off_t offset, size_t count, io::detail::SendProgress& progress)
+    {
+        int result;
+        do { result = io::SendfileKill(m_desc, in_fd, offset, count, progress); }
+        while (progress.RetryTimeout(result));
+        return result;
     }
 
     int SendAll(const void* buf, size_t size)

@@ -43,14 +43,29 @@ struct TlsTransport
         return io::ssl::SendKill(m_conn, buf, size, timeout);
     }
 
+    int Send(const void* buf, size_t size, io::detail::SendProgress& progress)
+    {
+        return io::ssl::SendImpl(m_conn, buf, size, true, {}, &progress);
+    }
+
     int TrySend(const void* buf, size_t size)
     {
         return io::ssl::TrySend(m_conn, buf, size);
     }
 
+    int TrySend(const void* buf, size_t size, io::detail::SendProgress& progress)
+    {
+        return io::ssl::TrySend(m_conn, buf, size, &progress);
+    }
+
     int Sendfile(int in_fd, off_t offset, size_t count, time::Interval timeout)
     {
         return io::ssl::SendfileKill(m_conn, in_fd, offset, count, timeout);
+    }
+
+    int Sendfile(int in_fd, off_t offset, size_t count, io::detail::SendProgress& progress)
+    {
+        return io::ssl::SendfileKill(m_conn, in_fd, offset, count, progress);
     }
 
     int SendAll(const void* buf, size_t size)

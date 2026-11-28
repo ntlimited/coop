@@ -1746,13 +1746,14 @@ bool ConnectionImpl<Derived>::SendRaw(const void* data, size_t size)
 
     auto* p = static_cast<const char*>(data);
     io::detail::SendProgress progress(coop::GetCooperator() ? Self() : nullptr,
-                                       m_timeout, &m_sendSinceYield);
+                                       m_timeout, &m_sendSinceYield, m_sendPolicy);
     while (size)
     {
         time::Interval timeout;
-        int result = progress.Prepare(timeout);
+        int result = progress.Check(timeout);
         size_t part = std::min(size, io::detail::SendProgress::MAX_WRITE);
-        bool finalAttempt = result == -ECANCELED && !m_finalSendAttempted;
+        bool finalAttempt = result == -ECANCELED && !progress.PolicyFailed()
+            && !m_finalSendAttempted;
         if (finalAttempt)
         {
             // A bounded final attempt must cover the whole remaining buffer. Refuse
@@ -1760,9 +1761,9 @@ bool ConnectionImpl<Derived>::SendRaw(const void* data, size_t size)
             //
             m_finalSendAttempted = true;
             if (part != size) { m_sendError = true; FailIo(-ECANCELED); return false; }
-            result = TransportTrySend(p, part);
+            result = TransportTrySend(p, part, progress);
         }
-        else if (result == 0) result = TransportSend(p, part, timeout);
+        else if (result == 0) result = TransportSend(p, part, timeout, progress);
 
         if (finalAttempt && (result <= 0 || static_cast<size_t>(result) != part))
         {
@@ -1778,7 +1779,6 @@ bool ConnectionImpl<Derived>::SendRaw(const void* data, size_t size)
         }
         p += result;
         size -= result;
-        if (!finalAttempt) progress.Progress(static_cast<size_t>(result));
     }
     return true;
 }
@@ -1952,21 +1952,21 @@ bool ConnectionImpl<Derived>::Sendfile(int fileFd, off_t offset, size_t count)
     }
     if (!Flush()) return false;
     io::detail::SendProgress progress(coop::GetCooperator() ? Self() : nullptr,
-                                       m_timeout, &m_sendSinceYield);
+                                       m_timeout, &m_sendSinceYield, m_sendPolicy);
     bool enteredTransport = false;
     while (count)
     {
         time::Interval timeout;
-        int result = progress.Prepare(timeout);
+        int result = progress.Check(timeout);
         size_t take = std::min(count, io::detail::SendProgress::MAX_WRITE);
         // Files cannot use the immediate final-buffer attempt. Before any file bytes
         // enter the transport, leave that allowance available for a small raw write.
         //
-        if (result == -ECANCELED && !enteredTransport) return false;
+        if (result == -ECANCELED && !progress.PolicyFailed() && !enteredTransport) return false;
         if (result == 0)
         {
             enteredTransport = true;
-            result = TransportSendfile(fileFd, offset, take, timeout);
+            result = TransportSendfile(fileFd, offset, take, timeout, progress);
         }
         if (result <= 0 || static_cast<size_t>(result) > take)
         {
@@ -1975,7 +1975,6 @@ bool ConnectionImpl<Derived>::Sendfile(int fileFd, off_t offset, size_t count)
         }
         count -= result;
         offset += result;
-        progress.Progress(static_cast<size_t>(result));
     }
     return true;
 }

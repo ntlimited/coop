@@ -161,11 +161,13 @@ int Connection::FlushWrite(bool killAware, time::Interval timeout,
             }
             if (sent <= 0)
             {
+                if (progress.RetryTimeout(sent)) continue;
                 spdlog::warn("ssl flush_write fd={} send failed={}", m_desc.m_fd, sent);
                 return fail(sent < 0 ? sent : -EIO);
             }
             at += sent;
-            progress.Progress(static_cast<size_t>(sent));
+            if (int error = progress.Progress(static_cast<size_t>(sent)); error < 0)
+                return fail(error);
         }
     }
     return 0;

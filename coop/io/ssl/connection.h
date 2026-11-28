@@ -104,6 +104,7 @@ struct Connection
 
   private:
     friend int TrySend(Connection&, const void*, size_t);
+    friend int TrySend(Connection&, const void*, size_t, io::detail::SendProgress*);
     friend int Send(Connection&, const void*, size_t);
     friend int SendKill(Connection&, const void*, size_t);
     friend int SendAll(Connection&, const void*, size_t);

@@ -10,6 +10,8 @@ namespace coop
 namespace io
 {
 
+namespace detail { struct SendProgress; }
+
 namespace ssl
 {
 
@@ -17,6 +19,7 @@ struct Connection;
 
 // One immediate write attempt; never waits and terminates further TLS writes.
 int TrySend(Connection& conn, const void* buf, size_t size);
+int TrySend(Connection& conn, const void* buf, size_t size, io::detail::SendProgress* progress);
 
 int Send(Connection& conn, const void* buf, size_t size);
 int SendKill(Connection& conn, const void* buf, size_t size);

@@ -329,21 +329,54 @@ size_t Manager::Reclaim()
 
 size_t Manager::Reclaim(Epoch boundary)
 {
+    // A callback may yield or reenter Reclaim. Admit the eligible prefix before
+    // invoking any callback so the cached boundary cannot consume new retirements,
+    // and a nested call cannot take entries already owned by this batch.
+    //
+    auto* batch = m_retireHead;
+    auto* remaining = batch;
+    RetireEntry* last = nullptr;
     size_t reclaimed = 0;
-
-    while (m_retireHead && m_retireHead->m_retiredAt < boundary)
+    while (remaining && remaining->m_retiredAt < boundary)
     {
-        auto* entry = m_retireHead;
-        m_retireHead = entry->m_next;
-        if (!m_retireHead)
-        {
-            m_retireTail = nullptr;
-        }
-        m_retireCount--;
-        entry->reclaim(entry);
-        reclaimed++;
+        last = remaining;
+        remaining = remaining->m_next;
+        ++reclaimed;
     }
+    if (!last) return 0;
 
+    m_retireHead = remaining;
+    if (!remaining) m_retireTail = nullptr;
+    last->m_next = nullptr;
+    m_retireCount -= reclaimed;
+
+    size_t uninvoked = reclaimed;
+    while (batch)
+    {
+        // The callback may free or retire this entry again.
+        auto* next = batch->m_next;
+        --uninvoked;
+        try
+        {
+            batch->reclaim(batch);
+        }
+        catch (...)
+        {
+            // The throwing entry was consumed, just as in the ordinary queue
+            // loop. Return only uninvoked entries, ahead of newer retirements
+            // made while callbacks yielded or reentered the manager.
+            //
+            if (next)
+            {
+                last->m_next = m_retireHead;
+                m_retireHead = next;
+                if (!m_retireTail) m_retireTail = last;
+                m_retireCount += uninvoked;
+            }
+            throw;
+        }
+        batch = next;
+    }
     return reclaimed;
 }
 

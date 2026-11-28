@@ -2,6 +2,7 @@
 #include <semaphore>
 
 #include "coop/coordinator.h"
+#include "coop/countdown_latch.h"
 #include "coop/epoch/epoch.h"
 #include "coop/self.h"
 #include "test_helpers.h"
@@ -454,5 +455,252 @@ TEST(EpochTest, RetireObserverRunsOnceThenStops)
         EXPECT_TRUE(reclaimedA);
         EXPECT_TRUE(reclaimedB);
         EXPECT_EQ(mgr.PendingCount(), 0u);
+    });
+}
+
+
+namespace
+{
+// Keep entries alive after callbacks so failed reclamation-order checks report
+// assertions rather than reading storage that an incorrect batch already freed.
+//
+struct PausingRetireEntry : coop::epoch::RetireEntry
+{
+    size_t calls = 0;
+    coop::CountdownLatch* entered = nullptr;
+    coop::CountdownLatch* resume = nullptr;
+
+    PausingRetireEntry()
+    {
+        reclaim = [](coop::epoch::RetireEntry* base)
+        {
+            auto& entry = *static_cast<PausingRetireEntry*>(base);
+            ++entry.calls;
+            if (entry.entered) entry.entered->Arrive();
+            if (entry.resume)
+                EXPECT_EQ(entry.resume->WaitKill(coop::Self()),
+                    coop::CountdownLatch::WaitStatus::Completed);
+        };
+    }
+};
+} // namespace
+
+TEST(EpochTest, YieldingReclaimKeepsNewPinnedRetirementQueued)
+{
+    RunWithEpoch([](coop::Context* ctx, coop::epoch::Manager& mgr)
+    {
+        ctx->SetDeadlineIn(std::chrono::seconds(3));
+        coop::CountdownLatch entered(1), resume(1), finished(1);
+        PausingRetireEntry oldEntry, newEntry;
+        oldEntry.entered = &entered;
+        oldEntry.resume = &resume;
+        mgr.Retire(&oldEntry);
+        mgr.Advance();
+        size_t initialReclaimed = 0;
+        ASSERT_TRUE(coop::Spawn({.stackSize = 65536}, [&](coop::Context*)
+        {
+            EXPECT_EQ(mgr.SafeEpoch(), Epoch::Alive());
+            initialReclaimed = mgr.Reclaim();
+            finished.Arrive();
+        }));
+        EXPECT_EQ(entered.WaitKill(ctx), coop::CountdownLatch::WaitStatus::Completed);
+        EXPECT_EQ(oldEntry.calls, 1u);
+        EXPECT_EQ(mgr.PendingCount(), 0u);
+
+        // The cached Alive boundary predates this reader and its retirement.
+        // Resume the old callback while the new reader still protects newEntry.
+        mgr.Pin(ctx, mgr.Current());
+        mgr.Advance();
+        mgr.Retire(&newEntry);
+        EXPECT_EQ(mgr.SafeEpoch(), Epoch{2});
+        EXPECT_EQ(mgr.PendingCount(), 1u);
+        resume.Arrive();
+        EXPECT_EQ(finished.WaitKill(ctx), coop::CountdownLatch::WaitStatus::Completed);
+        EXPECT_EQ(initialReclaimed, 1u);
+        EXPECT_EQ(oldEntry.calls, 1u);
+        EXPECT_EQ(newEntry.calls, 0u);
+        EXPECT_EQ(mgr.PendingCount(), 1u);
+        EXPECT_EQ(mgr.Reclaim(), 0u);
+
+        mgr.Unpin(ctx);
+        EXPECT_EQ(mgr.Reclaim(), 1u);
+        EXPECT_EQ(newEntry.calls, 1u);
+        EXPECT_EQ(mgr.PendingCount(), 0u);
+        ctx->JoinChildren();
+    });
+}
+
+TEST(EpochTest, ReentrantReclaimCannotConsumeActiveBatch)
+{
+    RunWithEpoch([](coop::Context* ctx, coop::epoch::Manager& mgr)
+    {
+        ctx->SetDeadlineIn(std::chrono::seconds(3));
+        coop::CountdownLatch entered(1), resume(1), finished(1);
+        PausingRetireEntry first, second, protectedEntry, added, afterEmpty;
+        first.entered = &entered;
+        first.resume = &resume;
+        size_t notifications = 0;
+        mgr.SetRetireObserver([](void* arg) { ++*static_cast<size_t*>(arg); }, &notifications);
+        mgr.Retire(&first);
+        mgr.Retire(&second);
+        mgr.Advance();
+        mgr.Retire(&protectedEntry);
+        size_t outerReclaimed = 0;
+        ASSERT_TRUE(coop::Spawn({.stackSize = 65536}, [&](coop::Context*)
+        {
+            outerReclaimed = mgr.Reclaim(Epoch{2});
+            finished.Arrive();
+        }));
+        EXPECT_EQ(entered.WaitKill(ctx), coop::CountdownLatch::WaitStatus::Completed);
+        EXPECT_EQ(first.calls, 1u);
+        EXPECT_EQ(second.calls, 0u);
+        EXPECT_EQ(mgr.PendingCount(), 1u);
+
+        mgr.Pin(ctx, mgr.Current());
+        mgr.Advance();
+        mgr.Retire(&added);
+        EXPECT_EQ(notifications, 4u);
+        EXPECT_EQ(mgr.PendingCount(), 2u);
+        EXPECT_EQ(mgr.Reclaim(), 0u);
+        EXPECT_EQ(second.calls, 0u);
+        EXPECT_EQ(protectedEntry.calls, 0u);
+        EXPECT_EQ(added.calls, 0u);
+
+        // A nested fresh boundary may consume the live suffix, but the second
+        // entry admitted by the parked outer call remains owned by that call.
+        mgr.Unpin(ctx);
+        EXPECT_EQ(mgr.Reclaim(), 2u);
+        EXPECT_EQ(second.calls, 0u);
+        EXPECT_EQ(protectedEntry.calls, 1u);
+        EXPECT_EQ(added.calls, 1u);
+        EXPECT_EQ(mgr.PendingCount(), 0u);
+        mgr.Advance();
+        mgr.Retire(&afterEmpty);
+        EXPECT_EQ(notifications, 5u);
+        EXPECT_EQ(mgr.PendingCount(), 1u);
+        EXPECT_EQ(mgr.Reclaim(), 1u);
+        EXPECT_EQ(afterEmpty.calls, 1u);
+
+        resume.Arrive();
+        EXPECT_EQ(finished.WaitKill(ctx), coop::CountdownLatch::WaitStatus::Completed);
+        EXPECT_EQ(outerReclaimed, 2u);
+        EXPECT_EQ(first.calls, 1u);
+        EXPECT_EQ(second.calls, 1u);
+        EXPECT_EQ(protectedEntry.calls, 1u);
+        EXPECT_EQ(added.calls, 1u);
+        EXPECT_EQ(afterEmpty.calls, 1u);
+        EXPECT_EQ(mgr.PendingCount(), 0u);
+        EXPECT_EQ(mgr.Reclaim(), 0u);
+        mgr.SetRetireObserver(nullptr, nullptr);
+        ctx->JoinChildren();
+    });
+}
+
+
+namespace
+{
+struct ReclaimFailure {};
+
+struct ThrowingRetireEntry : coop::epoch::RetireEntry
+{
+    coop::epoch::Manager* manager;
+    coop::epoch::RetireEntry* added;
+    size_t calls = 0;
+    size_t nestedReclaimed = 0;
+    size_t pendingAfterNested = 0;
+
+    ThrowingRetireEntry(coop::epoch::Manager& mgr, coop::epoch::RetireEntry& entry)
+    : manager(&mgr), added(&entry)
+    {
+        reclaim = [](coop::epoch::RetireEntry* base)
+        {
+            auto& entry = *static_cast<ThrowingRetireEntry*>(base);
+            ++entry.calls;
+            entry.manager->Advance();
+            entry.manager->Retire(entry.added);
+            entry.nestedReclaimed = entry.manager->Reclaim();
+            entry.pendingAfterNested = entry.manager->PendingCount();
+            throw ReclaimFailure{};
+        };
+    }
+};
+} // namespace
+
+TEST(EpochTest, ThrowingReclaimRestoresUninvokedBatchBeforeLiveQueue)
+{
+    RunWithEpoch([](coop::Context* ctx, coop::epoch::Manager& mgr)
+    {
+        PausingRetireEntry completed, remainingA, remainingB, protectedEntry, added;
+        ThrowingRetireEntry throwing(mgr, added);
+        size_t notifications = 0;
+        mgr.SetRetireObserver([](void* arg) { ++*static_cast<size_t*>(arg); }, &notifications);
+        mgr.Retire(&completed);
+        mgr.Retire(&throwing);
+        mgr.Retire(&remainingA);
+        mgr.Retire(&remainingB);
+        mgr.Advance();
+        mgr.Retire(&protectedEntry);
+        mgr.Pin(ctx, mgr.Current());
+
+        EXPECT_THROW(mgr.Reclaim(), ReclaimFailure);
+        EXPECT_EQ(completed.calls, 1u);
+        EXPECT_EQ(throwing.calls, 1u);
+        EXPECT_EQ(throwing.nestedReclaimed, 0u);
+        EXPECT_EQ(throwing.pendingAfterNested, 2u);
+        EXPECT_EQ(remainingA.calls, 0u);
+        EXPECT_EQ(remainingB.calls, 0u);
+        EXPECT_EQ(protectedEntry.calls, 0u);
+        EXPECT_EQ(added.calls, 0u);
+        EXPECT_EQ(notifications, 6u);
+        EXPECT_EQ(mgr.PendingCount(), 4u);
+
+        // Restored epoch-1 entries precede the protected epoch-2 suffix and
+        // the epoch-3 entry retired by the throwing callback.
+        EXPECT_EQ(mgr.Reclaim(), 2u);
+        EXPECT_EQ(remainingA.calls, 1u);
+        EXPECT_EQ(remainingB.calls, 1u);
+        EXPECT_EQ(mgr.PendingCount(), 2u);
+        mgr.Unpin(ctx);
+        EXPECT_EQ(mgr.Reclaim(), 2u);
+        EXPECT_EQ(protectedEntry.calls, 1u);
+        EXPECT_EQ(added.calls, 1u);
+        EXPECT_EQ(completed.calls, 1u);
+        EXPECT_EQ(throwing.calls, 1u);
+        EXPECT_EQ(mgr.PendingCount(), 0u);
+        mgr.SetRetireObserver(nullptr, nullptr);
+    });
+}
+
+TEST(EpochTest, ThrowingReclaimRestoresTailAfterNestedCallEmptiesQueue)
+{
+    RunWithEpoch([](coop::Context*, coop::epoch::Manager& mgr)
+    {
+        PausingRetireEntry remainingA, remainingB, added, afterThrow;
+        ThrowingRetireEntry throwing(mgr, added);
+        mgr.Retire(&throwing);
+        mgr.Retire(&remainingA);
+        mgr.Retire(&remainingB);
+
+        EXPECT_THROW(mgr.Reclaim(), ReclaimFailure);
+        EXPECT_EQ(throwing.calls, 1u);
+        EXPECT_EQ(throwing.nestedReclaimed, 1u);
+        EXPECT_EQ(throwing.pendingAfterNested, 0u);
+        EXPECT_EQ(added.calls, 1u);
+        EXPECT_EQ(remainingA.calls, 0u);
+        EXPECT_EQ(remainingB.calls, 0u);
+        EXPECT_EQ(mgr.PendingCount(), 2u);
+
+        // Appending after recovery must use the restored batch's tail.
+        mgr.Advance();
+        mgr.Retire(&afterThrow);
+        EXPECT_EQ(mgr.PendingCount(), 3u);
+        EXPECT_EQ(mgr.Reclaim(), 3u);
+        EXPECT_EQ(remainingA.calls, 1u);
+        EXPECT_EQ(remainingB.calls, 1u);
+        EXPECT_EQ(afterThrow.calls, 1u);
+        EXPECT_EQ(added.calls, 1u);
+        EXPECT_EQ(throwing.calls, 1u);
+        EXPECT_EQ(mgr.PendingCount(), 0u);
+        EXPECT_EQ(mgr.Reclaim(), 0u);
     });
 }

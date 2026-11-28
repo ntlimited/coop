@@ -1,10 +1,12 @@
 #include <arpa/inet.h>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <iterator>
 #include <netinet/in.h>
 #include <poll.h>
+#include <optional>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -148,6 +150,276 @@ void ResolveFromLoopback(bool missing)
         EXPECT_EQ(result.s_addr, missing ? 0u : htonl(INADDR_LOOPBACK));
     });
 }
+
+} // end anonymous namespace
+
+namespace
+{
+
+class CompletedIoCancellationTest : public ::testing::TestWithParam<bool>
+{
+};
+
+// Use an already elapsed absolute deadline, so the test does not depend on a clock advancing
+// between preparation and the kill-aware wait. A completed operation needs no further wait.
+//
+void CancelIoTestContext(coop::Context* ctx, bool deadline)
+{
+    if (deadline)
+        ctx->SetDeadline(1);
+    else
+        ctx->KillSelf(coop::KillCause::Drain);
+}
+
+TEST_P(CompletedIoCancellationTest, ReapedAcceptPreservesDescriptor)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        ListeningSocket listener;
+        sockaddr_in address{};
+        socklen_t length = sizeof(address);
+        ASSERT_EQ(::getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &length), 0);
+        coop::io::Descriptor client(::socket(AF_INET, SOCK_STREAM, 0));
+        ASSERT_GE(client.m_fd, 0);
+        ASSERT_EQ(::connect(client.m_fd, reinterpret_cast<sockaddr*>(&address), length), 0);
+        const char payload = 'a';
+        ASSERT_EQ(::send(client.m_fd, &payload, 1, MSG_NOSIGNAL), 1);
+
+        coop::io::Descriptor listening(coop::io::borrowed, listener.fd);
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, listening, &coord);
+        ASSERT_TRUE(coop::io::Accept(handle, nullptr, nullptr, SOCK_NONBLOCK));
+        int acceptedFd = handle.WaitWithoutYield();
+        ASSERT_GE(acceptedFd, 0);
+        // Own the actual kernel-created descriptor even on the failing baseline.
+        coop::io::Descriptor accepted(acceptedFd);
+        ASSERT_FALSE(coord.IsHeld());
+        CancelIoTestContext(ctx, deadline);
+
+        EXPECT_EQ(handle.WaitKill(), acceptedFd);
+        EXPECT_EQ(handle.Result(), acceptedFd);
+        char received{};
+        EXPECT_EQ(::recv(accepted.m_fd, &received, 1, MSG_DONTWAIT), 1);
+        EXPECT_EQ(received, payload);
+        EXPECT_FALSE(coord.IsHeld());
+        EXPECT_TRUE(ctx->IsKilled());
+        EXPECT_EQ(ctx->WhyKilled(), deadline ? coop::KillCause::Deadline : coop::KillCause::Drain);
+    });
+}
+
+TEST_P(CompletedIoCancellationTest, ReapedRecvPreservesTransferredBytes)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        SocketPair sockets;
+        coop::io::Descriptor reader(coop::io::borrowed, sockets.fds[0]);
+        const char payload[] = "received";
+        ASSERT_EQ(::send(sockets.fds[1], payload, sizeof(payload), MSG_NOSIGNAL),
+            static_cast<ssize_t>(sizeof(payload)));
+        char received[sizeof(payload)]{};
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, reader, &coord);
+        ASSERT_TRUE(coop::io::Recv(handle, received, sizeof(received)));
+        ASSERT_EQ(handle.WaitWithoutYield(), static_cast<int>(sizeof(payload)));
+        ASSERT_FALSE(coord.IsHeld());
+        CancelIoTestContext(ctx, deadline);
+
+        EXPECT_EQ(handle.WaitKill(), static_cast<int>(sizeof(payload)));
+        EXPECT_EQ(memcmp(received, payload, sizeof(payload)), 0);
+        char extra{};
+        EXPECT_EQ(::recv(sockets.fds[0], &extra, 1, MSG_DONTWAIT), -1);
+        EXPECT_EQ(errno, EAGAIN);
+        EXPECT_FALSE(coord.IsHeld());
+        EXPECT_TRUE(ctx->IsKilled());
+        EXPECT_EQ(ctx->WhyKilled(), deadline ? coop::KillCause::Deadline : coop::KillCause::Drain);
+    });
+}
+
+TEST_P(CompletedIoCancellationTest, ReapedSendPreservesTransferredBytes)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        SocketPair sockets;
+        coop::io::Descriptor writer(coop::io::borrowed, sockets.fds[0]);
+        const char payload[] = "sent";
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, writer, &coord);
+        ASSERT_TRUE(coop::io::Send(handle, payload, sizeof(payload), MSG_NOSIGNAL));
+        ASSERT_EQ(handle.WaitWithoutYield(), static_cast<int>(sizeof(payload)));
+        ASSERT_FALSE(coord.IsHeld());
+        CancelIoTestContext(ctx, deadline);
+
+        EXPECT_EQ(handle.WaitKill(), static_cast<int>(sizeof(payload)));
+        char received[sizeof(payload)]{};
+        EXPECT_EQ(::recv(sockets.fds[1], received, sizeof(received), MSG_DONTWAIT),
+            static_cast<ssize_t>(sizeof(payload)));
+        EXPECT_EQ(memcmp(received, payload, sizeof(payload)), 0);
+        EXPECT_FALSE(coord.IsHeld());
+        EXPECT_TRUE(ctx->IsKilled());
+        EXPECT_EQ(ctx->WhyKilled(), deadline ? coop::KillCause::Deadline : coop::KillCause::Drain);
+    });
+}
+
+TEST_P(CompletedIoCancellationTest, PendingAcceptCancelsAndDrainsBeforeReturn)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        ListeningSocket listener;
+        coop::io::Descriptor listening(coop::io::borrowed, listener.fd);
+        // Start scheduler-owned notification IO before measuring this operation.
+        ctx->Yield(true);
+        auto* ring = coop::GetUring();
+        int baseline = ring->PendingOps();
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, listening, &coord);
+        ASSERT_TRUE(coop::io::Accept(handle));
+        ring->Poll();
+        ASSERT_TRUE(coord.IsHeld());
+        CancelIoTestContext(ctx, deadline);
+
+        EXPECT_EQ(handle.WaitKill(), -ECANCELED);
+        // Return must establish final resource ownership, before the Handle destructor runs.
+        EXPECT_EQ(ring->PendingOps(), baseline);
+        EXPECT_FALSE(coord.IsHeld());
+        if (!coord.IsHeld()) EXPECT_EQ(handle.Result(), -ECANCELED);
+        EXPECT_EQ(ctx->WhyKilled(), deadline ? coop::KillCause::Deadline : coop::KillCause::Drain);
+    });
+}
+
+TEST_P(CompletedIoCancellationTest, PendingRecvCancelsAndDrainsBeforeReturn)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        SocketPair sockets;
+        coop::io::Descriptor reader(coop::io::borrowed, sockets.fds[0]);
+        // Start scheduler-owned notification IO before measuring this operation.
+        ctx->Yield(true);
+        auto* ring = coop::GetUring();
+        int baseline = ring->PendingOps();
+        char received{};
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, reader, &coord);
+        ASSERT_TRUE(coop::io::Recv(handle, &received, 1));
+        ring->Poll();
+        ASSERT_TRUE(coord.IsHeld());
+        CancelIoTestContext(ctx, deadline);
+
+        EXPECT_EQ(handle.WaitKill(), -ECANCELED);
+        EXPECT_EQ(received, '\0');
+        EXPECT_EQ(ring->PendingOps(), baseline);
+        EXPECT_FALSE(coord.IsHeld());
+        if (!coord.IsHeld()) EXPECT_EQ(handle.Result(), -ECANCELED);
+        EXPECT_EQ(ctx->WhyKilled(), deadline ? coop::KillCause::Deadline : coop::KillCause::Drain);
+    });
+}
+
+TEST_P(CompletedIoCancellationTest, PendingSendCancelsAndDrainsBeforeReturn)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        SocketPair sockets;
+        coop::io::Descriptor writer(coop::io::borrowed, sockets.fds[0]);
+        char fill[4096]{};
+        ssize_t n;
+        do
+        {
+            n = ::send(sockets.fds[0], fill, sizeof(fill), MSG_DONTWAIT | MSG_NOSIGNAL);
+        } while (n > 0);
+        ASSERT_EQ(n, -1);
+        ASSERT_EQ(errno, EAGAIN);
+
+        // Start scheduler-owned notification IO before measuring this operation.
+        ctx->Yield(true);
+        auto* ring = coop::GetUring();
+        int baseline = ring->PendingOps();
+        const char payload = 'x';
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, writer, &coord);
+        ASSERT_TRUE(coop::io::Send(handle, &payload, 1, MSG_NOSIGNAL));
+        ring->Poll();
+        ASSERT_TRUE(coord.IsHeld());
+        CancelIoTestContext(ctx, deadline);
+
+        EXPECT_EQ(handle.WaitKill(), -ECANCELED);
+        EXPECT_EQ(ring->PendingOps(), baseline);
+        EXPECT_FALSE(coord.IsHeld());
+        if (!coord.IsHeld()) EXPECT_EQ(handle.Result(), -ECANCELED);
+        EXPECT_EQ(ctx->WhyKilled(), deadline ? coop::KillCause::Deadline : coop::KillCause::Drain);
+    });
+}
+
+TEST_P(CompletedIoCancellationTest, DeferredRecvPreservesCompletionThatBeatsCancel)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        SocketPair sockets;
+        SocketPair idleSockets;
+        coop::io::Descriptor reader(coop::io::borrowed, sockets.fds[0]);
+        coop::io::Descriptor idleReader(coop::io::borrowed, idleSockets.fds[0]);
+        auto* ring = coop::GetUring();
+        // Queue genuine pending receives to force WaitKill's deferred-submit branch. There is
+        // no Poll or yield before the target's cancellation gate, so its CQE is not yet reaped.
+        std::array<coop::Coordinator, 8> idleCoordinators;
+        char idleBuffers[8]{};
+        std::array<std::optional<coop::io::Handle>, 8> idleHandles;
+        for (size_t i = 0; i < idleHandles.size(); ++i)
+        {
+            idleHandles[i].emplace(ctx, idleReader, &idleCoordinators[i]);
+            ASSERT_TRUE(coop::io::Recv(*idleHandles[i], &idleBuffers[i], 1));
+        }
+        const char payload[] = "completed before cancel";
+        ASSERT_EQ(::send(sockets.fds[1], payload, sizeof(payload), MSG_NOSIGNAL),
+            static_cast<ssize_t>(sizeof(payload)));
+        char received[sizeof(payload)]{};
+        int result;
+        {
+            coop::Coordinator coord;
+            coop::io::Handle handle(ctx, reader, &coord);
+            ASSERT_TRUE(coop::io::Recv(handle, received, sizeof(received)));
+            ASSERT_TRUE(coord.IsHeld());
+            ASSERT_GT(ring->PendingOps(), 8);
+            CancelIoTestContext(ctx, deadline);
+            // The ready recv SQE is ahead of its cancel SQE. Its native inline completion wins;
+            // cancellation must drain the original CQE and report the actual transferred count.
+            result = handle.WaitKill();
+            EXPECT_FALSE(coord.IsHeld());
+        }
+        EXPECT_EQ(result, static_cast<int>(sizeof(payload)));
+        EXPECT_EQ(memcmp(received, payload, sizeof(payload)), 0);
+    });
+}
+
+TEST_P(CompletedIoCancellationTest, PendingLinkedRecvDrainsTimeoutAndCancelAcknowledgment)
+{
+    test::RunInCooperator([deadline = GetParam()](coop::Context* ctx)
+    {
+        SocketPair sockets;
+        coop::io::Descriptor reader(coop::io::borrowed, sockets.fds[0]);
+        // Start scheduler-owned notification IO before measuring this operation.
+        ctx->Yield(true);
+        auto* ring = coop::GetUring();
+        int baseline = ring->PendingOps();
+        char received{};
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, reader, &coord);
+        ASSERT_TRUE(coop::io::Recv(handle, &received, 1, 0, std::chrono::seconds(30)));
+        ring->Poll();
+        ASSERT_TRUE(coord.IsHeld());
+        CancelIoTestContext(ctx, deadline);
+
+        EXPECT_EQ(handle.WaitKill(), -ECANCELED);
+        EXPECT_EQ(ring->PendingOps(), baseline);
+        EXPECT_FALSE(coord.IsHeld());
+        EXPECT_FALSE(handle.TimedOut());
+        if (!coord.IsHeld()) EXPECT_EQ(handle.Result(), -ECANCELED);
+    });
+}
+
+INSTANTIATE_TEST_SUITE_P(KillAndDeadline, CompletedIoCancellationTest,
+    ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info)
+    {
+        return info.param ? "Deadline" : "Kill";
+    });
 
 } // end anonymous namespace
 

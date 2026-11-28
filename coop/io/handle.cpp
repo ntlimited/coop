@@ -240,6 +240,10 @@ int Handle::WaitKill()
         m_ring->Poll();
         if (m_pendingCqes == 0)
         {
+            // Completion has already transferred ownership or bytes. Observe cancellation
+            // for its deadline/kill diagnosis without replacing the actual operation result.
+            //
+            (void)coop::detail::KillAwareWaitCancelled(m_context);
             return m_result;
         }
     }
@@ -247,7 +251,13 @@ int Handle::WaitKill()
     auto result = CoordinateWithKill(m_context, m_coord);
     if (result.Killed())
     {
-        return -ECANCELED;
+        // Cancellation cannot undo an operation that already succeeded. Drain the original
+        // completion and every secondary CQE before selecting its result, so accepted
+        // descriptors and transferred bytes remain visible if completion beats cancellation.
+        //
+        Cancel();
+        m_coord->Flash(m_context);
+        return m_result;
     }
 
     m_coord->Release(m_context, false);

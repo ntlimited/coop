@@ -98,9 +98,11 @@ struct Handle : EmbeddedListHookups<Handle>
     //
     int Wait();
 
-    // Kill-aware variant of Wait(). Blocks until the operation completes or the owning context
-    // is killed. Returns -ECANCELED on kill; the Handle destructor cancels and drains the
-    // in-flight operation if it did not complete first.
+    // Kill-aware variant of Wait(). A kill or expired deadline requests cancellation, then
+    // drains the original operation and every secondary CQE before returning its kernel result.
+    // Completion wins a cancellation race: accepted descriptors and transferred byte counts
+    // remain visible. Returns -ECANCELED when the operation itself was cancelled. An already
+    // completed operation keeps its result while still observing the context's kill/deadline.
     //
     int WaitKill();
 

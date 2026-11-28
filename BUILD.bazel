@@ -88,12 +88,13 @@ cc_library(
     deps = [":test_helpers"],
 )
 
-# --wrap must see native calls even in the LTO lane. Resolve this object before
-# the production archive, just as the CMake test binary does.
+# Callback and destructor observers need native Uring and Handle definitions so LTO
+# cannot inline their wrapped calls. Resolve these objects before the production archive,
+# just as the CMake test binary does.
 cc_library(
     name = "test_completion_dispatch",
     testonly = True,
-    srcs = ["coop/io/uring.cpp"],
+    srcs = ["coop/io/uring.cpp", "coop/io/handle.cpp"],
     alwayslink = True,
     copts = COOP_COPTS + ["-fno-lto"],
     features = ["-thin_lto"],
@@ -441,7 +442,7 @@ cc_test(
     srcs = ["tests/test_wake.cpp"],
     linkopts = ["-Wl,--wrap=io_uring_register_probe", "-Wl,--wrap=_ZN4coop2io6HandleD1Ev"],
     copts = COOP_COPTS,
-    deps = [":coop", "@googletest//:gtest_main"],
+    deps = [":test_completion_dispatch", ":coop", "@googletest//:gtest_main"],
 )
 
 cc_binary(

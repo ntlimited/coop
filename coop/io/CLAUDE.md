@@ -23,8 +23,12 @@ advanced once per drain by `Uring::Poll` (see "CQ reaping" below), not once per 
 
 **Blocking pattern** (`Wait()` / `WaitKill()`): `Wait()` calls `CoordinateWith(ctx, m_coord)`
 which blocks until the Handle's coordinator is released (IO completes). It is intentionally not
-kill-aware, allowing post-kill cleanup IO. `WaitKill()` uses `CoordinateWithKill` instead and
-returns `-ECANCELED` when kill wins. The operation macros generate both plain blocking wrappers
+kill-aware, allowing post-kill cleanup IO. `WaitKill()` uses `CoordinateWithKill` instead.
+Kill or deadline requests cancellation and then drains every original and secondary CQE before
+returning the kernel result. A completion that wins the race preserves its accepted descriptor or
+transferred byte count; `-ECANCELED` means the operation itself was cancelled. Already completed
+IO keeps its result while still observing the context's kill/deadline diagnosis.
+The operation macros generate both plain blocking wrappers
 (`Recv`, `Accept`, ...) and kill-aware blocking wrappers (`RecvKill`, `AcceptKill`, ...).
 `Result()` provides non-blocking access to the cached result (asserts all CQEs are drained).
 

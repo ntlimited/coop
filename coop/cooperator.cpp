@@ -1075,11 +1075,10 @@ void Cooperator::Launch()
             if ((m_config.tieredWake && !shutdownKillDone) || !m_blocked.IsEmpty() ||
                 m_uring.PendingOps() > 0 || m_completionWaits > 0)
             {
-                // Virtual time: rather than really sleeping, jump the clock forward to the
-                // nearest timer deadline. The next iteration's ServiceExpiredTimers (which
-                // reads NowUs) fires everything now due, waking the sleepers. Only timers
-                // can be virtualized — real IO still needs a real completion — so advance
-                // only when a timer is what we would be waiting on.
+                // Virtual time advances to the nearest timer whenever idle, including while
+                // real IO is pending. The next iteration services due timers and polls real
+                // completions; advancing the clock never synthesizes an IO result. A requeued
+                // timer can therefore keep this mode from parking the thread.
                 //
                 if (m_virtualTime && !m_timers.Empty())
                 {

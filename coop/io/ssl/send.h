@@ -17,7 +17,10 @@ namespace ssl
 
 struct Connection;
 
-// One immediate write attempt; never waits and terminates further TLS writes.
+// Terminal nonwaiting attempt. Kernel TLS may accept a plaintext prefix. Userspace
+// TLS returns -EAGAIN before consuming plaintext: a partial ciphertext record could
+// otherwise be left undrainable at cancellation. Later sends are prohibited.
+//
 int TrySend(Connection& conn, const void* buf, size_t size);
 int TrySend(Connection& conn, const void* buf, size_t size, io::detail::SendProgress* progress);
 

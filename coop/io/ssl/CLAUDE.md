@@ -66,8 +66,10 @@ staging bytes removed from the write BIO must not be retried. Timed TLS file sen
 16 KiB cooperative file reads and retain that budget through the subsequent TLS write.
 kTLS timed file sends retain zero-copy through the runtime pipe pool and async splice.
 Failed writes set `Connection::m_writeFailed`; every later public Send/Sendfile returns
-`-EPIPE`. `TrySend` performs one nonwaiting terminal write for cancellation cleanup; a
-partial encrypted record is a sticky failure. `SSL_ERROR_SYSCALL` preserves its errno.
+`-EPIPE`. `TrySend` performs one nonwaiting terminal write for cancellation cleanup with kTLS.
+Userspace TLS refuses with `-EAGAIN` before consuming plaintext because a terminal
+nonwaiting call cannot guarantee draining a partial ciphertext record. Both outcomes
+prohibit later sends. `SSL_ERROR_SYSCALL` preserves its errno.
 
 ## Client authentication policy
 

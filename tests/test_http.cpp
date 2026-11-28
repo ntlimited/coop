@@ -3453,6 +3453,7 @@ struct ConnectionLifetimeStats
     bool upgraded = false;
     bool hooks = true;
     bool childCompleted = false;
+    bool childFinished = false;
     bool childFinishesData = false;
     coop::KillCause closeCause = coop::KillCause::None;
     sockaddr_storage peer{};
@@ -3562,6 +3563,7 @@ void AttachedResponseHandler(coop::http::ConnectionBase& conn, void* userData)
         EXPECT_EQ(conn.GetDescriptor().m_fd, descriptor);
         stats->childCompleted = stats->childFinishesData
             ? conn.EndChunked("joined", 6) : conn.EndChunked();
+        stats->childFinished = true;
     }));
 }
 
@@ -3756,38 +3758,57 @@ TEST(HttpTest, AttachedResponseChildFinishesBeforeUnhookedConnectionTeardown)
     });
 }
 
-TEST(HttpTest, AttachedTlsResponseChildFinishesBeforeOrderlyConnectionTeardown)
+TEST(HttpTest, AttachedTlsResponseChildRetiresBeforeOrderlyOrRefusedTeardown)
 {
-    test::RunInCooperator([](coop::Context* ctx)
+    for (bool childFinishesData : {false, true})
     {
-        ctx->SetDeadlineIn(std::chrono::seconds(3));
-        auto certificates = std::make_unique<test::TlsPair>();
-        ConnectionLifetimeStats stats;
-        stats.hooks = false;
-        stats.childFinishesData = true;
-        ApplicationStateServer server(ctx, stats, &certificates->serverContext);
-        coop::io::Descriptor client(server.Connect());
-        char staging[16384];
-        coop::io::ssl::Connection tls(certificates->clientContext, client,
-                                       staging, sizeof(staging));
-        ASSERT_EQ(tls.HandshakeKill(), 0);
-        constexpr char request[] = "GET / HTTP/1.0\r\nHost: t\r\n\r\n";
-        ASSERT_EQ(coop::io::ssl::SendAllKill(tls, request, sizeof(request) - 1),
-                  sizeof(request) - 1);
-        std::string response;
-        char buffer[512];
-        int received;
-        while ((received = coop::io::ssl::RecvKill(tls, buffer, sizeof(buffer),
-                                                   std::chrono::seconds(1))) > 0)
-            response.append(buffer, static_cast<size_t>(received));
-        EXPECT_EQ(received, 0);
-        EXPECT_NE(SSL_get_shutdown(tls.m_ssl) & SSL_RECEIVED_SHUTDOWN, 0);
-        EXPECT_NE(response.find("HTTP/1.0 200 OK\r\n"), std::string::npos);
-        EXPECT_NE(response.find("\r\n\r\njoined"), std::string::npos);
-        EXPECT_TRUE(stats.childCompleted);
-        EXPECT_EQ(stats.opened, 0);
-        EXPECT_EQ(stats.closed, 0);
-    }, {.stackSize = 65536});
+        SCOPED_TRACE(childFinishesData);
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            ctx->SetDeadlineIn(std::chrono::seconds(3));
+            auto certificates = std::make_unique<test::TlsPair>();
+            ConnectionLifetimeStats stats;
+            stats.hooks = false;
+            stats.childFinishesData = childFinishesData;
+            ApplicationStateServer server(ctx, stats, &certificates->serverContext);
+            coop::io::Descriptor client(server.Connect());
+            char staging[16384];
+            coop::io::ssl::Connection tls(certificates->clientContext, client,
+                                           staging, sizeof(staging));
+            ASSERT_EQ(tls.HandshakeKill(), 0);
+            constexpr char request[] = "GET / HTTP/1.0\r\nHost: t\r\n\r\n";
+            ASSERT_EQ(coop::io::ssl::SendAllKill(tls, request, sizeof(request) - 1),
+                      sizeof(request) - 1);
+            std::string response;
+            char buffer[512];
+            int received;
+            while ((received = coop::io::ssl::RecvKill(tls, buffer, sizeof(buffer),
+                                                       std::chrono::seconds(1))) > 0)
+                response.append(buffer, static_cast<size_t>(received));
+            EXPECT_TRUE(stats.childFinished);
+            if (childFinishesData)
+            {
+                // Teardown joins the cancelled child, but a userspace TLS write
+                // cannot complete its response through a terminal immediate attempt.
+                EXPECT_EQ(received, -ECONNRESET);
+                EXPECT_EQ(SSL_get_shutdown(tls.m_ssl) & SSL_RECEIVED_SHUTDOWN, 0);
+                EXPECT_TRUE(response.empty());
+                EXPECT_FALSE(stats.childCompleted);
+            }
+            else
+            {
+                // The parent already flushed the data. The child only marks the
+                // empty stream complete, so no cancelled socket write is required.
+                EXPECT_EQ(received, 0);
+                EXPECT_NE(SSL_get_shutdown(tls.m_ssl) & SSL_RECEIVED_SHUTDOWN, 0);
+                EXPECT_NE(response.find("HTTP/1.0 200 OK\r\n"), std::string::npos);
+                EXPECT_NE(response.find("\r\n\r\njoined"), std::string::npos);
+                EXPECT_TRUE(stats.childCompleted);
+            }
+            EXPECT_EQ(stats.opened, 0);
+            EXPECT_EQ(stats.closed, 0);
+        }, {.stackSize = 65536});
+    }
 }
 
 TEST(HttpTest, ConnectionStateAccessorHasNullDefault)

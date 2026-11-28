@@ -43,39 +43,12 @@ int TrySend(Connection& conn, const void* buf, size_t size,
         if (static_cast<size_t>(n) != size) conn.m_writeFailed = true;
         return static_cast<int>(n);
     }
-    BIO* output = SSL_get_wbio(conn.m_ssl);
-    uint64_t const before = conn.m_buffer ? 0 : BIO_number_written(output);
-    errno = 0;
-    int n = SSL_write(conn.m_ssl, buf, static_cast<int>(size));
-    int savedErrno = errno;
-    int error = n > 0 ? SSL_ERROR_NONE : SSL_get_error(conn.m_ssl, n);
-    if (!conn.m_buffer && progress)
-    {
-        uint64_t const written = BIO_number_written(output) - before;
-        if (written)
-            if (int refused = progress->Progress(static_cast<size_t>(written)); refused < 0)
-                return fail(refused);
-    }
-    if (n <= 0)
-    {
-        if (error == SSL_ERROR_SYSCALL && savedErrno) return fail(-savedErrno);
-        if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) return fail(-EAGAIN);
-        return fail(error == SSL_ERROR_ZERO_RETURN ? -EPIPE : -EIO);
-    }
-    if (conn.m_buffer)
-    {
-        size_t pending = BIO_ctrl_pending(conn.m_wbio);
-        if (pending > conn.m_bufferSize) return fail(-EAGAIN);
-        int bytes = BIO_read(conn.m_wbio, conn.m_buffer, pending);
-        if (bytes <= 0) return fail(-EIO);
-        ssize_t sent = ::send(conn.m_desc.m_fd, conn.m_buffer, bytes,
-                              MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (sent > 0 && progress)
-            if (int refused = progress->Progress(static_cast<size_t>(sent)); refused < 0)
-                return fail(refused);
-        if (sent != bytes) return fail(sent < 0 ? -errno : -EAGAIN);
-    }
-    return n;
+    // A userspace TLS record can require several socket writes. A terminal,
+    // nonwaiting call cannot safely finish an accepted ciphertext prefix or keep
+    // its caller alive to drain the rest. Refuse before consuming plaintext.
+    // kTLS owns complete record framing in the kernel and supports the attempt.
+    //
+    return fail(-EAGAIN);
 }
 
 static int WaitSocket(Connection& conn, unsigned mask, bool killAware,

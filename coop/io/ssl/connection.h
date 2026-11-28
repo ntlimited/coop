@@ -21,7 +21,7 @@ struct Context;
 
 // Tag type to select the socket BIO constructor. When used, OpenSSL operates on the real socket fd
 // instead of memory BIOs. Required for kTLS (kernel TLS offload) — after handshake, the kernel
-// handles encryption/decryption transparently so io::Send/io::Recv bypass OpenSSL entirely.
+// handles encryption/decryption. Receive still uses OpenSSL to interpret control records.
 //
 struct SocketBio {};
 
@@ -34,7 +34,7 @@ struct SocketBio {};
 //
 // **Socket BIO mode** (SocketBio tag): OpenSSL operates on the real fd. Handshake uses socket
 // readiness waits, and explicit kill-aware variants are available for callers that want prompt
-// cancellation. If kTLS activates, Send/Recv bypass OpenSSL on the data path entirely. Falls back
+// cancellation. With kTLS, sends bypass OpenSSL and receives retain record interpretation. Falls back
 // to SSL_write/SSL_read + readiness waits if kTLS doesn't activate.
 //
 struct Connection
@@ -93,7 +93,7 @@ struct Connection
     Descriptor&  m_desc;
 
     // kTLS activation flags — set after successful socket BIO handshake. When true, Send/Recv
-    // bypass OpenSSL and use io::Send/io::Recv directly (kernel handles crypto).
+    // sends bypass OpenSSL; receives retain SSL_read for TLS control records.
     //
     bool m_ktlsTx = false;
     bool m_ktlsRx = false;

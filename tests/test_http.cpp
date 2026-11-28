@@ -3300,11 +3300,11 @@ TEST(HttpTest, TimedFileSendPreservesRecordSizedProgress)
 namespace
 {
 
-void CheckTimedFileWithDefaultSigpipe(test::SendTransport kind, bool resetPeer = false,
-                                     int signalState = 0)
+void CheckTimedFileWithSigpipe(test::SendTransport kind, bool resetPeer = false,
+                             int signalState = 0, bool ignored = false)
 {
     struct sigaction action{};
-    action.sa_handler = SIG_DFL;
+    action.sa_handler = ignored ? SIG_IGN : SIG_DFL;
     sigemptyset(&action.sa_mask);
     ASSERT_EQ(sigaction(SIGPIPE, &action, nullptr), 0);
     sigset_t signals;
@@ -3354,6 +3354,9 @@ void CheckTimedFileWithDefaultSigpipe(test::SendTransport kind, bool resetPeer =
         EXPECT_EQ(sigismember(&current, SIGPIPE), signalState != 0);
         EXPECT_EQ(sigpending(&pending), 0);
         EXPECT_EQ(sigismember(&pending, SIGPIPE), signalState == 2);
+        struct sigaction currentAction{};
+        EXPECT_EQ(sigaction(SIGPIPE, nullptr, &currentAction), 0);
+        EXPECT_EQ(currentAction.sa_handler, action.sa_handler);
     }, {.stackSize = 65536});
 }
 
@@ -3363,9 +3366,9 @@ TEST(HttpFileSendDeathTest, PlaintextClosedOutputReturnsEpipeWithDefaultSigpipe)
 {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     ASSERT_EXIT({
-        CheckTimedFileWithDefaultSigpipe(test::SendTransport::Plaintext);
-        CheckTimedFileWithDefaultSigpipe(test::SendTransport::Plaintext, false, 1);
-        CheckTimedFileWithDefaultSigpipe(test::SendTransport::Plaintext, false, 2);
+        CheckTimedFileWithSigpipe(test::SendTransport::Plaintext);
+        CheckTimedFileWithSigpipe(test::SendTransport::Plaintext, false, 1);
+        CheckTimedFileWithSigpipe(test::SendTransport::Plaintext, false, 2);
         _exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
 }
@@ -3382,10 +3385,41 @@ TEST(HttpFileSendDeathTest, KtlsClosedOutputReturnsEpipeWithDefaultSigpipe)
     }, {.stackSize = 65536});
     if (!activated) GTEST_SKIP() << "kernel/OpenSSL did not activate kTLS";
     ASSERT_EXIT({
-        CheckTimedFileWithDefaultSigpipe(test::SendTransport::Ktls);
-        CheckTimedFileWithDefaultSigpipe(test::SendTransport::Ktls, true);
-        CheckTimedFileWithDefaultSigpipe(test::SendTransport::Ktls, true, 1);
-        CheckTimedFileWithDefaultSigpipe(test::SendTransport::Ktls, true, 2);
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls);
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls, true);
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls, true, 1);
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls, true, 2);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(HttpFileSendDeathTest, PlaintextClosedOutputReturnsEpipeWithIgnoredSigpipe)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    ASSERT_EXIT({
+        CheckTimedFileWithSigpipe(test::SendTransport::Plaintext, false, 0, true);
+        CheckTimedFileWithSigpipe(test::SendTransport::Plaintext, false, 1, true);
+        CheckTimedFileWithSigpipe(test::SendTransport::Plaintext, false, 2, true);
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(HttpFileSendDeathTest, KtlsClosedOutputReturnsEpipeWithIgnoredSigpipe)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    bool activated = false;
+    test::RunInCooperator([&](coop::Context* ctx)
+    {
+        ctx->SetDeadlineIn(std::chrono::seconds(2));
+        auto pair = std::make_unique<test::SendPair>(test::SendTransport::Ktls);
+        activated = pair->serverTls->m_ktlsTx;
+    }, {.stackSize = 65536});
+    if (!activated) GTEST_SKIP() << "kernel/OpenSSL did not activate kTLS";
+    ASSERT_EXIT({
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls, false, 0, true);
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls, true, 0, true);
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls, true, 1, true);
+        CheckTimedFileWithSigpipe(test::SendTransport::Ktls, true, 2, true);
         _exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
 }

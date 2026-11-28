@@ -309,6 +309,7 @@ add_executable(coop_tests
     tests/test_uring_lifecycle.cpp
     tests/test_uring_overflow.cpp
     tests/test_io.cpp
+    tests/test_tls_send.cpp
     tests/completion_observer.cpp
     tests/test_handle_completion.cpp
     tests/test_handle_completion_callbacks.cpp

@@ -1199,7 +1199,7 @@ TEST(WsTest, TrickleReaderCannotExtendAbsoluteDeadline)
     RunWsSendScenario(test::SendScenario::TrickleDeadline);
 }
 
-TEST(WsTest, KilledTlsWriterCanSendOneCompleteClose)
+TEST(WsTest, KilledUserspaceTlsWriterRefusesCloseWithoutCiphertext)
 {
     for (auto kind : {test::SendTransport::MemoryTls, test::SendTransport::SocketTls})
         test::RunInCooperator([&](coop::Context* ctx)
@@ -1209,22 +1209,59 @@ TEST(WsTest, KilledTlsWriterCanSendOneCompleteClose)
             using Connection = coop::ws::Connection<coop::http::TlsTransport>;
             auto conn = ctx->Allocate<Connection>(Connection::ExtraBytes(),
                 coop::http::TlsTransport(*pair->serverTls, pair->server), nullptr);
+            BIO* output = SSL_get_wbio(pair->serverTls->m_ssl);
+            auto const written = BIO_number_written(output);
+            auto const pending = BIO_ctrl_pending(output);
             coop::CountdownLatch joined(1);
             ASSERT_TRUE(coop::Spawn([&](coop::Context* child)
             {
                 child->KillSelf(coop::KillCause::Kill);
-                EXPECT_TRUE(conn->Close(1001));
+                EXPECT_FALSE(conn->Close(1001));
                 joined.Arrive();
             }));
             joined.Wait(ctx);
-            char frame[128];
-            int n = pair->Recv(frame, sizeof(frame));
-            ASSERT_GT(n, 0);
-            EXPECT_EQ(ParseServerFrame(std::string(frame, n)).payload,
-                      std::string("\x03\xe9", 2));
+            EXPECT_EQ(BIO_number_written(output), written);
+            EXPECT_EQ(BIO_ctrl_pending(output), pending);
+            char byte;
+            int const peek = recv(pair->client.m_fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+            int const savedErrno = errno;
+            EXPECT_EQ(peek, -1);
+            EXPECT_TRUE(savedErrno == EAGAIN || savedErrno == EWOULDBLOCK);
+            EXPECT_FALSE(conn->Close(1001));
             EXPECT_EQ(coop::io::ssl::SendKill(*pair->serverTls, "next", 4,
                 std::chrono::milliseconds(20)), -EPIPE);
         }, {.stackSize = 65536});
+}
+
+TEST(WsTest, KilledKtlsWriterCanSendOneCompleteClose)
+{
+    bool activated = false;
+    test::RunInCooperator([&](coop::Context* ctx)
+    {
+        ctx->SetDeadlineIn(std::chrono::seconds(2));
+        auto pair = std::make_unique<test::SendPair>(test::SendTransport::Ktls);
+        activated = pair->serverTls->m_ktlsTx && pair->clientTls->m_ktlsRx;
+        if (!activated) return;
+        using Connection = coop::ws::Connection<coop::http::TlsTransport>;
+        auto conn = ctx->Allocate<Connection>(Connection::ExtraBytes(),
+            coop::http::TlsTransport(*pair->serverTls, pair->server), nullptr);
+        coop::CountdownLatch joined(1);
+        ASSERT_TRUE(coop::Spawn([&](coop::Context* child)
+        {
+            child->KillSelf(coop::KillCause::Kill);
+            EXPECT_TRUE(conn->Close(1001));
+            joined.Arrive();
+        }));
+        joined.Wait(ctx);
+        char frame[128];
+        int n = pair->Recv(frame, sizeof(frame));
+        ASSERT_GT(n, 0);
+        EXPECT_EQ(ParseServerFrame(std::string(frame, n)).payload,
+                  std::string("\x03\xe9", 2));
+        EXPECT_EQ(coop::io::ssl::SendKill(*pair->serverTls, "next", 4,
+            std::chrono::milliseconds(20)), -EPIPE);
+    }, {.stackSize = 65536});
+    if (!activated) GTEST_SKIP() << "kernel/OpenSSL did not activate kTLS";
 }
 
 TEST(WsTest, SocketTlsSyscallFailurePreservesErrno)

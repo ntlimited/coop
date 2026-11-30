@@ -149,6 +149,15 @@ struct Handle : EmbeddedListHookups<Handle>
     //
     void Complete(struct io_uring_cqe*);
 
+    // Runs in the CQE callback, once, when the last CQE drops pending to zero,
+    // before the coordinator is released. Resume order does not decide it.
+    using SyncCqeFn = void (*)(void*);
+    void SetSyncCqe(SyncCqeFn fn, void* arg)
+    {
+        m_syncCqe = fn;
+        m_syncCqeArg = arg;
+    }
+
     // Invoked for secondary CQEs: cancel acknowledgments and linked timeout completions. Routed
     // here via the tagged pointer (bit 0 set in userdata).
     //
@@ -186,6 +195,8 @@ private:
     int     m_pendingCqes;
     bool    m_expectNotif{false};
     bool    m_timedOut;
+    SyncCqeFn m_syncCqe{nullptr};
+    void* m_syncCqeArg{nullptr};
 
     struct __kernel_timespec m_timeout;
 };

@@ -307,6 +307,16 @@ void Handle::Finalize(int cqeResult, uintptr_t cqeUserData)
     {
         this->Pop();
     }
+    // The ring has reported this submission's last CQE. Run the hook before
+    // Release queues a continuation or marks a waiter runnable.
+    if (m_syncCqe)
+    {
+        SyncCqeFn fn = m_syncCqe;
+        void* arg = m_syncCqeArg;
+        m_syncCqe = nullptr;
+        m_syncCqeArg = nullptr;
+        fn(arg);
+    }
     m_coord->Release(m_context, false /* schedule */);
 }
 

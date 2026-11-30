@@ -234,6 +234,7 @@ cc_test(
     name = "coop_ws_parser_tests",
     srcs = ["tests/test_ws_parser.cpp"],
     copts = COOP_COPTS,
+    linkopts = ["-Wl,--wrap=clock_gettime"],
     deps = [":coop", "@googletest//:gtest_main"],
 )
 

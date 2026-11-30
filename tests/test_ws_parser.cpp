@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
 #include <cerrno>
 #include <cstring>
 #include <limits>
@@ -18,6 +22,30 @@
 #include "coop/ws/detail/connection_impl.hpp"
 #include "coop/ws/upgrade.h"
 
+// This executable uses scripted transports and no kernel timers. Interpose only
+// its monotonic clock so timeout tests exercise the production send loops without
+// assuming an upper bound on host scheduling latency. Other clocks remain real.
+//
+namespace
+{
+std::atomic<int64_t> simulatedNowUs{-1};
+struct SendClock
+{
+    SendClock() { simulatedNowUs.store(1000000); }
+    ~SendClock() { simulatedNowUs.store(-1); }
+};
+}
+
+extern "C" int __real_clock_gettime(clockid_t, timespec*) noexcept;
+extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* value) noexcept
+{
+    int64_t const now = simulatedNowUs.load();
+    if (clock != CLOCK_MONOTONIC || now < 0) return __real_clock_gettime(clock, value);
+    value->tv_sec = now / 1000000;
+    value->tv_nsec = (now % 1000000) * 1000;
+    return 0;
+}
+
 namespace
 {
 using coop::ws::Opcode;
@@ -34,6 +62,8 @@ struct Script
     bool failSend{false};
     bool zeroSend{false};
     coop::io::Descriptor* descriptor{nullptr};
+    int64_t sendDelayUs{0};
+    std::vector<int64_t> sendTimeouts;
 };
 
 struct Transport
@@ -59,8 +89,16 @@ struct Transport
         return static_cast<int>(size);
     }
     int SendfileAll(int, off_t, size_t) { return -ENOTSUP; }
-    int Send(const void* data, size_t size, coop::time::Interval)
+    int Send(const void* data, size_t size, coop::time::Interval timeout)
     {
+        if (script->sendDelayUs)
+        {
+            script->sendTimeouts.push_back(timeout.count());
+            int64_t const wait = timeout.count() > 0
+                ? std::min(script->sendDelayUs, timeout.count()) : script->sendDelayUs;
+            simulatedNowUs.fetch_add(wait);
+            if (wait < script->sendDelayUs) return -ETIMEDOUT;
+        }
         return SendAll(data, size);
     }
     int Sendfile(int, off_t, size_t, coop::time::Interval) { return -ENOTSUP; }
@@ -76,13 +114,14 @@ template<typename Connection>
 struct Owned
 {
     Connection* ptr;
-    explicit Owned(Script& script, size_t recv = 32, size_t send = 64)
+    explicit Owned(Script& script, size_t recv = 32, size_t send = 64,
+                   coop::time::Interval timeout = std::chrono::seconds(30))
     {
         void* storage = ::operator new(sizeof(Connection) + Connection::ExtraBytes(recv, send));
         if constexpr (std::is_same_v<Connection, Ws>)
-            ptr = new (storage) Connection(Transport{&script}, nullptr, recv, send);
+            ptr = new (storage) Connection(Transport{&script}, nullptr, recv, send, timeout);
         else
-            ptr = new (storage) Connection(Transport{&script}, nullptr, nullptr, recv, send);
+            ptr = new (storage) Connection(Transport{&script}, nullptr, nullptr, recv, send, timeout);
     }
     ~Owned() { ptr->~Connection(); ::operator delete(ptr); }
     Connection* operator->() { return ptr; }
@@ -468,3 +507,65 @@ TEST(WsParser, ReasonOverloadDefaultsPreserveCodeOnlyAdapters)
     EXPECT_TRUE(conn.Close(1001, {}));
     EXPECT_EQ(adapter.lastCode, 1001);
 }
+
+namespace
+{
+template<typename Connection>
+struct SendInactivityTest : testing::Test {};
+using SendConnections = testing::Types<Ws, Http>;
+TYPED_TEST_SUITE(SendInactivityTest, SendConnections);
+
+template<typename Connection>
+bool SendPayload(Connection& connection, std::string const& payload)
+{
+    if constexpr (std::is_same_v<Connection, Ws>)
+        return connection.SendBinary(payload.data(), payload.size());
+    else
+        return connection.SendRawBytes(payload.data(), payload.size());
+}
+
+TYPED_TEST(SendInactivityTest, PositiveWritesRefreshTheBudget)
+{
+    SendClock clock;
+    ASSERT_EQ(coop::time::MonotonicMicros(), 1000000);
+    Script script;
+    script.sendDelayUs = 100000;
+    Owned<TypeParam> connection(script, 32, 64, std::chrono::milliseconds(150));
+    std::string payload(40000, 'x');
+    ASSERT_TRUE(SendPayload(*connection, payload));
+    EXPECT_GE(script.sends, 3u);
+    ASSERT_EQ(script.sendTimeouts.size(), script.sends);
+    for (auto timeout : script.sendTimeouts) EXPECT_EQ(timeout, 150000);
+    EXPECT_GT(simulatedNowUs.load() - 1000000, 150000);
+    ASSERT_GE(script.sent.size(), payload.size());
+    EXPECT_EQ(script.sent.substr(script.sent.size() - payload.size()), payload);
+}
+
+TYPED_TEST(SendInactivityTest, AnIdleWriteExhaustsTheBudget)
+{
+    SendClock clock;
+    ASSERT_EQ(coop::time::MonotonicMicros(), 1000000);
+    Script script;
+    script.sendDelayUs = 200000;
+    Owned<TypeParam> connection(script, 32, 64, std::chrono::milliseconds(150));
+    std::string payload(40000, 'x');
+    EXPECT_FALSE(SendPayload(*connection, payload));
+    EXPECT_TRUE(connection->SendError());
+    EXPECT_TRUE(script.sent.empty());
+    ASSERT_EQ(script.sendTimeouts.size(), 1u);
+    EXPECT_EQ(script.sendTimeouts.front(), 150000);
+    EXPECT_EQ(simulatedNowUs.load() - 1000000, 150000);
+}
+
+TEST(SendInactivityClockTest, NoProgressExpiresAtTheBudget)
+{
+    SendClock clock;
+    coop::io::detail::SendProgress progress(nullptr, std::chrono::milliseconds(150));
+    coop::time::Interval timeout;
+    simulatedNowUs.fetch_add(149999);
+    EXPECT_EQ(progress.Prepare(timeout), 0);
+    EXPECT_EQ(timeout.count(), 1);
+    simulatedNowUs.fetch_add(1);
+    EXPECT_EQ(progress.Prepare(timeout), -ETIMEDOUT);
+}
+} // namespace

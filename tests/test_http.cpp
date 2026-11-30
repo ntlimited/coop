@@ -3045,7 +3045,7 @@ TEST(HttpTest, StalledSendTimesOut)
     RunHttpSendScenario(test::SendScenario::Stalled);
 }
 
-TEST(HttpTest, SteadySendRefreshesInactivityBudget)
+TEST(HttpTest, DrainingPeerHandlesBackpressure)
 {
     RunHttpSendScenario(test::SendScenario::Steady);
 }

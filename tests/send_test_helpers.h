@@ -183,11 +183,12 @@ struct SendPair
             EXPECT_EQ(BIO_write(SSL_get_rbio(to), buffer, n), n);
     }
 
-    int Recv(void* data, size_t size)
+    int Recv(void* data, size_t size,
+             coop::time::Interval timeout = std::chrono::milliseconds(150))
     {
         return clientTls
-            ? coop::io::ssl::RecvKill(*clientTls, data, size, std::chrono::milliseconds(150))
-            : coop::io::RecvKill(client, data, size, 0, std::chrono::milliseconds(150));
+            ? coop::io::ssl::RecvKill(*clientTls, data, size, timeout)
+            : coop::io::RecvKill(client, data, size, 0, timeout);
     }
 
     void FillSocket()
@@ -209,8 +210,8 @@ struct SendPair
     }
 };
 
-// Blocked sends are rescued after one second (two seconds for paced transfers), so
-// failures remain assertions rather than waiting for a peer that will never read.
+// A bounded rescue turns a blocked-send regression into an assertion rather than
+// waiting indefinitely for a peer that will never read.
 //
 template<typename Send>
 void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendResponse)
@@ -219,7 +220,8 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
     {
         // The rescue can close a socket while an old TLS writer is active.
         ScopedSigpipeBlock blockedSigpipe;
-        ctx->SetDeadlineIn(std::chrono::seconds(3));
+        ctx->SetDeadlineIn(scenario == SendScenario::Steady
+            ? std::chrono::seconds(10) : std::chrono::seconds(3));
         auto pair = std::make_unique<SendPair>(kind);
         const bool flush = scenario == SendScenario::KilledFlush
             || scenario == SendScenario::FinalFlush || scenario == SendScenario::CloseFlush;
@@ -228,17 +230,21 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
         std::string payload(flush ? 7 : payloadSize, 'x');
         coop::CountdownLatch joined(3);
         coop::CountdownLatch staged(1);
+        coop::CountdownLatch peerReady(1);
         coop::Context::Handle sender, rescue;
         bool sent = true, siblingRan = false, finished = false;
         int64_t elapsed = 0;
         coop::KillCause cause = coop::KillCause::None;
         ASSERT_TRUE(coop::Spawn({.stackSize = 65536}, [&](coop::Context* child)
         {
+            if (scenario == SendScenario::Steady)
+                EXPECT_EQ(peerReady.WaitKill(child), coop::CountdownLatch::WaitStatus::Completed);
             if (scenario == SendScenario::Deadline)
                 child->SetDeadlineIn(std::chrono::milliseconds(30));
             if (scenario == SendScenario::TrickleDeadline)
                 child->SetDeadlineIn(std::chrono::milliseconds(250));
-            auto timeout = (scenario == SendScenario::Steady || scenario == SendScenario::TrickleDeadline) ? std::chrono::milliseconds(150)
+            auto timeout = scenario == SendScenario::Steady ? std::chrono::milliseconds(2000)
+                : scenario == SendScenario::TrickleDeadline ? std::chrono::milliseconds(150)
                 : scenario == SendScenario::Deadline
                     || scenario == SendScenario::KilledFlush
                     || scenario == SendScenario::KilledFile
@@ -266,19 +272,20 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
             siblingRan = true;
             if (scenario == SendScenario::Steady || scenario == SendScenario::TrickleDeadline)
             {
-                // Drain a complete TLS record before pacing. Smaller reads can consume
-                // only decrypted cache for several sleeps without any socket progress.
-                // The larger payload still takes longer than the inactivity timeout.
+                // Real transports exercise backpressure with a promptly draining peer.
+                // Exact inactivity/refresh assertions use the parser tests' scripted
+                // clock. Only deadline coverage deliberately paces complete TLS records.
                 //
                 char buffer[16384];
                 size_t read = 0;
                 while (read < payload.size() && !finished)
                 {
-                    int n = pair->Recv(buffer, sizeof(buffer));
+                    int n = pair->Recv(buffer, sizeof(buffer), scenario == SendScenario::Steady
+                        ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(150));
                     if (n <= 0) break;
                     read += static_cast<size_t>(n);
-                    coop::time::Sleep(scenario == SendScenario::TrickleDeadline
-                        ? std::chrono::milliseconds(30) : std::chrono::milliseconds(8));
+                    if (scenario == SendScenario::TrickleDeadline)
+                        coop::time::Sleep(std::chrono::milliseconds(30));
                 }
             }
             else if (scenario == SendScenario::KilledFlush || scenario == SendScenario::KilledFile
@@ -293,8 +300,9 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
         ASSERT_TRUE(coop::Spawn([&](coop::Context*)
         {
             if (!finished)
-                coop::time::Sleep((scenario == SendScenario::Steady || scenario == SendScenario::TrickleDeadline)
-                    ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(1000));
+                coop::time::Sleep(scenario == SendScenario::Steady ? std::chrono::milliseconds(5000)
+                    : scenario == SendScenario::TrickleDeadline ? std::chrono::milliseconds(2000)
+                    : std::chrono::milliseconds(1000));
             if (!finished)
             {
                 coop::io::Shutdown(pair->client, SHUT_RDWR);
@@ -302,12 +310,13 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
             }
             joined.Arrive();
         }, &rescue));
+        // Install both the reader and rescue before starting the bounded transfer.
+        peerReady.Arrive();
         EXPECT_EQ(joined.WaitKill(ctx), coop::CountdownLatch::WaitStatus::Completed);
         EXPECT_TRUE(siblingRan);
         if (scenario == SendScenario::Steady)
         {
             EXPECT_TRUE(sent);
-            EXPECT_GT(elapsed, 150000);
         }
         else
         {

@@ -1033,7 +1033,7 @@ TEST(WsTest, StalledSendTimesOut)
     RunWsSendScenario(test::SendScenario::Stalled);
 }
 
-TEST(WsTest, SteadySendRefreshesInactivityBudget)
+TEST(WsTest, DrainingPeerHandlesBackpressure)
 {
     RunWsSendScenario(test::SendScenario::Steady);
 }

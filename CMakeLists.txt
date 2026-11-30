@@ -416,6 +416,7 @@ gtest_discover_tests(coop_http_server_parser_tests)
 
 add_executable(coop_ws_parser_tests tests/test_ws_parser.cpp)
 target_link_libraries(coop_ws_parser_tests PRIVATE coop GTest::gtest_main)
+target_link_options(coop_ws_parser_tests PRIVATE -Wl,--wrap=clock_gettime)
 gtest_discover_tests(coop_ws_parser_tests)
 
 add_executable(http_fetch examples/http_fetch.cpp)

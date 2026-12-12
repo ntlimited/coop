@@ -325,6 +325,7 @@ add_executable(coop_tests
     tests/test_topology.cpp
     tests/test_epoch.cpp
     tests/test_coop_var.cpp
+    tests/send_test_helpers.cpp
     tests/test_ws.cpp
 )
 # Completion and timeout-cleanup observers wrap Handle::Callback and the Handle destructor.
@@ -347,6 +348,7 @@ if(COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK)
 endif()
 target_link_options(coop_tests PRIVATE -rdynamic
     -Wl,--wrap=_ZN4coop2io6Handle8CallbackEP12io_uring_cqe
+    -Wl,--wrap=_ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5ratioILl1ELl1000000EEEE
     -Wl,--wrap=io_uring_setup_buf_ring
     -Wl,--wrap=io_uring_free_buf_ring
     -Wl,--wrap=io_uring_register_buf_ring

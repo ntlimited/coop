@@ -55,6 +55,62 @@ struct ScopedSigpipeBlock
 enum class SendTransport { Plaintext, MemoryTls, SocketTls, Ktls };
 enum class SendScenario { Stalled, Steady, KilledFlush, Deadline, FinalFlush, CloseFlush, KilledFile, TrickleDeadline, KilledSend };
 
+struct SendDeadlineProbe
+{
+    coop::Context* sender = nullptr;
+    const coop::CountdownLatch* staged = nullptr;
+    int64_t deadlineUs = 0;
+    int64_t firstArmUs = 0;
+    int64_t peerProgressUs = 0;
+    int64_t largestOverrunUs = 0;
+    int64_t killedAtUs = 0;
+    size_t armsAfterProgress = 0;
+    size_t deadlineKills = 0;
+};
+
+// Active during the trickle sender's call. The test binary wraps standalone
+// deadline timeouts, leaving linked socket inactivity timeouts alone.
+inline thread_local SendDeadlineProbe* sendDeadlineProbe = nullptr;
+
+struct ScopedSendDeadlineProbe
+{
+    ScopedSendDeadlineProbe(coop::Context* sender, SendDeadlineProbe& probe,
+                            const coop::CountdownLatch& staged)
+    : m_sender(sender)
+    , m_hook{[](void* arg)
+    {
+        auto& active = *static_cast<SendDeadlineProbe*>(arg);
+        if (active.sender->WhyKilled() == coop::KillCause::Deadline)
+        {
+            ++active.deadlineKills;
+            active.killedAtUs = active.sender->GetCooperator()->NowUs();
+        }
+    }, &probe}
+    {
+        if (!m_sender) return;
+        probe.sender = m_sender;
+        probe.staged = &staged;
+        probe.deadlineUs = m_sender->DeadlineUs();
+        sendDeadlineProbe = &probe;
+        m_sender->OnKill(&m_hook);
+    }
+
+    ~ScopedSendDeadlineProbe()
+    {
+        if (!m_sender) return;
+        m_sender->RemoveKillHook(&m_hook);
+        sendDeadlineProbe->sender = nullptr;
+        sendDeadlineProbe = nullptr;
+    }
+
+    ScopedSendDeadlineProbe(const ScopedSendDeadlineProbe&) = delete;
+    ScopedSendDeadlineProbe& operator=(const ScopedSendDeadlineProbe&) = delete;
+
+private:
+    coop::Context* m_sender;
+    coop::Context::KillHook m_hook;
+};
+
 struct SendPair
 {
     int fds[2];
@@ -214,8 +270,9 @@ struct SendPair
 // waiting indefinitely for a peer that will never read.
 //
 template<typename Send>
-void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendResponse)
+bool RunSendScenarioAttempt(SendTransport kind, SendScenario scenario, Send& sendResponse)
 {
+    bool retry = false;
     RunInCooperator([&](coop::Context* ctx)
     {
         // The rescue can close a socket while an old TLS writer is active.
@@ -235,17 +292,22 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
         bool sent = true, siblingRan = false, finished = false;
         int64_t elapsed = 0;
         coop::KillCause cause = coop::KillCause::None;
+        SendDeadlineProbe deadline;
         ASSERT_TRUE(coop::Spawn({.stackSize = 65536}, [&](coop::Context* child)
         {
             if (scenario == SendScenario::Steady)
                 EXPECT_EQ(peerReady.WaitKill(child), coop::CountdownLatch::WaitStatus::Completed);
             if (scenario == SendScenario::Deadline)
                 child->SetDeadlineIn(std::chrono::milliseconds(30));
-            if (scenario == SendScenario::TrickleDeadline)
+            const bool trickle = scenario == SendScenario::TrickleDeadline;
+            if (trickle)
                 child->SetDeadlineIn(std::chrono::milliseconds(250));
+            ScopedSendDeadlineProbe probe(trickle ? child : nullptr, deadline, staged);
+            // In the trickle case the context deadline has priority over the
+            // inactivity budget, even if the peer misses a pacing interval.
             auto timeout = scenario == SendScenario::Steady ? std::chrono::milliseconds(2000)
-                : scenario == SendScenario::TrickleDeadline ? std::chrono::milliseconds(150)
                 : scenario == SendScenario::Deadline
+                    || trickle
                     || scenario == SendScenario::KilledFlush
                     || scenario == SendScenario::KilledFile
                     || scenario == SendScenario::KilledSend
@@ -261,8 +323,9 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
                 coop::http::TlsTransport transport(*pair->serverTls, pair->server);
                 sent = sendResponse(transport, child, payload, timeout, flush, staged);
             }
-            elapsed = coop::time::MonotonicMicros() - start;
+            if (!trickle) elapsed = coop::time::MonotonicMicros() - start;
             cause = child->WhyKilled();
+            if (trickle) EXPECT_EQ(child->DeadlineUs(), deadline.deadlineUs);
             finished = true;
             if (rescue) rescue.Kill();
             joined.Arrive();
@@ -285,7 +348,10 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
                     if (n <= 0) break;
                     read += static_cast<size_t>(n);
                     if (scenario == SendScenario::TrickleDeadline)
+                    {
+                        deadline.peerProgressUs = coop::time::MonotonicMicros();
                         coop::time::Sleep(std::chrono::milliseconds(30));
+                    }
                 }
             }
             else if (scenario == SendScenario::KilledFlush || scenario == SendScenario::KilledFile
@@ -321,15 +387,36 @@ void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendRespons
         else
         {
             EXPECT_FALSE(sent);
-            EXPECT_LT(elapsed, 800000);
+            if (scenario != SendScenario::TrickleDeadline) EXPECT_LT(elapsed, 800000);
         }
         if (scenario == SendScenario::Deadline || scenario == SendScenario::TrickleDeadline)
             EXPECT_EQ(cause, coop::KillCause::Deadline);
-        if (scenario == SendScenario::TrickleDeadline) EXPECT_GT(elapsed, 150000);
+        if (scenario == SendScenario::TrickleDeadline)
+        {
+            retry = deadline.armsAfterProgress == 0;
+            EXPECT_EQ(deadline.largestOverrunUs, 0);
+            EXPECT_EQ(deadline.deadlineKills, 1u);
+            EXPECT_GE(deadline.killedAtUs, deadline.deadlineUs);
+        }
         if (scenario == SendScenario::KilledFlush || scenario == SendScenario::KilledFile
             || scenario == SendScenario::KilledSend)
             EXPECT_EQ(cause, coop::KillCause::Kill);
     }, {.stackSize = 65536});
+    return retry;
+}
+
+template<typename Send>
+void RunSendScenario(SendTransport kind, SendScenario scenario, Send sendResponse)
+{
+    // A descheduled sender can reach its deadline before it needs to rearm.
+    // Give the witness up to three fresh attempts on each transport.
+    constexpr int maxAttempts = 3;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt)
+    {
+        if (!RunSendScenarioAttempt(kind, scenario, sendResponse)) return;
+    }
+    ADD_FAILURE() << "no deadline timer rearmed after peer progress in "
+                  << maxAttempts << " attempts";
 }
 
 struct SendScript

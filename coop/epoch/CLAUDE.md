@@ -100,7 +100,12 @@ manager.Reclaim();                    // may now free node if retired
 
 ### Watermark publish protocol
 
-`PublishWatermark()` is called after every pin/unpin (`Enter`, `Exit`, `Pin`, `Unpin`):
+`PublishWatermark()` is called after every pin/unpin (`Exit`, `Pin`, `Unpin`, and the managed
+variants). `Enter` publishes without scanning: the traversal pin is `Epoch{1}`, and no pin of any
+kind is lower (every pinned epoch is at least 1), so the minimum over any set containing it is
+exactly 1. Entry cost is therefore independent of how many contexts are parked on the cooperator.
+
+A full recomputation does the following:
 
 1. Scan all contexts on the local cooperator — `State` fields are non-atomic (same thread).
 2. Compute `min(traversal, application)` across all contexts, defaulting to `Alive()`.

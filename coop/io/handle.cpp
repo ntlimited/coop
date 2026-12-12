@@ -132,6 +132,8 @@ void Handle::SubmitLinked(struct io_uring_sqe* sqe)
 
     // Second SQE: linked timeout with tagged pointer (bit 0 set)
     //
+    // The slot was reserved by GetLinkedSqe(), so this cannot flush or fail.
+    //
     auto* timeout_sqe = m_ring->GetSqe();
     assert(timeout_sqe);
     io_uring_prep_link_timeout(timeout_sqe, &m_timeout, 0);

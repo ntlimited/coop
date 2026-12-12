@@ -45,7 +45,7 @@
 #define COOP_IO_ASYNC_TIMEOUT_IMPL(name, prep_fn, ARGS)                                 \
     bool name(Handle& handle ARGS(COOP_IO_ARG_DEF), time::Interval timeout)             \
     {                                                                                    \
-        auto* sqe = detail::HandleExtension::GetSqe(handle);                           \
+        auto* sqe = detail::HandleExtension::GetLinkedSqe(handle);                       \
         if (!sqe)                                                                        \
         {                                                                                \
             return false;                                                                \
@@ -254,7 +254,7 @@
 #define COOP_IO_URING_ASYNC_TIMEOUT_IMPL(name, prep_fn, ARGS)                            \
     bool name(Handle& handle ARGS(COOP_IO_ARG_DEF), time::Interval timeout)              \
     {                                                                                     \
-        auto* sqe = detail::HandleExtension::GetSqe(handle);                            \
+        auto* sqe = detail::HandleExtension::GetLinkedSqe(handle);                        \
         if (!sqe)                                                                         \
         {                                                                                 \
             return false;                                                                 \

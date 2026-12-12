@@ -198,7 +198,9 @@ int SendfileKill(Descriptor& desc, int in_fd, off_t offset, size_t count,
     {
         Coordinator coord;
         Handle handle(Self(), desc.m_ring, &coord);
-        auto* sqe = detail::HandleExtension::GetSqe(handle);
+        auto* sqe = remaining.count() > 0 ? detail::HandleExtension::GetLinkedSqe(handle)
+                                          : detail::HandleExtension::GetSqe(handle);
+        if (!sqe) return -EAGAIN;
         io_uring_prep_splice(sqe, in_fd, offset, pipe.Fds()[1], -1,
             std::min(count, limit), SPLICE_F_MOVE);
         sqe->flags |= IOSQE_ASYNC;

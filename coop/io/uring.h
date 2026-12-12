@@ -114,6 +114,14 @@ struct Uring
     //
     struct io_uring_sqe* GetSqe();
 
+    // Get the first SQE of a linked pair (operation plus linked timeout), guaranteeing that the
+    // follower's slot is also free so the pair is never split across a submit. Flushes pending
+    // SQEs when fewer than two slots remain. Returns nullptr if two slots cannot be made free;
+    // otherwise the caller must prepare the follower with the next GetSqe() before any other
+    // SQE is acquired.
+    //
+    struct io_uring_sqe* GetLinkedSqe();
+
     void LedgerAccounted(char const* site, struct io_uring_sqe const* sqe, uintptr_t userData);
     void LedgerCompleted(char const* site,
                          uintptr_t userData,
@@ -126,6 +134,10 @@ struct Uring
     void LedgerTeardown(char const* site);
     static bool IsRetryableError(int err);
     void HandleFatalEnterError(char const* site, int err);
+
+    // Slow path of GetSqe(): submit pending SQEs to make room in a full SQ.
+    //
+    void FlushFullSq();
 #ifndef NDEBUG
     static void SetInjectedEnterError(int err);
     static uint64_t OffOwnerThreadTeardownCount();

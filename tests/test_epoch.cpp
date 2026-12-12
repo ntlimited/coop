@@ -1,14 +1,18 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <memory>
+#include <cstdlib>
 #include <random>
 #include <semaphore>
+#include <thread>
 #include <vector>
 
+#include "coop/cooperator.h"
 #include "coop/coordinator.h"
 #include "coop/countdown_latch.h"
 #include "coop/epoch/epoch.h"
 #include "coop/self.h"
+#include "coop/thread.h"
 #include "test_helpers.h"
 
 namespace
@@ -762,8 +766,11 @@ Epoch Watermark(coop::Context* ctx)
 
 // Randomized differential: after every operation the published watermark (and the external one
 // when attached) must equal the minimum of the pins the operations have established. Contexts
-// are created and destroyed while the test runs; only unpinned ones are destroyed, so the
-// expected value is exact at every step.
+// are created and destroyed while the test runs, including ones that die holding a pin (the
+// watermark may then sit low until the next publication, never above the minimum). A second
+// Manager on the same cooperator is created, destroyed and used to pin and unpin slots; its
+// destruction resets the watermark to Alive(), so equality is only required after the next
+// publication.
 //
 TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
 {
@@ -789,11 +796,23 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
             slots.push_back({std::move(p), c});
         }
 
+        std::unique_ptr<coop::epoch::Manager> second;
+        bool stale = false;      // the watermark may differ from the minimum until a publication
+        bool staleHigh = false;  // ... and may even be above it (second Manager destroyed)
         coop::epoch::ManagedPin managed[kManaged];
         uint64_t managedEpoch[kManaged]{};
         std::atomic<Epoch> external{Epoch::Alive()};
         bool externalAttached = false;
         bool externalFresh = false;  // has a publication happened since attach
+
+        // A second Manager's scan cannot see the first one's managed pins (they belong to one
+        // Manager's list), so it only publishes slot pins while there are none.
+        //
+        auto anyManaged = [&]()
+        {
+            return std::any_of(std::begin(managedEpoch), std::end(managedEpoch),
+                [](uint64_t e) { return e != 0; });
+        };
 
         auto expected = [&]() -> Epoch
         {
@@ -814,6 +833,7 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
         for (size_t op = 0; op < kOperations; ++op)
         {
             bool published = true;
+            bool viaSecond = false;
             switch (pick(16))
             {
             case 0: case 1: case 2: case 3:   // Enter on a context without a traversal
@@ -841,8 +861,11 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
             {
                 auto& s = slots[pick(slots.size())];
                 if (s.app) { published = false; break; }
-                s.app = 1 + pick(mgr.Current().Value());
-                mgr.Pin(s.ctx, Epoch{s.app});
+                coop::epoch::Manager& m = (second && !anyManaged() && pick(2)) ? *second : mgr;
+                // The external target belongs to the first Manager alone.
+                if (&m == second.get()) viaSecond = true;
+                s.app = 1 + pick(std::min(mgr.Current(), m.Current()).Value());
+                m.Pin(s.ctx, Epoch{s.app});
                 break;
             }
             case 10: case 11:                 // application unpin
@@ -850,7 +873,9 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
                 auto& s = slots[pick(slots.size())];
                 if (!s.app) { published = false; break; }
                 s.app = 0;
-                mgr.Unpin(s.ctx);
+                coop::epoch::Manager& m = (second && !anyManaged() && pick(2)) ? *second : mgr;
+                if (&m == second.get()) viaSecond = true;
+                m.Unpin(s.ctx);
                 break;
             }
             case 12:                          // managed pin add or remove
@@ -860,6 +885,10 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
                 {
                     managedEpoch[i] = 0;
                     mgr.Unpin(managed[i]);
+                }
+                else if (second)
+                {
+                    published = false;
                 }
                 else
                 {
@@ -880,8 +909,9 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
                 else
                 {
                     size_t i = pick(slots.size());
-                    if (slots.size() > 1 && !slots[i].traversal && !slots[i].app)
+                    if (slots.size() > 1)
                     {
+                        if (slots[i].traversal || slots[i].app) stale = true;
                         slots[i].parked->Release(driver);
                         slots.erase(slots.begin() + i);
                     }
@@ -896,17 +926,42 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
                 externalFresh = false;
                 break;
             }
+            case 15:                          // create or destroy the second Manager
+            {
+                published = false;
+                if (second)
+                {
+                    second.reset();
+                    stale = staleHigh = true;
+                    // Its teardown reset the external target too.
+                    externalFresh = false;
+                }
+                else if (pick(2))
+                {
+                    second = std::make_unique<coop::epoch::Manager>(driver->GetCooperator());
+                    while (second->Current() < mgr.Current()) second->Advance();
+                }
+                break;
+            }
             default:
-                if (pick(8) == 0) mgr.Advance();
+                if (pick(8) == 0)
+                {
+                    mgr.Advance();
+                    if (second) second->Advance();
+                }
                 published = false;
                 break;
             }
 
-            if (published && externalAttached) externalFresh = true;
+            if (published) stale = staleHigh = false;
+            if (viaSecond) externalFresh = false;
+            else if (published && externalAttached) externalFresh = true;
             Epoch want = expected();
-            if (Watermark(driver) != want
-                || (externalAttached && externalFresh
-                    && external.load(std::memory_order_acquire) != want))
+            Epoch got = Watermark(driver);
+            bool ok = staleHigh ? true : stale ? got <= want : got == want;
+            if (ok && externalAttached && externalFresh && !stale)
+                ok = external.load(std::memory_order_acquire) == want;
+            if (!ok)
             {
                 ADD_FAILURE() << "op " << op << ": published " << Watermark(driver).Value()
                               << " external " << external.load().Value()
@@ -926,6 +981,7 @@ TEST(EpochWatermarkTest, RandomizedMatchesIndependentMinimum)
         }
         EXPECT_EQ(Watermark(driver), Epoch::Alive());
         mgr.SetExternalWatermark(nullptr);
+        second.reset();
         for (auto& s : slots)
             s.parked->Release(driver);
     });
@@ -1036,4 +1092,582 @@ TEST(EpochWatermarkTest, ConcurrentReclaimerNeverFreesTraversedNode)
 
     EXPECT_EQ(poisoned.load(), 0u);
     EXPECT_GT(traversals.load(), 0u);
+}
+
+// ---- Traversal exit publication hazards ----
+//
+// Exit may republish the watermark it saved at Enter instead of scanning. Each case below
+// changes the pin set, or the way the watermark is published, while a traversal is open and
+// checks the value Exit leaves behind against the true minimum.
+
+TEST(EpochWatermarkTest, OverlappingTraversalsOnDifferentContexts)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        ParkedContext a(driver), b(driver), c(driver);
+        for (int order = 0; order < 6; ++order)
+        {
+            static constexpr int perms[6][3] = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+            coop::Context* ctxs[3] = {a.ctx, b.ctx, c.ctx};
+            for (auto* x : ctxs) mgr.Enter(x);
+            EXPECT_EQ(Watermark(driver), Epoch{1});
+            for (int i = 0; i < 3; ++i)
+            {
+                mgr.Exit(ctxs[perms[order][i]]);
+                // At least one traversal is still open until the last Exit.
+                EXPECT_EQ(Watermark(driver), i < 2 ? Epoch{1} : Epoch::Alive());
+            }
+        }
+
+        // Enter, Enter, Exit, Enter, Exit, Exit: the saved value must not outlive its Exit.
+        //
+        mgr.Enter(a.ctx);
+        mgr.Enter(b.ctx);
+        mgr.Exit(a.ctx);
+        mgr.Enter(c.ctx);
+        mgr.Exit(b.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        mgr.Exit(c.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        a.Release(driver); b.Release(driver); c.Release(driver);
+    });
+}
+
+TEST(EpochWatermarkTest, SnapshotEstablishedDuringTraversalSurvivesExit)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 50; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+
+        // Nothing pinned: Enter would save Alive(). A snapshot at 42 appears before Exit.
+        //
+        mgr.Enter(reader.ctx);
+        mgr.Pin(other.ctx, Epoch{42});
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{42});
+        mgr.Unpin(other.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+
+        // The same context establishes the snapshot itself.
+        //
+        mgr.Enter(reader.ctx);
+        mgr.Pin(reader.ctx, Epoch{42});
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{42});
+        mgr.Unpin(reader.ctx);
+
+        // A snapshot that comes and goes inside the traversal.
+        //
+        mgr.Enter(reader.ctx);
+        mgr.Pin(other.ctx, Epoch{42});
+        mgr.Unpin(other.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+
+        // An older snapshot at Enter is released, a younger one taken, during the traversal.
+        //
+        mgr.Pin(other.ctx, Epoch{7});
+        mgr.Enter(reader.ctx);
+        mgr.Unpin(other.ctx);
+        mgr.Pin(other.ctx, Epoch{30});
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{30});
+        mgr.Unpin(other.ctx);
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+TEST(EpochWatermarkTest, ManagedPinChangesDuringTraversalSurviveExit)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 50; ++i) mgr.Advance();
+        ParkedContext reader(driver);
+        coop::epoch::ManagedPin early, late;
+
+        mgr.Enter(reader.ctx);
+        mgr.Pin(late, Epoch{40});
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{40});
+
+        mgr.Pin(early, Epoch{9});
+        mgr.Enter(reader.ctx);
+        mgr.Unpin(early);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{40});
+
+        mgr.Unpin(late);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        reader.Release(driver);
+    });
+}
+
+// A traversal left open by a context that is destroyed must not wedge the floor at 1: the
+// next traversal and its Exit recompute the true minimum.
+//
+TEST(EpochWatermarkTest, ContextDestroyedWhilePinnedDoesNotWedgeWatermark)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        ParkedContext survivor(driver), doomed(driver);
+        mgr.Enter(doomed.ctx);
+        doomed.Release(driver);  // the context ends without Exit; its pin dies with it
+        EXPECT_LE(Watermark(driver), Epoch{1});  // stale-low is allowed, never high
+
+        mgr.Enter(survivor.ctx);
+        mgr.Exit(survivor.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+
+        // Same with a traversal that is still open when the doomed one is destroyed.
+        //
+        ParkedContext second(driver), third(driver);
+        mgr.Enter(second.ctx);
+        mgr.Enter(third.ctx);
+        second.Release(driver);
+        mgr.Exit(third.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        survivor.Release(driver); third.Release(driver);
+    });
+}
+
+// A traversal that is suspended (its context blocked mid-guard) while other contexts run their
+// own traversals and snapshots. In release builds a Guard can also be held across a yield; the
+// ordering of published values is the same as this blocked-context interleaving.
+//
+TEST(EpochWatermarkTest, SuspendedTraversalWithInterleavedContexts)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        coop::Coordinator hold;
+        hold.TryAcquire(driver);
+        bool exited = false;
+        coop::Context* suspended = nullptr;
+        driver->GetCooperator()->Spawn([&](coop::Context* self)
+        {
+            suspended = self;
+            mgr.Enter(self);
+            hold.Acquire(self);
+            mgr.Exit(self);
+            exited = true;
+        });
+        ASSERT_NE(suspended, nullptr);
+        ParkedContext other(driver);
+
+        // Entering and leaving other traversals never lets the floor rise past the open one.
+        //
+        mgr.Enter(other.ctx);
+        mgr.Exit(other.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        mgr.Pin(other.ctx, Epoch{15});
+        mgr.Unpin(other.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+
+        mgr.Pin(other.ctx, Epoch{15});
+        hold.Release(driver, false);
+        while (!exited) driver->Yield(true);
+        EXPECT_EQ(Watermark(driver), Epoch{15});
+        mgr.Unpin(other.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        other.Release(driver);
+    });
+}
+
+TEST(EpochWatermarkTest, ExternalWatermarkFollowsEveryPublication)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+        std::atomic<Epoch> external{Epoch::Alive()};
+
+        // Attached before the traversal.
+        //
+        mgr.SetExternalWatermark(&external);
+        mgr.Enter(reader.ctx);
+        EXPECT_EQ(external.load(), Epoch{1});
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(external.load(), Epoch::Alive());
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+
+        // Attached mid-traversal: Exit must still leave both targets at the true minimum.
+        //
+        mgr.SetExternalWatermark(nullptr);
+        mgr.Pin(other.ctx, Epoch{12});
+        mgr.Enter(reader.ctx);
+        external.store(Epoch::Alive());
+        mgr.SetExternalWatermark(&external);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(external.load(), Epoch{12});
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        // Detached mid-traversal: the external target is no longer written.
+        //
+        mgr.Enter(reader.ctx);
+        mgr.SetExternalWatermark(nullptr);
+        external.store(Epoch{3});
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(external.load(), Epoch{3});
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        mgr.Unpin(other.ctx);
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// A second Manager on the cooperator publishes to the same watermark; destroying it resets the
+// watermark, and the cooperator's own manager must not resurrect a value saved before that.
+//
+TEST(EpochWatermarkTest, ManagerTeardownResetsWatermark)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+        mgr.Pin(other.ctx, Epoch{12});
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+        {
+            coop::epoch::Manager second(driver->GetCooperator());
+            second.Enter(reader.ctx);
+            EXPECT_EQ(Watermark(driver), Epoch{1});
+            second.Exit(reader.ctx);
+            EXPECT_EQ(Watermark(driver), Epoch{12});
+            second.Enter(reader.ctx);
+        }  // teardown with a traversal open: the watermark is reset
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+
+        // The cooperator's own manager recovers the true minimum on its next recomputation.
+        //
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+        mgr.Enter(reader.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+        mgr.Unpin(other.ctx);
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// ---- The published watermark belongs to the cooperator ----
+//
+// More than one Manager can exist on a cooperator, and contexts can die holding pins. Exit's
+// restored value must stay at or below the true minimum through both.
+
+// A slot pin taken through a second Manager while the first one's traversal is open.
+//
+TEST(EpochWatermarkTest, SlotPinThroughSecondManagerDuringTraversal)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+        coop::epoch::Manager second(driver->GetCooperator());
+        for (int i = 0; i < 20; ++i) second.Advance();
+        mgr.Enter(reader.ctx);
+        second.Pin(other.ctx, Epoch{12});
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+        second.Unpin(other.ctx);
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// A second Manager's teardown resets the watermark to Alive() under a live pin; the first
+// Manager's next traversal must repair it, not restore it.
+//
+TEST(EpochWatermarkTest, SecondManagerTeardownThenLookupsRepairs)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+        mgr.Pin(other.ctx, Epoch{12});
+        { coop::epoch::Manager second(driver->GetCooperator()); }
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        for (int i = 0; i < 3; ++i)
+        {
+            mgr.Enter(reader.ctx);
+            mgr.Exit(reader.ctx);
+            EXPECT_EQ(Watermark(driver), Epoch{12});
+        }
+        mgr.Unpin(other.ctx);
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// A second Manager is destroyed while a traversal is open (its destructor stores Alive() over the
+// live traversal pin); a second traversal then enters and the first exits. A word that survived
+// the destructor would be restored at the first Exit while the second traversal is still open.
+//
+TEST(EpochWatermarkTest, SecondManagerTeardownDuringTraversalThenSecondEnter)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        ParkedContext a(driver), b(driver);
+        mgr.Enter(a.ctx);
+        { coop::epoch::Manager second(driver->GetCooperator()); }
+        mgr.Enter(b.ctx);
+        mgr.Exit(a.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1}) << "b is still traversing";
+        mgr.Exit(b.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        a.Release(driver); b.Release(driver);
+    });
+}
+
+// A context that dies holding an application pin leaves the watermark low; the next traversal
+// repairs it.
+//
+TEST(EpochWatermarkTest, ContextDiedHoldingApplicationPinRepairedByLookup)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), doomed(driver);
+        mgr.Pin(doomed.ctx, Epoch{7});
+        doomed.Release(driver);
+        EXPECT_EQ(Watermark(driver), Epoch{7});
+        mgr.Enter(reader.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        reader.Release(driver);
+    });
+}
+
+// An application unpin on another context while a traversal is open.
+//
+TEST(EpochWatermarkTest, UnpinOnlyDuringTraversal)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+        mgr.Pin(other.ctx, Epoch{9});
+        mgr.Enter(reader.ctx);
+        mgr.Unpin(other.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// ---- A second Manager and the first Manager's managed pins ----
+//
+// A scan sees every context slot but only its own Manager's managed pins. The word that lets
+// Exit skip the scan is therefore written and used only by the cooperator's own Manager; every
+// scan or Exit through another Manager behaves as if the word did not exist.
+
+// The own Manager holds a managed pin at 5; a second Manager pins a slot at 12 (its scan cannot
+// see the managed pin). The own Manager's lookups must republish at most 5, never the 12.
+//
+TEST(EpochWatermarkTest, SecondManagerScanDoesNotHideOwnManagedPinFromLookups)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+        coop::epoch::Manager second(driver->GetCooperator());
+        for (int i = 0; i < 20; ++i) second.Advance();
+        coop::epoch::ManagedPin held;
+        mgr.Pin(held, Epoch{5});
+        second.Pin(other.ctx, Epoch{12});
+        // The watermark right after second.Pin is the second Manager's own view and is out of
+        // this test's scope; what must hold is that the lookups repair it.
+        //
+        for (int i = 0; i < 3; ++i)
+        {
+            mgr.Enter(reader.ctx);
+            mgr.Exit(reader.ctx);
+            EXPECT_LE(Watermark(driver), Epoch{5}) << "after lookup " << i;
+        }
+        second.Unpin(other.ctx);
+        mgr.Unpin(held);
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// Same, with the second Manager's scan running inside the own Manager's open traversal and
+// pinning a managed pin of its own.
+//
+TEST(EpochWatermarkTest, SecondManagerManagedPinDuringTraversalDoesNotHideOwnManagedPin)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver);
+        coop::epoch::Manager second(driver->GetCooperator());
+        for (int i = 0; i < 20; ++i) second.Advance();
+        coop::epoch::ManagedPin m1, m2;
+        mgr.Pin(m1, Epoch{5});
+        mgr.Enter(reader.ctx);
+        coop::epoch::SetManager(&second);
+        second.Pin(m2, Epoch{9});
+        coop::epoch::SetManager(&mgr);
+        mgr.Exit(reader.ctx);
+        EXPECT_LE(Watermark(driver), Epoch{5});
+        coop::epoch::SetManager(&second);
+        second.Unpin(m2);
+        coop::epoch::SetManager(&mgr);
+        mgr.Unpin(m1);
+        reader.Release(driver);
+    });
+}
+
+// The other direction: the second Manager holds the managed pin, the own Manager's scan stores a
+// word that omits it, and a lookup through the second Manager must scan its own list rather than
+// restore that word.
+//
+TEST(EpochWatermarkTest, OwnManagerScanDoesNotHideSecondManagedPinFromSecondLookups)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 20; ++i) mgr.Advance();
+        ParkedContext reader(driver), other(driver);
+        coop::epoch::Manager second(driver->GetCooperator());
+        for (int i = 0; i < 20; ++i) second.Advance();
+        coop::epoch::ManagedPin held;
+        coop::epoch::SetManager(&second);
+        second.Pin(held, Epoch{5});
+        coop::epoch::SetManager(&mgr);
+        mgr.Pin(other.ctx, Epoch{12});
+        second.Enter(reader.ctx);
+        second.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{5});
+        coop::epoch::SetManager(&second);
+        second.Unpin(held);
+        coop::epoch::SetManager(&mgr);
+        mgr.Unpin(other.ctx);
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// The fast path is taken for the cooperator's own Manager and not for any other. A pin written
+// straight into a context's State (which the contract forbids; only a scan may add a pin) is
+// invisible to an Exit that restores the word and visible to one that scans, so the published
+// value says which of the two ran. This also guards the fast path against being silently dead,
+// which no other case can see.
+//
+TEST(EpochWatermarkTest, ExitRestoresOnlyThroughOwnManager)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        ParkedContext reader(driver), other(driver);
+        coop::epoch::Manager second(driver->GetCooperator());
+        mgr.Pin(other.ctx, Epoch{1});
+        mgr.Unpin(other.ctx);   // an own-Manager scan: the word is the exact minimum, Alive()
+        other.ctx->m_epochState.application = Epoch{9};
+        for (int i = 0; i < 3; ++i)   // the word survives its own restores
+        {
+            mgr.Enter(reader.ctx);
+            mgr.Exit(reader.ctx);
+            EXPECT_EQ(Watermark(driver), Epoch::Alive()) << "own Manager scanned in round " << i;
+        }
+        second.Enter(reader.ctx);
+        second.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{9}) << "second Manager restored the word";
+        mgr.Enter(reader.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{9}) << "the second Manager's scan left a word behind";
+        other.ctx->m_epochState.application = Epoch::Unpinned();
+        reader.Release(driver); other.Release(driver);
+    });
+}
+
+// ---- Entry handshake ----
+//
+// Enter publishes the traversal pin, fences, and only then lets the caller load a structure
+// pointer; SafeEpoch fences after the caller's unlink and before it reads the watermark. With
+// both fences, a reader that still loads the old pointer must be seen by the reclaimer. Without
+// the reader's fence (or with the pin published after it) both sides can miss each other: a
+// store-buffering race that x86 shows when two threads start a round together.
+// This test is probabilistic by construction: with either half missing it fails with
+// overwhelming probability within a second on a multi-core host (it cannot fail when both
+// halves are present). It needs two CPUs running together and is skipped unless asked for.
+//
+TEST(EpochWatermarkTest, EntryHandshakeSeenByConcurrentReclaimer)
+{
+    // Manual only: the two threads spin on a barrier and need two CPUs running at once; confined
+    // to one CPU the test does not finish. It takes about 0.3 s on a many-core host (2 s under
+    // TSan), and the executor cannot see either fence being removed, so it is not a default case.
+    // Run it with COOP_EPOCH_HANDSHAKE_STRESS=1 on a host with at least four CPUs.
+    //
+    if (!getenv("COOP_EPOCH_HANDSHAKE_STRESS"))
+        GTEST_SKIP() << "manual: set COOP_EPOCH_HANDSHAKE_STRESS=1 (needs >= 4 CPUs)";
+    if (std::thread::hardware_concurrency() < 4)
+        GTEST_SKIP() << "needs at least four CPUs";
+    constexpr int kRounds = 2'000'000;
+    std::atomic<int> arrived{0};
+    std::atomic<int> unlinked{0};
+    std::atomic<int> reclaimerRead{0};
+    std::vector<uint8_t> readerSawOld(kRounds, 0), reclaimerSawPin(kRounds, 0);
+    std::atomic<int> finished{0};
+
+    // Both sides leave the barrier together, then wait a short, differing, pseudo-random
+    // time so that over many rounds their critical sequences overlap at every offset.
+    //
+    auto barrier = [&](int round, uint64_t& rng)
+    {
+        int const target = 2 * (round + 1);
+        arrived.fetch_add(1, std::memory_order_acq_rel);
+        while (arrived.load(std::memory_order_acquire) < target) {}
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        for (volatile uint32_t spin = static_cast<uint32_t>(rng >> 58); spin; spin = spin - 1) {}
+    };
+
+    {
+        coop::Cooperator coopR, coopW;
+        coop::Thread threadR(&coopR), threadW(&coopW);
+        coopR.Submit([&](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            uint64_t rng = 1;
+            for (int round = 0; round < kRounds; ++round)
+            {
+                // Hold the pointer's line shared, as a long-running reader would, so the
+                // reclaimer's store reaches this core late.
+                //
+                (void)unlinked.load(std::memory_order_relaxed);
+                barrier(round, rng);
+                mgr.Enter(ctx);
+                readerSawOld[round] = unlinked.load(std::memory_order_relaxed) <= round;
+                // The pin must still be held when the reclaimer looks, as it would be by a
+                // reader that is still using what it loaded.
+                //
+                while (reclaimerRead.load(std::memory_order_acquire) <= round) {}
+                mgr.Exit(ctx);
+            }
+            finished.fetch_add(1);
+            ctx->GetCooperator()->Shutdown();
+        });
+        coopW.Submit([&](coop::Context* ctx)
+        {
+            uint64_t rng = 2;
+            for (int round = 0; round < kRounds; ++round)
+            {
+                // Hold the watermark's line shared, as SafeEpoch's earlier scans would, so the
+                // reader's publication reaches this core late.
+                //
+                (void)coopR.GetEpochWatermark();
+                barrier(round, rng);
+                unlinked.store(round + 1, std::memory_order_release);
+                // SafeEpoch's own fence followed by its read of this one watermark. Going through
+                // SafeEpoch itself walks the registry under a lock, which delays the read past
+                // the window in which the race can be seen.
+                //
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                reclaimerSawPin[round] = coopR.GetEpochWatermark() <= Epoch{1};
+                reclaimerRead.store(round + 1, std::memory_order_release);
+            }
+            finished.fetch_add(1);
+            ctx->GetCooperator()->Shutdown();
+        });
+    }
+
+    EXPECT_EQ(finished.load(), 2);
+    int missed = 0;
+    for (int i = 0; i < kRounds; ++i)
+        if (readerSawOld[i] && !reclaimerSawPin[i]) ++missed;
+    EXPECT_EQ(missed, 0) << "reader loaded the old pointer while the reclaimer missed its pin";
 }

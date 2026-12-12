@@ -48,10 +48,26 @@ Manager::~Manager()
     //
     m_cooperator->m_epochWatermark.store(Epoch::Alive(), std::memory_order_release);
 
+    // Alive() is not the minimum over the pins that other Managers or contexts still hold, so
+    // the next traversal on this cooperator must not trust it.
+    //
+    m_cooperator->m_epochExact = Epoch::Unpinned();
+
     if (m_externalWatermark)
     {
         m_externalWatermark->store(Epoch::Alive(), std::memory_order_release);
     }
+}
+
+void Manager::SetExternalWatermark(std::atomic<Epoch>* wm)
+{
+    m_externalWatermark = wm;
+    m_cooperator->m_epochExact = Epoch::Unpinned();
+}
+
+bool Manager::IsOwnManager() const
+{
+    return this == &m_cooperator->m_epochMgr;
 }
 
 void Manager::PublishWatermark()
@@ -81,6 +97,13 @@ void Manager::PublishWatermark()
             safe = pin->m_epoch;
     }
 
+    // The scan sees every context slot on the cooperator but only this Manager's managed pins. For
+    // the cooperator's own Manager that is every pin there is, so the value is exactly the minimum
+    // at this moment and is what Exit may restore later. Any other Manager's scan omits the own
+    // Manager's managed pins, so what it publishes is not known to be the minimum and must not be
+    // restored.
+    //
+    m_cooperator->m_epochExact = IsOwnManager() ? safe : Epoch::Unpinned();
     Store(safe);
 }
 
@@ -134,6 +157,14 @@ Epoch Manager::Enter(Context* ctx)
     // number of idle contexts parked on the worker.
     //
     ctx->m_epochState.traversal = Epoch{1};
+
+    // m_epochExact already holds the minimum before this traversal. It stays valid for this
+    // traversal's Exit only while this is the sole open traversal; a published 1 means another
+    // traversal (or a pin at 1, or a pin leaked by a destroyed context) is present, and
+    // restoring the value at the other one's Exit would drop its pin.
+    //
+    if (m_cooperator->m_epochWatermark.load(std::memory_order_relaxed) == Epoch{1})
+        m_cooperator->m_epochExact = Epoch::Unpinned();
     Store(Epoch{1});
     // EBR entry handshake: publish the pin before the caller can load a
     // structure pointer. SafeEpoch's matching post-unlink fence prevents the
@@ -155,6 +186,23 @@ void Manager::Exit(Context* ctx)
     assert(!ctx->m_epochState.traversal.IsUnpinned()
            && "traversal epoch already unpinned; mismatched Exit/Guard lifetime");
     ctx->m_epochState.traversal = Epoch::Unpinned();
+
+    // Above 1 (Unpinned() is 0), m_epochExact is the minimum over every pin that was present
+    // before this traversal entered, and nothing has changed them since: each change on the
+    // cooperator, through any Manager, runs a scan that overwrites it with that scan's result
+    // (1 while this traversal is open), and a second Enter, ~Manager or a context dying with a
+    // pin invalidates it. This traversal's pin was the only one added, so the pins that remain
+    // are the old ones minus any that vanished, and the saved value is at or below their
+    // minimum. A published value at or below the true minimum can only delay reclamation.
+    // The word is the own Manager's view (see PublishWatermark), so an Exit through any other
+    // Manager, like anything else, takes the exact scan of its own view.
+    //
+    Epoch const exact = m_cooperator->m_epochExact;
+    if (exact > Epoch{1} && IsOwnManager())
+    {
+        Store(exact);
+        return;
+    }
     PublishWatermark();
 }
 

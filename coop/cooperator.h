@@ -650,6 +650,16 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     alignas(64) std::atomic<epoch::Epoch> m_epochWatermark{epoch::Epoch::Alive()};
 
+    // The value of m_epochWatermark when it is known to equal the minimum over every pin this
+    // cooperator's own Manager (m_epochMgr) can see, because the last writer of the watermark was
+    // that Manager's full scan (or an Exit that restored such a value); Unpinned() when it is not
+    // known (any other Manager scanned, a Manager was destroyed, or a context died holding an
+    // application pin). Written and read only by m_epochMgr, plus the clears in ~Manager,
+    // SetExternalWatermark and Context::~Context. Owner-thread only, on the watermark's line.
+    // See coop/epoch/CLAUDE.md.
+    //
+    epoch::Epoch                        m_epochExact{epoch::Epoch::Alive()};
+
     // Per-cooperator epoch manager. Constructed with this* so it can be a member even before
     // thread_cooperator is set. Declared after m_epochWatermark so its destructor (which resets
     // the watermark) runs while m_epochWatermark is still valid.

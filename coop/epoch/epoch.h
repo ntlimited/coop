@@ -268,6 +268,12 @@ private:
     //
     void PublishWatermark();
 
+    // True for the Manager the cooperator itself holds (Cooperator::m_epochMgr). Only that
+    // Manager's scan sees every pin on the cooperator, so only it may write or use
+    // Cooperator::m_epochExact.
+    //
+    bool IsOwnManager() const;
+
     // Publish a watermark value that the caller has already established, to
     // the same destinations as PublishWatermark (release stores).
     //
@@ -295,7 +301,7 @@ public:
     // Set the external watermark publication target. Called by the embedding application before the
     // cooperator's run loop starts. Pass nullptr to revert to standalone mode.
     //
-    void SetExternalWatermark(std::atomic<Epoch>* wm) { m_externalWatermark = wm; }
+    void SetExternalWatermark(std::atomic<Epoch>* wm);
 
 private:
 

@@ -79,6 +79,16 @@ Context::~Context()
     {
         m_cooperator->m_daemonCount--;
     }
+    // A context that dies holding an application pin leaves the published watermark low. The next
+    // scan heals it, so keep Exit from restoring a value that predates the death. A traversal pin
+    // needs no clause: a context cannot die inside Enter/Exit (Guard releases it on unwind), and
+    // one that did would leave the watermark at 1, which the next Enter reads and answers by
+    // clearing the word.
+    //
+    if (!m_epochState.application.IsUnpinned())
+    {
+        m_cooperator->m_epochExact = epoch::Epoch::Unpinned();
+    }
     m_cooperator->m_contexts.Remove(this);
 }
 

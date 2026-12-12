@@ -74,6 +74,7 @@ struct ServerHandle
         if (m_listener == listener) m_listener = nullptr;
     }
     bool HasListener() const { return m_listener != nullptr; }
+    int ListenerFd() const;
 
     // Assigned IPv4 listen port, including an ephemeral port selected from configuration 0.
     // Returns zero while no listener is active or its address cannot be queried.

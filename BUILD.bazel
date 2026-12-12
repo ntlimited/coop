@@ -72,9 +72,13 @@ cc_library(
 cc_library(
     name = "test_ws",
     testonly = True,
-    srcs = ["tests/test_ws.cpp"],
+    srcs = [
+        "tests/send_test_helpers.cpp",
+        "tests/test_ws.cpp",
+    ],
     alwayslink = True,
     copts = COOP_COPTS,
+    linkopts = ["-Wl,--wrap=_ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5ratioILl1ELl1000000EEEE"],
     deps = [":test_helpers"],
 )
 

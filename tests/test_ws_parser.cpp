@@ -63,6 +63,7 @@ struct Script
     bool zeroSend{false};
     coop::io::Descriptor* descriptor{nullptr};
     int64_t sendDelayUs{0};
+    size_t sendLimit{std::numeric_limits<size_t>::max()};
     std::vector<int64_t> sendTimeouts;
 };
 
@@ -99,7 +100,7 @@ struct Transport
             simulatedNowUs.fetch_add(wait);
             if (wait < script->sendDelayUs) return -ETIMEDOUT;
         }
-        return SendAll(data, size);
+        return SendAll(data, std::min(size, script->sendLimit));
     }
     int Sendfile(int, off_t, size_t, coop::time::Interval) { return -ENOTSUP; }
 };
@@ -526,19 +527,26 @@ bool SendPayload(Connection& connection, std::string const& payload)
 
 TYPED_TEST(SendInactivityTest, PositiveWritesRefreshTheBudget)
 {
-    SendClock clock;
-    ASSERT_EQ(coop::time::MonotonicMicros(), 1000000);
-    Script script;
-    script.sendDelayUs = 100000;
-    Owned<TypeParam> connection(script, 32, 64, std::chrono::milliseconds(150));
-    std::string payload(40000, 'x');
-    ASSERT_TRUE(SendPayload(*connection, payload));
-    EXPECT_GE(script.sends, 3u);
-    ASSERT_EQ(script.sendTimeouts.size(), script.sends);
-    for (auto timeout : script.sendTimeouts) EXPECT_EQ(timeout, 150000);
-    EXPECT_GT(simulatedNowUs.load() - 1000000, 150000);
-    ASSERT_GE(script.sent.size(), payload.size());
-    EXPECT_EQ(script.sent.substr(script.sent.size() - payload.size()), payload);
+    const std::string payload(40000, 'x');
+    // Two 100 ms writes cross the 150 ms budget. The 8 KiB cap makes
+    // the first write of a full-sized payload chunk a short completion.
+    for (size_t limit : {std::numeric_limits<size_t>::max(), size_t{8192}})
+    {
+        SCOPED_TRACE(limit);
+        SendClock clock;
+        ASSERT_EQ(coop::time::MonotonicMicros(), 1000000);
+        Script script;
+        script.sendDelayUs = 100000;
+        script.sendLimit = limit;
+        Owned<TypeParam> connection(script, 32, 64, std::chrono::milliseconds(150));
+        ASSERT_TRUE(SendPayload(*connection, payload));
+        EXPECT_GE(script.sends, 3u);
+        ASSERT_EQ(script.sendTimeouts.size(), script.sends);
+        for (auto timeout : script.sendTimeouts) EXPECT_EQ(timeout, 150000);
+        EXPECT_GT(simulatedNowUs.load() - 1000000, 150000);
+        ASSERT_GE(script.sent.size(), payload.size());
+        EXPECT_EQ(script.sent.substr(script.sent.size() - payload.size()), payload);
+    }
 }
 
 TYPED_TEST(SendInactivityTest, AnIdleWriteExhaustsTheBudget)

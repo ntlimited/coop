@@ -267,6 +267,18 @@ Other TLS file sends stage at most 16 KiB through cooperative file reads and TLS
 Untimed IO sendfile APIs retain their existing paths. A zero count performs no file operation. Response components are literal caller-authored wire syntax: no escaping,
 framing inference, compression, or hidden body buffering is installed.
 
+## Accept failures
+
+`RunServer` / `RunTlsServer` return true when the accept loop was stopped (the context was killed
+or `ServerConfiguration::control` began draining) and false when an accept error left the
+listener unusable. Resource and per-connection errors (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`,
+`ECONNABORTED`, `EPROTO`, `EINTR`, `EAGAIN`, `EPERM`, and the network-down family accept(2)
+documents) do not end the listener: it waits on a kill-aware timer (1 ms, doubling per
+consecutive failure to 250 ms, reset by the next accepted connection) and accepts again, so a
+transient descriptor shortage costs a pause rather than the listener. Every failure is reported
+to `ServerConfiguration::acceptError`; the first of a streak is also logged. `EBADF`, `EINVAL`,
+`ENOTSOCK`, and any errno outside the retryable set end the loop and are logged as errors.
+
 ## Send progress and cancellation
 
 The connection timeout bounds socket-write inactivity as well as receives. Each positive

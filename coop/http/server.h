@@ -57,6 +57,12 @@ using ConnectionCloseHandler = void (*)(Context* ctx, void* userData, void* stat
 // (kernel 5.19+; the one-shot loop otherwise), with maxPendingAccepts bounding
 // surfaced-but-unconsumed connections (see io::ArmedAccept's backpressure covenant).
 //
+// Observes an accept failure on the serving context: `err` is the errno, `retrying` is true when
+// the listener backs off and accepts again and false when the error ends the listener (RunServer
+// then returns false). Not called for the stop a kill or drain causes. Must not block.
+//
+using AcceptErrorHandler = void (*)(int err, bool retrying, void* userData);
+
 struct ServerConfiguration
 {
     int port = 8080;
@@ -113,6 +119,11 @@ struct ServerConfiguration
     ConnectionOpenHandler connectionOpen = nullptr;
     ConnectionCloseHandler connectionClose = nullptr;
 
+    // Optional observer of accept failures, called with `userData`. Transient failures
+    // (EMFILE and kin) are also logged once per streak.
+    //
+    AcceptErrorHandler acceptError = nullptr;
+
     const char* name = "HttpServer";
     time::Interval timeout = std::chrono::seconds(30);
 };
@@ -122,6 +133,14 @@ struct ServerConfiguration
 // when handler is null, bindAddress is invalid, or the socket cannot be created, bound, or
 // listened. Callers must check startup success. Multiple callers on one port intentionally shard
 // accepts via SO_REUSEPORT.
+//
+// Once serving, returns true when the loop was stopped (the context was killed or config.control
+// began draining) and false when an accept error left the listener unusable (EBADF, EINVAL,
+// ENOTSOCK, or any errno outside the retryable set), with the error logged. Transient accept
+// errors (EMFILE, ENFILE, ENOBUFS, ENOMEM, ECONNABORTED, EPROTO, EINTR, EAGAIN, EPERM and the
+// network-down family accept(2) lists) never end the listener: it waits 1 ms, doubling per
+// consecutive failure to 250 ms, on a kill-aware timer and accepts again, reporting each failure
+// to config.acceptError.
 //
 bool RunServer(Context* ctx, ServerConfiguration const& config);
 

@@ -1,6 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <cstdlib>
+#include <chrono>
+#include <dirent.h>
+#include <sys/resource.h>
+#include <vector>
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -247,9 +254,11 @@ struct DrainServer
 
     DrainServer(coop::Context* ctx, coop::io::ssl::Context* tls,
                 coop::http::RequestHandler handler = &OkHandler, void* state = nullptr,
-                coop::time::Interval timeout = std::chrono::seconds(30))
+                coop::time::Interval timeout = std::chrono::seconds(30),
+                bool multishot = false)
         : context(ctx)
     {
+        config.multishotAccept = multishot;
         // Reserve an ephemeral loopback port, then let RunServer bind it. Each test
         // owns its port; unlike the older fixed ranges this works with parallel ctest.
         int probe = socket(AF_INET, SOCK_STREAM, 0);
@@ -487,5 +496,198 @@ TEST_P(DrainProtocolTest, BlockedRequestOrHandshakeNeedsHardDeadline)
 
 INSTANTIATE_TEST_SUITE_P(HttpAndTls, DrainProtocolTest, testing::Bool(),
     [](const testing::TestParamInfo<bool>& info) { return info.param ? "Tls" : "Plaintext"; });
+
+// ---- Accept-error handling -----------------------------------------------------------------
+//
+// A listener must survive resource exhaustion at accept(2): EMFILE here is produced for real
+// by filling the descriptor table, so the tests exercise the kernel's error and the loop's
+// classification together, with no injection seam.
+//
+struct AcceptObserver
+{
+    std::atomic<int> transient{0};
+    std::atomic<int> fatal{0};
+    std::atomic<int> lastError{0};
+};
+
+void ObserveAccept(int err, bool retrying, void* state)
+{
+    auto* observer = static_cast<AcceptObserver*>(state);
+    observer->lastError = err;
+    (retrying ? observer->transient : observer->fatal)++;
+}
+
+// Lowers RLIMIT_NOFILE just above the highest open descriptor and fills every free slot, so the
+// next descriptor-creating call fails with EMFILE. TakeOne() frees one slot, Restore() the rest.
+// A multishot accept captures the limit when it is armed, so such a server must be started
+// under the lowered limit (see Fill()).
+//
+struct FdTable
+{
+    rlimit saved{};
+    std::vector<int> held;
+
+    FdTable()
+    {
+        getrlimit(RLIMIT_NOFILE, &saved);
+        int highest = 0;
+        if (DIR* dir = opendir("/proc/self/fd"))
+        {
+            while (dirent* entry = readdir(dir))
+                if (entry->d_name[0] != '.') highest = std::max(highest, atoi(entry->d_name));
+            closedir(dir);
+        }
+        rlimit lowered = saved;
+        lowered.rlim_cur = highest + 8;
+        setrlimit(RLIMIT_NOFILE, &lowered);
+        Fill();
+    }
+
+    void Fill()
+    {
+        for (int fd; (fd = open("/dev/null", O_RDONLY)) >= 0;) held.push_back(fd);
+    }
+
+    int TakeOne()
+    {
+        int fd = held.back();
+        held.pop_back();
+        close(fd);
+        return fd;
+    }
+
+    void Restore()
+    {
+        for (int fd : held) close(fd);
+        held.clear();
+        setrlimit(RLIMIT_NOFILE, &saved);
+    }
+
+    ~FdTable() { Restore(); }
+};
+
+// EMFILE at accept is transient: the loop reports it, backs off, and the connection that was
+// pending in the backlog is served once descriptors are free again, as is a later one.
+//
+TEST(AcceptErrorTest, DescriptorExhaustionBacksOffAndRecovers)
+{
+  for (bool multishot : {false, true})
+  {
+    RunDrainTest([multishot](coop::Context* ctx)
+    {
+        AcceptObserver observer;
+        FdTable table;
+        for (int i = 0; i < 4; ++i) table.TakeOne();   // the listener's own descriptors
+        DrainServer server(ctx, nullptr, &OkHandler, nullptr, std::chrono::seconds(30), multishot);
+        server.config.acceptError = &ObserveAccept;
+        server.config.userData = &observer;
+
+        table.Fill();
+        table.TakeOne();   // the client's socket: the one slot the server cannot also use
+        coop::io::Descriptor client(ConnectBlocking(server.config.port));
+        ASSERT_GE(client.m_fd, 0);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (observer.transient < 3 && !server.returned &&
+               std::chrono::steady_clock::now() < deadline) ctx->Yield(true);
+        EXPECT_GE(observer.transient, 3) << "multishot=" << multishot;
+        EXPECT_EQ(observer.lastError, EMFILE);
+        EXPECT_EQ(observer.fatal, 0);
+        EXPECT_FALSE(server.returned);
+
+        table.Restore();
+        fcntl(client.m_fd, F_SETFL, fcntl(client.m_fd, F_GETFL) | O_NONBLOCK);
+        const char request[] = "GET / HTTP/1.1\r\nHost: t\r\n\r\n";
+        ASSERT_GT(coop::io::SendAll(client, request, sizeof(request) - 1), 0);
+        char bytes[256] = {};
+        EXPECT_GT(coop::io::Recv(client, bytes, sizeof(bytes), 0, std::chrono::seconds(2)), 0);
+        EXPECT_NE(std::string(bytes).find("200 OK"), std::string::npos);
+
+        coop::io::Descriptor later(ConnectBlocking(server.config.port));
+        ASSERT_GE(later.m_fd, 0);
+        fcntl(later.m_fd, F_SETFL, fcntl(later.m_fd, F_GETFL) | O_NONBLOCK);
+        ASSERT_GT(coop::io::SendAll(later, request, sizeof(request) - 1), 0);
+        memset(bytes, 0, sizeof(bytes));
+        EXPECT_GT(coop::io::Recv(later, bytes, sizeof(bytes), 0, std::chrono::seconds(2)), 0);
+        EXPECT_NE(std::string(bytes).find("200 OK"), std::string::npos);
+        EXPECT_FALSE(server.returned);
+    });
+  }
+}
+
+// A kill that lands while the loop sleeps in its longest back-off step (250 ms, reached on the
+// ninth consecutive failure) ends it at once, as a clean stop. This case is the one slow test
+// here: the schedule has to climb to its ceiling for the sleep to be long enough to tell a
+// kill-aware wait from one that runs to completion.
+//
+TEST(AcceptErrorTest, KillDuringBackoffReturnsPromptly)
+{
+    RunDrainTest([](coop::Context* ctx)
+    {
+        AcceptObserver observer;
+        DrainServer server(ctx, nullptr);
+        server.config.acceptError = &ObserveAccept;
+        server.config.userData = &observer;
+
+        FdTable table;
+        table.TakeOne();
+        coop::io::Descriptor client(ConnectBlocking(server.config.port));
+        ASSERT_GE(client.m_fd, 0);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (observer.transient < 9 && !server.returned &&
+               std::chrono::steady_clock::now() < deadline) ctx->Yield(true);
+        ASSERT_GE(observer.transient, 9);
+
+        auto start = std::chrono::steady_clock::now();
+        server.task.Kill();
+        while (server.task) ctx->Yield(true);
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        EXPECT_LT(elapsed, std::chrono::milliseconds(100));
+        EXPECT_TRUE(server.returned);
+        table.Restore();
+    });
+}
+
+// An error that leaves the listener unusable (here EINVAL, from shutting the listening socket
+// down outside a drain) ends the loop and RunServer reports it as failure; it is neither retried
+// nor reported as an orderly stop.
+//
+TEST(AcceptErrorTest, FatalAcceptErrorIsReportedAsFailure)
+{
+    for (bool multishot : {false, true})
+    {
+        RunDrainTest([multishot](coop::Context* ctx)
+        {
+            AcceptObserver observer;
+            coop::http::ServerHandle control;
+            coop::http::ServerConfiguration config;
+            config.port = 0;
+            config.reusePort = false;
+            config.multishotAccept = multishot;
+            config.control = &control;
+            config.handler = &OkHandler;
+            config.userData = &observer;
+            config.acceptError = &ObserveAccept;
+            bool returned = false;
+            bool result = true;
+            coop::Context::Handle task;
+            ctx->GetCooperator()->Spawn({.stackSize = 65536}, [&](coop::Context* server)
+            {
+                result = coop::http::RunServer(server, config);
+                returned = true;
+            }, &task);
+            while (!control.HasListener() && !returned) ctx->Yield(true);
+            for (int i = 0; i < 10; ++i) ctx->Yield(true);   // let the accept park
+
+            ASSERT_EQ(::shutdown(control.ListenerFd(), SHUT_RDWR), 0);
+            while (task) ctx->Yield(true);
+            EXPECT_TRUE(returned);
+            EXPECT_FALSE(result) << "multishot=" << multishot;
+            EXPECT_EQ(observer.fatal, 1);
+            EXPECT_EQ(observer.transient, 0);
+            EXPECT_EQ(observer.lastError, EINVAL);
+        });
+    }
+}
+
 
 } // namespace

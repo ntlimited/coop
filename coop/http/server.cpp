@@ -34,6 +34,7 @@
 #include "coop/io/ssl/context.h"
 #include "coop/self.h"
 #include "coop/time/now.h"
+#include "coop/time/sleep.h"
 
 namespace coop
 {
@@ -651,6 +652,47 @@ static int BindListen(ServerConfiguration const& config)
     return serverFd;
 }
 
+// What an accept failure means for the listener.
+//
+enum class AcceptFailure
+{
+    Transient,   // resource exhaustion or a per-connection fault: back off and accept again
+    Fatal,       // the listener itself is unusable: end the loop and report failure
+};
+
+// accept(2) failures split into two kinds. Resource exhaustion (EMFILE, ENFILE, ENOBUFS, ENOMEM)
+// and faults of one half-open connection (ECONNABORTED, EPROTO, EINTR, EAGAIN, EPERM from a
+// firewall rule) leave the listening socket intact, as do the already-pending network errors
+// accept(2) tells callers to treat like EAGAIN (ENETDOWN, ENOPROTOOPT, EHOSTDOWN, ENONET,
+// EHOSTUNREACH, EOPNOTSUPP, ENETUNREACH). Anything else (EBADF, EINVAL, ENOTSOCK, EFAULT, ...)
+// means the listener is closed or broken, and an unrecognized errno is treated the same way
+// rather than retried forever.
+//
+static AcceptFailure ClassifyAcceptError(int err)
+{
+    switch (err)
+    {
+        case EMFILE: case ENFILE: case ENOBUFS: case ENOMEM:
+        case ECONNABORTED: case EPROTO: case EINTR: case EAGAIN:
+        case EPERM:
+        case ENETDOWN: case ENOPROTOOPT: case EHOSTDOWN: case ENONET:
+        case EHOSTUNREACH: case EOPNOTSUPP: case ENETUNREACH:
+            return AcceptFailure::Transient;
+        default:
+            return AcceptFailure::Fatal;
+    }
+}
+
+// Back-off between retries of a transient accept failure: 1 ms, doubling per consecutive
+// failure to a 250 ms ceiling (1, 2, 4, ... 128, 250, 250 ms), reset by the next accepted
+// connection. Short enough that a recovered descriptor table serves the pending backlog
+// promptly, long enough that a persistent EMFILE costs a handful of syscalls per second
+// rather than a spin. The wait is a kill-aware timer, so the fiber yields and a kill or
+// drain interrupts it.
+//
+static constexpr int64_t kAcceptBackoffFirstUs = 1000;
+static constexpr int64_t kAcceptBackoffMaxUs = 250000;
+
 // The accept loop, shared by plaintext and TLS servers. One-shot accepts go through
 // the kill-aware blocking op; the multishot path arms one SQE for the listener's
 // lifetime and parks kill-aware (ArmedAccept::ParkKillAware) — a kill wakes the loop
@@ -659,43 +701,103 @@ static int BindListen(ServerConfiguration const& config)
 // kill-aware park for a single notify, and a listener shutdown does not reliably
 // terminate an armed multishot accept anyway.
 //
+// Returns true when the loop ended because it was killed or draining (a requested stop,
+// including the listener shutdown a drain performs), and false when an accept error left
+// the listener unusable. A transient accept error never ends the loop (see
+// ClassifyAcceptError). A multishot accept the kernel terminated with a transient error
+// is re-armed after the back-off by building a fresh ArmedAccept.
+//
 template<typename LaunchFn>
-static void AcceptLoop(Context* ctx, io::Descriptor& desc,
+static bool AcceptLoop(Context* ctx, io::Descriptor& desc,
                        ServerConfiguration const& config, LaunchFn&& launch)
 {
     auto draining = [&] { return config.control && config.control->IsDraining(); };
+    auto stopRequested = [&] { return ctx->IsKilled() || draining(); };
+
+    int64_t backoffUs = 0;
+    bool clean = true;
+
+    // Decide what a failed accept means. Returns true to retry (after the back-off), false
+    // to end the loop with `clean` set to the loop's verdict.
+    //
+    auto handleError = [&](int err) -> bool
+    {
+        // A kill or a drain's listener shutdown surfaces as an accept error; it is a
+        // requested stop, not a failure.
+        //
+        if (stopRequested()) return false;
+
+        bool retry = ClassifyAcceptError(err) == AcceptFailure::Transient;
+        if (config.acceptError) config.acceptError(err, retry, config.userData);
+        if (!retry)
+        {
+            spdlog::error("http server {}: accept failed fatally, listener ends: {}",
+                          config.name, strerror(err));
+            clean = false;
+            return false;
+        }
+
+        backoffUs = backoffUs == 0 ? kAcceptBackoffFirstUs
+                                   : std::min(backoffUs * 2, kAcceptBackoffMaxUs);
+        if (backoffUs == kAcceptBackoffFirstUs)
+        {
+            spdlog::warn("http server {}: accept failed ({}), retrying with back-off",
+                         config.name, strerror(err));
+        }
+        auto slept = time::Sleep(ctx, std::chrono::microseconds(backoffUs));
+        if (slept == time::SleepResult::Killed) return false;
+
+        // A timer that could not be armed must still not turn the retry into a spin.
+        //
+        if (slept == time::SleepResult::Error) ctx->Yield();
+        return !stopRequested();
+    };
 
     if (config.multishotAccept)
     {
-        Coordinator coord;
-        io::ArmedAccept armed(ctx, desc, &coord, config.maxPendingAccepts);
-        armed.Arm();
-
-        while (!ctx->IsKilled() && !draining())
+        for (;;)
         {
-            int fd = armed.Next();
-            if (fd < 0)
+            Coordinator coord;
+            io::ArmedAccept armed(ctx, desc, &coord, config.maxPendingAccepts);
+            armed.Arm();
+
+            int err = 0;
+            while (!stopRequested())
             {
-                break;
+                int fd = armed.Next();
+                if (fd < 0)
+                {
+                    err = -fd;
+                    break;
+                }
+                backoffUs = 0;
+                if (draining()) { ::close(fd); break; }
+                launch(fd);
+                ctx->Yield();
             }
-            if (draining()) { ::close(fd); break; }
-            launch(fd);
-            ctx->Yield();
+            if (err == 0) return clean;
+
+            // `armed` is destroyed at the end of this pass, after the back-off, so the
+            // retry re-arms from scratch.
+            //
+            if (!handleError(err)) return clean;
         }
-        return;
     }
 
-    while (!ctx->IsKilled() && !draining())
+    while (!stopRequested())
     {
         int fd = io::AcceptKill(desc);
         if (fd < 0)
         {
-            break;
+            if (!handleError(-fd)) return clean;
+            continue;
         }
+        backoffUs = 0;
         if (draining()) { ::close(fd); break; }
         launch(fd);
         ctx->Yield();
     }
+    return clean;
 }
 
 } // end anonymous namespace
@@ -720,7 +822,7 @@ bool RunServer(Context* ctx, ServerConfiguration const& config)
     io::Descriptor desc(serverFd);
     ListenerRegistration listenerRegistration(config.control, &desc);
 
-    AcceptLoop(ctx, desc, config, [&](int fd)
+    return AcceptLoop(ctx, desc, config, [&](int fd)
     {
         static constexpr SpawnConfiguration spawn = {.priority = 0, .stackSize = 32768};
         if (!co->Launch<HttpConnection>(spawn, fd, co, config.handler, config.userData,
@@ -732,7 +834,6 @@ bool RunServer(Context* ctx, ServerConfiguration const& config)
             ::close(fd);
         }
     });
-    return true;
 }
 
 bool RunTlsServer(Context* ctx, ServerConfiguration const& config, io::ssl::Context& sslCtx)
@@ -755,7 +856,7 @@ bool RunTlsServer(Context* ctx, ServerConfiguration const& config, io::ssl::Cont
     io::Descriptor desc(serverFd);
     ListenerRegistration listenerRegistration(config.control, &desc);
 
-    AcceptLoop(ctx, desc, config, [&](int fd)
+    return AcceptLoop(ctx, desc, config, [&](int fd)
     {
         // TLS handshake + HTTP requires more stack for OpenSSL
         //
@@ -769,7 +870,6 @@ bool RunTlsServer(Context* ctx, ServerConfiguration const& config, io::ssl::Cont
             ::close(fd);
         }
     });
-    return true;
 }
 
 } // end namespace coop::http

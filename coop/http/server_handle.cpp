@@ -14,6 +14,11 @@ namespace coop
 namespace http
 {
 
+int ServerHandle::ListenerFd() const
+{
+    return m_listener ? m_listener->m_fd : -1;
+}
+
 uint16_t ServerHandle::Port() const
 {
     if (!m_listener) return 0;

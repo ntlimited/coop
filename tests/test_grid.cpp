@@ -116,6 +116,12 @@ TEST(GridTest, ShedBalancesAcrossCooperators)
     for (int m = 0; m < M; m++)
         EXPECT_TRUE(coops[m]->SubmitSync([](Context*) {}));
 
+    EXPECT_EQ(grid.Pulls(), 0u);
+    const auto initialMaxIdleRun = grid.MaxIdleRun();
+    const auto initialParks = grid.Parks();
+    EXPECT_GT(initialMaxIdleRun, 0u);
+    EXPECT_GE(initialParks, static_cast<uint64_t>(M));
+
     std::atomic<int> remaining{N};
     std::vector<std::atomic<int>> ranOn(M);
     for (int m = 0; m < M; m++) ranOn[m].store(0, std::memory_order_relaxed);
@@ -147,6 +153,10 @@ TEST(GridTest, ShedBalancesAcrossCooperators)
     for (int m = 0; m < M; m++) { int r = ranOn[m].load(std::memory_order_relaxed); total += r; if (r > 0) used++; }
     EXPECT_EQ(total, N) << "every shed Erg must run exactly once";
     EXPECT_GT(used, 1)  << "work-stealing must spread clustered Ergs across more than one cooperator";
+    EXPECT_EQ(grid.Pulls(), static_cast<uint64_t>(N));
+    EXPECT_GE(grid.Parks(), initialParks);
+    EXPECT_GE(grid.MaxIdleRun(), initialMaxIdleRun);
+    EXPECT_LE(grid.MaxIdleRun(), grid.Parks());
 }
 
 // A caller-owned Erg (m_stealerOwned=false) shed via Shed(Erg*) -- the zero-allocation companion to

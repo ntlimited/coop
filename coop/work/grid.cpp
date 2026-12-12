@@ -18,12 +18,37 @@ namespace work
 
 void Grid::Init(int n, time::Interval recheckMin, time::Interval recheckMax, int idleGrowAfter)
 {
-    m_n = n;
     m_recheckMin = recheckMin;
     m_recheckMax = recheckMax;
     m_idleGrowAfter = idleGrowAfter;
     m_shards.Init(n);
     m_parts.reset(new Participation[n]);
+    m_stats.reset(new StealerStats[n]);
+    m_n = n;
+}
+
+uint64_t Grid::Parks() const
+{
+    uint64_t total = 0;
+    for (int i = 0; i < m_n; ++i)
+        total += m_stats[i].parks.load(std::memory_order_relaxed);
+    return total;
+}
+
+uint64_t Grid::Pulls() const
+{
+    uint64_t total = 0;
+    for (int i = 0; i < m_n; ++i)
+        total += m_stats[i].pulls.load(std::memory_order_relaxed);
+    return total;
+}
+
+uint64_t Grid::MaxIdleRun() const
+{
+    uint64_t longest = 0;
+    for (int i = 0; i < m_n; ++i)
+        longest = std::max(longest, m_stats[i].maxIdleRun.load(std::memory_order_relaxed));
+    return longest;
 }
 
 void Grid::Join(Cooperator* co)
@@ -67,6 +92,10 @@ void Grid::StealerLoop(Context* ctx, int shard)
     auto runStart = Clock::now();
 
     Coordinator& doorbell = m_parts[shard].doorbell;
+    StealerStats& stats = m_stats[shard];
+    uint64_t parks = 0;
+    uint64_t pulls = 0;
+    int maxIdleRun = 0;
 
     while (!ctx->IsKilled())
     {
@@ -83,7 +112,7 @@ void Grid::StealerLoop(Context* ctx, int shard)
             {
                 ::coop::detail::ReportUnhandledException("grid work item");
             }
-            m_pulls.fetch_add(1, std::memory_order_relaxed);
+            stats.pulls.store(++pulls, std::memory_order_relaxed);
             interval = m_recheckMin;                         // work found: snap back to aggressive
             idleRun = 0;
             if (Clock::now() - runStart >= detail::kStealerRunQuantum)
@@ -120,12 +149,11 @@ void Grid::StealerLoop(Context* ctx, int shard)
         {
             interval = std::min(interval * 2, m_recheckMax);
         }
-        m_parks.fetch_add(1, std::memory_order_relaxed);
-        for (uint64_t prev = m_maxIdleRun.load(std::memory_order_relaxed);
-             (uint64_t)idleRun > prev &&
-             !m_maxIdleRun.compare_exchange_weak(prev, (uint64_t)idleRun,
-                                                 std::memory_order_relaxed);)
+        stats.parks.store(++parks, std::memory_order_relaxed);
+        if (idleRun > maxIdleRun)
         {
+            maxIdleRun = idleRun;
+            stats.maxIdleRun.store(static_cast<uint64_t>(maxIdleRun), std::memory_order_relaxed);
         }
 
         // Park on the shared per-cooperator timer queue instead of arming a private

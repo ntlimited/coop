@@ -95,18 +95,25 @@ class Grid
     //
     bool ShedErg(int shard, Erg* e) { return m_shards.Shed(shard, e); }
 
-    // Stealer instrumentation, summed across all shards. Written only by the idle daemon stealers
-    // (off the in-cooperator Shed hot path); meant to be read after quiescence. Parks counts idle
-    // timer arms -- one per idle-core wakeup, the cost the backoff exists to cut. Pulls counts work
-    // units a stealer attempted, including throwing bodies. MaxIdleRun is the longest observed run
-    // of consecutive empty re-checks.
-    // A production build would route these through the perf system rather than carry the atomics.
+    // Parks counts idle timer arms. Pulls counts attempts to run an Erg, including throwing
+    // bodies. MaxIdleRun is the longest run of consecutive empty re-checks on any stealer.
+    // Live reads sample the stealers independently. Read after quiescence for final totals.
     //
-    uint64_t Parks() const { return m_parks.load(std::memory_order_relaxed); }
-    uint64_t Pulls() const { return m_pulls.load(std::memory_order_relaxed); }
-    uint64_t MaxIdleRun() const { return m_maxIdleRun.load(std::memory_order_relaxed); }
+    uint64_t Parks() const;
+    uint64_t Pulls() const;
+    uint64_t MaxIdleRun() const;
 
   private:
+    // Each participant publishes to its own line. Keep statistics off the doorbell lines,
+    // which the shedding context and the stealer use on their cooperator.
+    //
+    struct alignas(64) StealerStats
+    {
+        std::atomic<uint64_t> parks{0};
+        std::atomic<uint64_t> pulls{0};
+        std::atomic<uint64_t> maxIdleRun{0};
+    };
+
     void StealerLoop(Context* ctx, int shard);
 
     detail::Shards<Erg*>             m_shards;
@@ -117,9 +124,7 @@ class Grid
     time::Interval                   m_recheckMax    = std::chrono::microseconds(200);
     int                              m_idleGrowAfter = 8;
 
-    std::atomic<uint64_t>            m_parks{0};
-    std::atomic<uint64_t>            m_pulls{0};
-    std::atomic<uint64_t>            m_maxIdleRun{0};
+    std::unique_ptr<StealerStats[]> m_stats;
 };
 
 } // end namespace work

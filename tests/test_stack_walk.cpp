@@ -4,8 +4,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <cstring>
+
+#include "coop/cooperator.h"
 #include "coop/detail/stack_walk.h"
 #include "coop/perf/sampler.h"
+#include "test_helpers.h"
 
 namespace
 {
@@ -137,10 +141,55 @@ TEST(StackSamplingTest, NativeThreadWithoutKnownBoundsCapturesOnlyPc)
     coop::perf::StopSampling();
     coop::perf::StackSample sample{};
     ASSERT_EQ(coop::perf::ReadStackSamples(&sample, 1), 1);
-    EXPECT_EQ(sample.context, nullptr);
+    EXPECT_FALSE(sample.owner.hasContext);
     EXPECT_EQ(sample.depth, 1);
     EXPECT_NE(sample.frames[0], 0);
     coop::perf::SetStackSubsample(10);
+}
+
+// The status API reads the sample rings long after the sampled contexts exited and their
+// cooperator shut down. A sample therefore carries the names by value; holding the Context and
+// Cooperator pointers made that read a use-after-free (a SEGV under ASan, where context stacks
+// are unmapped on free). raise(SIGPROF) lands the handler on the victim context deterministically.
+//
+TEST(SamplerLifetimeTest, SamplesCarryNamesPastContextAndCooperatorLifetime)
+{
+    coop::perf::ResetSamples();
+    coop::perf::SetStackSubsample(1);
+    ASSERT_TRUE(coop::perf::StartSampling(2, true));
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::Spawn({.stackSize = 65536}, [](coop::Context* victim)
+        {
+            victim->SetName("sampler-victim");
+            raise(SIGPROF);
+        });
+        ctx->JoinChildren();
+    }, {.stackSize = 131072});
+    coop::perf::StopSampling();
+    coop::perf::SetStackSubsample(10);
+
+    // The cooperator and every Context are gone now. Ring capacities as in sampler.cpp.
+    constexpr size_t kPcRing = 8192, kStackRing = 2048;
+    auto* pcs = new coop::perf::Sample[kPcRing];
+    auto* stacks = new coop::perf::StackSample[kStackRing];
+    size_t pcCount = coop::perf::ReadSamples(pcs, kPcRing);
+    size_t stackCount = coop::perf::ReadStackSamples(stacks, kStackRing);
+    size_t pcVictims = 0, stackVictims = 0;
+    for (size_t i = 0; i < pcCount; i++)
+        if (pcs[i].owner.ContextName() && !strcmp(pcs[i].owner.ContextName(), "sampler-victim"))
+        {
+            ++pcVictims;
+            EXPECT_NE(pcs[i].owner.CooperatorName(), nullptr);
+        }
+    for (size_t i = 0; i < stackCount; i++)
+        if (stacks[i].owner.ContextName() &&
+            !strcmp(stacks[i].owner.ContextName(), "sampler-victim"))
+            ++stackVictims;
+    EXPECT_GE(pcVictims, 1u);
+    EXPECT_GE(stackVictims, 1u);
+    delete[] pcs;
+    delete[] stacks;
 }
 
 } // namespace

@@ -55,6 +55,25 @@ static inline uint64_t rdtsc()
 #endif
 }
 
+// Copy a name into a sample's fixed buffer. Async-signal-safe: bounded byte loop, no libc calls.
+// The running context's name pointer is valid while it runs, which is exactly when this executes;
+// the copy is what lets the sample outlive the name's owner.
+//
+static inline void CopyName(char* dst, const char* src)
+{
+    size_t i = 0;
+    for (; src && i < SAMPLE_NAME_MAX - 1 && src[i]; i++) dst[i] = src[i];
+    dst[i] = '\0';
+}
+
+static inline void FillOwner(SampleOwner& owner, Context* ctx, Cooperator* co)
+{
+    owner.hasContext = ctx != nullptr;
+    owner.hasCooperator = co != nullptr;
+    CopyName(owner.contextName, ctx ? ctx->GetName() : nullptr);
+    CopyName(owner.cooperatorName, co ? co->GetName() : nullptr);
+}
+
 // SIGPROF handler — must be async-signal-safe, and must not run on the stack it is sampling.
 //
 // ITIMER_PROF is process-directed, so this lands on an arbitrary thread that does not block SIGPROF
@@ -83,7 +102,9 @@ static void SigprofHandler(int, siginfo_t*, void* uctx)
     // Always record RIP — cheap (one register read + atomic bump).
     //
     size_t pcIdx = g_head.fetch_add(1, std::memory_order_relaxed) & RING_MASK;
-    g_ring[pcIdx] = {pc, ctx, co, ts};
+    g_ring[pcIdx].pc = pc;
+    g_ring[pcIdx].timestamp = ts;
+    FillOwner(g_ring[pcIdx].owner, ctx, co);
     g_total.fetch_add(1, std::memory_order_release);
 
     // In stack mode, subsample the frame walk every Nth signal to limit memory traffic while
@@ -129,8 +150,7 @@ static void SigprofHandler(int, siginfo_t*, void* uctx)
                                                      s.frames, MAX_STACK_DEPTH);
 
             s.depth = static_cast<uint8_t>(depth);
-            s.context = ctx;
-            s.cooperator = co;
+            FillOwner(s.owner, ctx, co);
             s.timestamp = ts;
             g_stackTotal.fetch_add(1, std::memory_order_release);
         }

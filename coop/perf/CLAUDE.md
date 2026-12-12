@@ -130,8 +130,10 @@ is coherent with the dcache (syncs on next taken branch).
 SIGPROF-based CPU profiler, independent of perf counters. Uses `ITIMER_PROF` to fire at a
 configurable Hz, captures RIP + current context + cooperator from the signal handler into a
 lock-free ring buffer (8192 entries). Per-context `m_statistics.samples` is also incremented
-in the handler (safe: same thread). Each `Sample` includes the `Cooperator*` that was active,
-enabling per-cooperator grouping in multi-cooperator processes.
+in the handler (safe: same thread). Each `Sample` records the active context's and cooperator's
+names by value (`SampleOwner`, truncated to 31 bytes), enabling per-cooperator grouping in
+multi-cooperator processes. Never a pointer: the rings outlive the contexts and cooperators they
+describe, and the status API reads them after those are freed.
 
 **API**: `StartSampling(hz)`, `StopSampling()`, `IsSampling()`, `SamplingHz()`,
 `ReadSamples(out, max)`, `ResetSamples()`, `TotalSamples()`, `SampleCapacity()`.

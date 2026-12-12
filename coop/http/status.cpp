@@ -444,8 +444,8 @@ static void SerializePcSamples(JsonWriter& w, std::string& out)
         snprintf(pcBuf, sizeof(pcBuf), "0x%lx", samples[i].pc);
         w.String(pcBuf);
         SerializeSampleContext(w,
-            samples[i].context ? samples[i].context->GetName() : nullptr,
-            samples[i].cooperator ? samples[i].cooperator->GetName() : nullptr);
+            samples[i].owner.ContextName(),
+            samples[i].owner.CooperatorName());
         w.Key("ts");
         w.UInt(samples[i].timestamp);
         w.EndObject();
@@ -478,8 +478,8 @@ static void SerializeStackSamples(JsonWriter& w, std::string& out)
         }
         w.EndArray();
         SerializeSampleContext(w,
-            samples[i].context ? samples[i].context->GetName() : nullptr,
-            samples[i].cooperator ? samples[i].cooperator->GetName() : nullptr);
+            samples[i].owner.ContextName(),
+            samples[i].owner.CooperatorName());
         w.Key("ts");
         w.UInt(samples[i].timestamp);
         w.EndObject();

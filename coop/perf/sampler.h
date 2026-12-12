@@ -25,15 +25,32 @@ namespace perf
 // Thread safety: the signal fires on the cooperator thread that consumed CPU time. The handler
 // reads the thread-local cooperator's m_scheduled pointer to attribute samples. With multiple
 // cooperator threads, each gets its own signals and reads its own thread-local state. Each sample
-// includes both the Context* and Cooperator* that were active at sample time, enabling
+// records the names of the context and cooperator that were active at sample time, enabling
 // per-cooperator flame graph grouping in multi-cooperator processes.
 //
+
+// Who was running when a sample was taken. The sample outlives the context and cooperator it
+// describes (the ring is process-global, read by the status API long after contexts exit and
+// cooperators shut down), so it records their identity by value at sample time, never a pointer
+// to them. Names longer than the buffers are truncated.
+//
+static constexpr size_t SAMPLE_NAME_MAX = 32;
+
+struct SampleOwner
+{
+    bool hasContext;       // false = the sample landed in cooperator code or outside any cooperator
+    bool hasCooperator;
+    char contextName[SAMPLE_NAME_MAX];
+    char cooperatorName[SAMPLE_NAME_MAX];
+
+    const char* ContextName() const { return hasContext ? contextName : nullptr; }
+    const char* CooperatorName() const { return hasCooperator ? cooperatorName : nullptr; }
+};
 
 struct Sample
 {
     uintptr_t    pc;           // instruction pointer at sample time
-    Context*     context;      // currently-running context (null = cooperator code)
-    Cooperator*  cooperator;   // cooperator thread that was sampled (null = no cooperator)
+    SampleOwner  owner;
     uint64_t     timestamp;    // rdtsc at sample time
 };
 
@@ -43,8 +60,7 @@ struct StackSample
 {
     uintptr_t    frames[MAX_STACK_DEPTH];
     uint8_t      depth;        // number of valid frames
-    Context*     context;
-    Cooperator*  cooperator;
+    SampleOwner  owner;
     uint64_t     timestamp;
 };
 

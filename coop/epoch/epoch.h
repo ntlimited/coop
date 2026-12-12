@@ -268,6 +268,11 @@ private:
     //
     void PublishWatermark();
 
+    // Publish a watermark value that the caller has already established, to
+    // the same destinations as PublishWatermark (release stores).
+    //
+    void Store(Epoch value);
+
     Epoch m_current{Epoch{1}};  // starts at 1; Epoch::Unpinned() (0) means "not pinned"
 
     // Back-pointer to the owning cooperator. Set in the Manager constructor from

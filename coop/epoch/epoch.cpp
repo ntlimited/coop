@@ -81,16 +81,21 @@ void Manager::PublishWatermark()
             safe = pin->m_epoch;
     }
 
+    Store(safe);
+}
+
+void Manager::Store(Epoch value)
+{
     // Always write to m_epochWatermark so SafeEpoch() (which reads m_epochWatermark
     // via the cooperator registry) returns correct values even in mixed mode. Without
     // this, a no-arg Reclaim() on an externally managed cooperator would see Alive() for
     // all externally managed watermarks and reclaim everything — use-after-free.
     //
-    m_cooperator->m_epochWatermark.store(safe, std::memory_order_release);
+    m_cooperator->m_epochWatermark.store(value, std::memory_order_release);
 
     if (m_externalWatermark)
     {
-        m_externalWatermark->store(safe, std::memory_order_release);
+        m_externalWatermark->store(value, std::memory_order_release);
     }
 }
 
@@ -121,8 +126,15 @@ Epoch Manager::Enter(Context* ctx)
     // retire/unlink epoch and therefore conservatively blocks reclamation
     // while any traversal is active, regardless of manager skew.
     //
+    // Because the traversal pin is itself Epoch{1} and no pin of any other kind
+    // can be lower (a pin is never Unpinned and every epoch is >= 1), the
+    // minimum over any set of pins that contains this one is exactly 1. Entry
+    // therefore publishes the floor directly instead of scanning every context
+    // on the cooperator: the cost of a traversal no longer grows with the
+    // number of idle contexts parked on the worker.
+    //
     ctx->m_epochState.traversal = Epoch{1};
-    PublishWatermark();
+    Store(Epoch{1});
     // EBR entry handshake: publish the pin before the caller can load a
     // structure pointer. SafeEpoch's matching post-unlink fence prevents the
     // reader and reclaimer from both missing each other's publication.

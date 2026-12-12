@@ -463,6 +463,48 @@ int Uring::Submit()
     return 0;
 }
 
+void Uring::FlushFullSq()
+{
+    // SQ ring is full — flush pending SQEs and retry
+    //
+    int pendingSqesBefore = m_pendingSqes;
+    int acquiredBefore = m_ledgerAcquiredSinceSubmit;
+    int accountedBefore = m_ledgerAccountedSinceSubmit;
+#ifndef NDEBUG
+    int submitted;
+    if (s_injectedEnterError != 0)
+    {
+        submitted = s_injectedEnterError;
+        s_injectedEnterError = 0;
+    }
+    else
+    {
+        submitted = io_uring_submit(&m_ring);
+    }
+#else
+    int submitted = io_uring_submit(&m_ring);
+#endif
+    UringLedgerSubmit("Uring::GetSqe.retry",
+                      this,
+                      pendingSqesBefore,
+                      acquiredBefore,
+                      accountedBefore,
+                      submitted);
+    if (submitted >= 0)
+    {
+        m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
+        UringLedgerResetSubmitWindow(this);
+    }
+    else
+    {
+        LedgerEnterFailure("Uring::GetSqe.retry", submitted);
+        if (!IsRetryableError(submitted))
+        {
+            HandleFatalEnterError("Uring::GetSqe.retry", submitted);
+        }
+    }
+}
+
 struct io_uring_sqe* Uring::GetSqe()
 {
     if (!m_ring.sq.khead)
@@ -474,44 +516,7 @@ struct io_uring_sqe* Uring::GetSqe()
     auto* sqe = io_uring_get_sqe(&m_ring);
     if (!sqe)
     {
-        // SQ ring is full — flush pending SQEs and retry
-        //
-        int pendingSqesBefore = m_pendingSqes;
-        int acquiredBefore = m_ledgerAcquiredSinceSubmit;
-        int accountedBefore = m_ledgerAccountedSinceSubmit;
-#ifndef NDEBUG
-        int submitted;
-        if (s_injectedEnterError != 0)
-        {
-            submitted = s_injectedEnterError;
-            s_injectedEnterError = 0;
-        }
-        else
-        {
-            submitted = io_uring_submit(&m_ring);
-        }
-#else
-        int submitted = io_uring_submit(&m_ring);
-#endif
-        UringLedgerSubmit("Uring::GetSqe.retry",
-                          this,
-                          pendingSqesBefore,
-                          acquiredBefore,
-                          accountedBefore,
-                          submitted);
-        if (submitted >= 0)
-        {
-            m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
-            UringLedgerResetSubmitWindow(this);
-        }
-        else
-        {
-            LedgerEnterFailure("Uring::GetSqe.retry", submitted);
-            if (!IsRetryableError(submitted))
-            {
-                HandleFatalEnterError("Uring::GetSqe.retry", submitted);
-            }
-        }
+        FlushFullSq();
         sqe = io_uring_get_sqe(&m_ring);
     }
     if (sqe)
@@ -524,6 +529,22 @@ struct io_uring_sqe* Uring::GetSqe()
         UringLedgerSqe("SQE_ACQUIRED", "Uring::GetSqe", this, sqe);
     }
     return sqe;
+}
+
+struct io_uring_sqe* Uring::GetLinkedSqe()
+{
+    // A linked pair must be prepared back to back and reach the kernel in the same submit, so both
+    // slots are reserved before the first is handed out. The second GetSqe() then cannot flush.
+    //
+    if (io_uring_sq_space_left(&m_ring) < 2)
+    {
+        FlushFullSq();
+        if (io_uring_sq_space_left(&m_ring) < 2)
+        {
+            return nullptr;
+        }
+    }
+    return GetSqe();
 }
 
 void Uring::LedgerAccounted(char const* site,

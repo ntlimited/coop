@@ -137,7 +137,8 @@ struct Handle : EmbeddedListHookups<Handle>
 
     // Submit with a linked timeout. Converts the interval to a __kernel_timespec stored in
     // m_timeout, marks the operation SQE with IOSQE_IO_LINK, appends a linked timeout SQE,
-    // and sets m_pendingCqes to 2.
+    // and sets m_pendingCqes to 2. The SQE must come from Uring::GetLinkedSqe (or
+    // HandleExtension::GetLinkedSqe), which reserves the follower's slot.
     //
     void SubmitWithTimeout(struct io_uring_sqe*, time::Interval timeout);
 

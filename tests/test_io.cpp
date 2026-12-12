@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iterator>
+#include <memory>
 #include <netinet/in.h>
 #include <poll.h>
 #include <optional>
@@ -514,6 +515,69 @@ TEST(IoTest, RecvTimesOut)
         EXPECT_EQ(result, -ETIMEDOUT);
     });
 }
+
+// A timed operation is two linked SQEs and must never be split across a submit. Fill the SQ so
+// exactly `freeSlots` remain, then issue a timed Recv with no yield or Poll in between. A rescue
+// write on an OS thread bounds the test if the timeout is lost; the Recv must time out first.
+//
+static void RecvTimeoutWithFreeSlots(unsigned freeSlots, bool failFlush = false)
+{
+    test::RunInCooperator([freeSlots, failFlush](coop::Context* ctx)
+    {
+        SocketPair sp;
+        auto* uring = coop::GetUring();
+        coop::io::Descriptor reader(sp.fds[0], uring);
+        sp.fds[0] = -1;
+        uring->Poll();
+
+        // Each filler owns a real Handle so its completion obeys the normal CQE lifecycle.
+        //
+        std::vector<std::unique_ptr<coop::Coordinator>> coordinators;
+        std::vector<std::unique_ptr<coop::io::Handle>> handles;
+        while (io_uring_sq_space_left(uring->Ring()) > freeSlots)
+        {
+            coordinators.push_back(std::make_unique<coop::Coordinator>());
+            handles.push_back(std::make_unique<coop::io::Handle>(
+                ctx, uring, coordinators.back().get()));
+            auto* sqe = uring->GetSqe();
+            ASSERT_NE(sqe, nullptr);
+            io_uring_prep_nop(sqe);
+            handles.back()->Submit(sqe);
+        }
+        ASSERT_EQ(io_uring_sq_space_left(uring->Ring()), freeSlots);
+
+        std::thread rescue([fd = sp.fds[1]]
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            (void)::write(fd, "x", 1);
+        });
+        char byte = 0;
+#ifndef NDEBUG
+        // The flush that would make room fails: the pair must be refused whole, not split and not
+        // dereferenced as a null SQE.
+        //
+        if (failFlush) coop::io::Uring::SetInjectedEnterError(-EBUSY);
+#endif
+        int result = coop::io::Recv(reader, &byte, 1, 0, std::chrono::milliseconds(5));
+        rescue.join();
+        EXPECT_EQ(result, failFlush ? -EAGAIN : -ETIMEDOUT);
+
+        for (auto& handle : handles)
+        {
+            EXPECT_EQ(handle->Wait(), 0);
+        }
+    });
+}
+
+TEST(IoTest, RecvTimeoutWithNoFreeSqeSlot)  { RecvTimeoutWithFreeSlots(0); }
+TEST(IoTest, RecvTimeoutWithOneFreeSqeSlot) { RecvTimeoutWithFreeSlots(1); }
+TEST(IoTest, RecvTimeoutWithTwoFreeSqeSlots) { RecvTimeoutWithFreeSlots(2); }
+#ifndef NDEBUG
+TEST(IoTest, RecvTimeoutRefusedWhenFlushFailsWithOneFreeSqeSlot)
+{
+    RecvTimeoutWithFreeSlots(1, true);
+}
+#endif
 
 TEST(IoTest, RecvCompletesBeforeTimeout)
 {

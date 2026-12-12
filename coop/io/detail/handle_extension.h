@@ -25,6 +25,11 @@ struct HandleExtension
         return h.m_ring->GetSqe();
     }
 
+    static struct io_uring_sqe* GetLinkedSqe(Handle& h)
+    {
+        return h.m_ring->GetLinkedSqe();
+    }
+
     static int Fd(Handle& h)
     {
         return h.m_descriptor->m_fd;

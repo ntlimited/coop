@@ -5,6 +5,16 @@
 #define COOP_STRINGIFY_IMPL(symbol) #symbol
 #define COOP_STRINGIFY(symbol) COOP_STRINGIFY_IMPL(symbol)
 
+// The chrono ABI in coop::io::Timeout's mangled name follows the standard library this
+// file is compiled against. The build wraps both spellings; only the active one is referenced.
+#if defined(_LIBCPP_VERSION)
+#define COOP_TEST_TIMEOUT_SYMBOL COOP_TEST_TIMEOUT_SYMBOL_LIBCXX
+#elif defined(__GLIBCXX__)
+#define COOP_TEST_TIMEOUT_SYMBOL COOP_TEST_TIMEOUT_SYMBOL_LIBSTDCXX
+#else
+#error "Unknown C++ standard library: cannot select the coop::io::Timeout symbol"
+#endif
+
 // Both labels use the same ABI symbol as the build's --wrap option.
 extern "C" bool RealTimeout(coop::io::Handle&, coop::time::Interval)
     asm("__real_" COOP_STRINGIFY(COOP_TEST_TIMEOUT_SYMBOL));

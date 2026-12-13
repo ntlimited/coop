@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <csignal>
+#include <pthread.h>
+#include <string>
+#include <thread>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -9,6 +13,7 @@
 #include "coop/cooperator.h"
 #include "coop/detail/stack_walk.h"
 #include "coop/perf/sampler.h"
+#include "coop/perf/seq_ring.h"
 #include "test_helpers.h"
 
 namespace
@@ -190,6 +195,200 @@ TEST(SamplerLifetimeTest, SamplesCarryNamesPastContextAndCooperatorLifetime)
     EXPECT_GE(stackVictims, 1u);
     delete[] pcs;
     delete[] stacks;
+}
+
+// A reader must never return a slot the handler is in the middle of writing. Without the sequence
+// check the half-written slot below comes back as the name "drainam-maint": the first six bytes
+// of the new name over the tail of the old one, with the new pc beside the old timestamp.
+//
+coop::perf::Sample MakeSample(uint64_t id, const char* context)
+{
+    coop::perf::Sample s{};
+    s.pc = 1000 + id;
+    s.timestamp = 7 * id;
+    s.owner.hasContext = true;
+    s.owner.hasCooperator = true;
+    strncpy(s.owner.contextName, context, coop::perf::SAMPLE_NAME_MAX - 1);
+    strncpy(s.owner.cooperatorName, "coop", coop::perf::SAMPLE_NAME_MAX - 1);
+    return s;
+}
+
+TEST(SeqRingTest, ReaderSkipsSlotWhileWriterIsMidWrite)
+{
+    constexpr size_t kCap = 8;
+    coop::perf::SeqRing<coop::perf::Sample, kCap> ring;
+    for (uint64_t i = 0; i < kCap; i++) ASSERT_TRUE(ring.Write(MakeSample(i, "stratum-maint")));
+
+    // Ticket 8 reuses slot 0. Store pc and the first name bytes (words 0 and 1), stop.
+    size_t ticket = ring.Claim();
+    ASSERT_EQ(ticket, kCap);
+    ASSERT_TRUE(ring.Begin(ticket));
+    ring.StoreWords(ticket, MakeSample(kCap, "drainage-pool-x"), 2);
+
+    coop::perf::Sample out[kCap];
+    size_t n = ring.Read(out, kCap);
+    // Tickets 1..7: ticket 0 was overwritten, ticket 8 is in flight.
+    for (size_t i = 0; i < n; i++)
+    {
+        EXPECT_STREQ(out[i].owner.contextName, "stratum-maint");
+        EXPECT_EQ(out[i].pc, 1000 + 1 + i);
+        EXPECT_EQ(out[i].timestamp, 7 * (1 + i));
+    }
+    ASSERT_EQ(n, kCap - 1);
+
+    // Finish the write: the sample appears whole, as the newest.
+    ring.StoreWords(ticket, MakeSample(kCap, "drainage-pool-x"), ring.WORDS);
+    ring.End(ticket);
+    n = ring.Read(out, kCap);
+    ASSERT_EQ(n, kCap);
+    EXPECT_STREQ(out[kCap - 1].owner.contextName, "drainage-pool-x");
+    EXPECT_EQ(out[kCap - 1].pc, 1000 + kCap);
+    EXPECT_EQ(out[kCap - 1].timestamp, 7 * kCap);
+}
+
+// Two writers on one slot (a handler delayed by a whole lap): the older ticket is dropped, never
+// interleaved with the newer one, whether the newer is in flight or complete.
+//
+TEST(SeqRingTest, DelayedWriterIsDroppedNotInterleaved)
+{
+    coop::perf::SeqRing<coop::perf::Sample, 4> ring;
+    size_t late = ring.Claim();  // ticket 0, slot 0, not yet started
+    for (uint64_t i = 1; i <= 4; i++) ring.Write(MakeSample(i, "newer"));  // ticket 4 reuses slot 0
+    EXPECT_FALSE(ring.Begin(late));
+
+    size_t inflight = ring.Claim();  // ticket 5, slot 1
+    ASSERT_TRUE(ring.Begin(inflight));
+    EXPECT_FALSE(ring.Begin(inflight + 4));  // slot 1 is mid-write: the lapping writer drops
+    ring.End(inflight);
+}
+
+// A sampling thread at a very high rate (SIGPROF sent by the reader itself) against a reader that
+// checks every returned sample, PC ring and stack ring (both lap many times). Every name must be
+// one of the two names the sampled context uses, every sample must be internally consistent, and
+// the cooperator name must be the cooperator's.
+//
+TEST(SamplerStressTest, ReaderNeverSeesSplicedOrMixedSamples)
+{
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+    // ThreadSanitizer defers a signal until the target thread next calls an intercepted function,
+    // which this loop never does; the ring test below covers the same publication under TSan.
+    GTEST_SKIP() << "signal delivery is deferred under ThreadSanitizer";
+#endif
+#endif
+    const std::string kA = "stratum-maint-worker";
+    const std::string kB = "drain-aaaaaaaaaaaaaaaaaaa";  // 25 bytes, differs from kA at byte 0
+    constexpr int kSignals = 30000;
+    constexpr size_t kPcRing = 8192, kStackRing = 2048;
+
+    std::atomic<pthread_t> target{};
+    std::atomic<bool> targetSet{false}, stop{false};
+    std::string coopName;
+
+    coop::perf::ResetSamples();
+    coop::perf::SetStackSubsample(1);
+    ASSERT_TRUE(coop::perf::StartSampling(2, true));
+
+    std::thread cooperatorThread([&]
+    {
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            coopName = std::string(ctx->GetCooperator()->GetName()).substr(0, 31);
+            target.store(pthread_self());
+            targetSet.store(true);
+            for (uint64_t i = 0; !stop.load(std::memory_order_relaxed); i++)
+            {
+                ctx->SetName((i & 1) ? kA.c_str() : kB.c_str());
+                for (int spin = 0; spin < 50; spin = spin + 1) asm volatile("");
+            }
+        });
+    });
+    while (!targetSet.load()) std::this_thread::yield();
+
+    auto* pcs = new coop::perf::Sample[kPcRing];
+    auto* stacks = new coop::perf::StackSample[kStackRing];
+    size_t pcSeen = 0, stackSeen = 0, bad = 0;
+    auto good = [&](const coop::perf::SampleOwner& o)
+    {
+        return kA == o.contextName || kB == o.contextName;
+    };
+    for (int sent = 0; sent < kSignals; sent++)
+    {
+        pthread_kill(target.load(), SIGPROF);
+        if (sent % 64 != 0) continue;
+        size_t n = coop::perf::ReadSamples(pcs, kPcRing);
+        for (size_t i = 0; i < n; i++)
+        {
+            const auto& o = pcs[i].owner;
+            if (o.hasContext && !good(o)) ++bad;
+            if (o.hasContext && coopName != o.cooperatorName) ++bad;
+            if (pcs[i].pc == 0 || pcs[i].timestamp == 0) ++bad;
+        }
+        pcSeen += n;
+        n = coop::perf::ReadStackSamples(stacks, kStackRing);
+        for (size_t i = 0; i < n; i++)
+        {
+            const auto& o = stacks[i].owner;
+            if (o.hasContext && !good(o)) ++bad;
+            if (stacks[i].depth == 0 || stacks[i].depth > coop::perf::MAX_STACK_DEPTH) ++bad;
+            if (stacks[i].timestamp == 0 || stacks[i].frames[0] == 0) ++bad;
+        }
+        stackSeen += n;
+    }
+    stop.store(true);
+    cooperatorThread.join();
+    coop::perf::StopSampling();
+    coop::perf::SetStackSubsample(10);
+    delete[] pcs;
+    delete[] stacks;
+    EXPECT_EQ(bad, 0u);
+    EXPECT_GT(pcSeen, 0u);
+    EXPECT_GT(stackSeen, 0u);
+}
+
+// Many writers on a tiny ring against a reader: the ring itself, with no signals, so the writers
+// lap the reader constantly and collide on slots. Each sample's fields are a function of its id,
+// so a mixture of two writes shows as a field that does not match.
+//
+TEST(SamplerStressTest, RingWritersAndReaderStayConsistentUnderOverwrite)
+{
+    constexpr size_t kCap = 16;
+    constexpr uint64_t kPerWriter = 100000;
+    static coop::perf::SeqRing<coop::perf::Sample, kCap> ring;
+    const char* names[4] = {"stratum-maint-worker", "drain", "bg-compaction-0123456789", "x"};
+    std::atomic<int> running{3};
+    std::atomic<uint64_t> validated{0};
+
+    std::thread writers[3];
+    for (int w = 0; w < 3; w++)
+    {
+        writers[w] = std::thread([&, w]
+        {
+            for (uint64_t k = 1; k <= kPerWriter; k++)
+            {
+                uint64_t id = k * 4 + w;
+                ring.Write(MakeSample(id, names[id % 4]));
+            }
+            running.fetch_sub(1);
+        });
+    }
+    coop::perf::Sample out[kCap];
+    uint64_t bad = 0;
+    do
+    {
+        size_t n = ring.Read(out, kCap);
+        for (size_t i = 0; i < n; i++)
+        {
+            uint64_t id = out[i].pc - 1000;
+            if (out[i].timestamp != 7 * id) ++bad;
+            if (strcmp(out[i].owner.contextName, names[id % 4]) != 0) ++bad;
+            if (strcmp(out[i].owner.cooperatorName, "coop") != 0) ++bad;
+        }
+        validated.fetch_add(n);
+    } while (running.load() > 0);
+    for (auto& t : writers) t.join();
+    EXPECT_EQ(bad, 0u);
+    EXPECT_GT(validated.load(), 0u);
 }
 
 } // namespace

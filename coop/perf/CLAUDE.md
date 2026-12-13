@@ -138,6 +138,11 @@ describe, and the status API reads them after those are freed.
 **API**: `StartSampling(hz)`, `StopSampling()`, `IsSampling()`, `SamplingHz()`,
 `ReadSamples(out, max)`, `ResetSamples()`, `TotalSamples()`, `SampleCapacity()`.
 
+Each ring slot carries a sequence number (`seq_ring.h`): the handler marks it odd while writing
+and even when complete, readers copy and re-check, and a slot that was in flight or overwritten
+is skipped. A returned sample always equals one that was written completely; readers never wait.
+Tests: `SeqRingTest` (deterministic interleaving), `SamplerStressTest`.
+
 `ResetSamples()` clears the ring buffer head and total count — call before `StartSampling()`
 to get a clean sample window. The `/api/sampler/start` endpoint does this automatically.
 

@@ -1,4 +1,5 @@
 #include "sampler.h"
+#include "seq_ring.h"
 
 #include <atomic>
 #include <csignal>
@@ -16,23 +17,18 @@ namespace coop
 namespace perf
 {
 
-// PC-only ring buffer. Power-of-2 capacity for fast masking.
+// PC-only ring buffer. Power-of-2 capacity for fast masking. Slots are published through a
+// per-slot sequence (seq_ring.h): a reader gets only samples that were completely written.
 //
 static constexpr size_t RING_CAPACITY = 8192;
-static constexpr size_t RING_MASK = RING_CAPACITY - 1;
 
-static Sample              g_ring[RING_CAPACITY];
-static std::atomic<size_t> g_head{0};
-static std::atomic<size_t> g_total{0};
+static SeqRing<Sample, RING_CAPACITY> g_ring;
 
 // Stack trace ring buffer. Smaller capacity due to larger entry size.
 //
 static constexpr size_t STACK_RING_CAPACITY = 2048;
-static constexpr size_t STACK_RING_MASK = STACK_RING_CAPACITY - 1;
 
-static StackSample              g_stackRing[STACK_RING_CAPACITY];
-static std::atomic<size_t>      g_stackHead{0};
-static std::atomic<size_t>      g_stackTotal{0};
+static SeqRing<StackSample, STACK_RING_CAPACITY> g_stackRing;
 
 static std::atomic<int>    g_hz{0};
 static std::atomic<bool>   g_stackMode{false};
@@ -99,13 +95,16 @@ static void SigprofHandler(int, siginfo_t*, void* uctx)
 #endif
     uint64_t ts = rdtsc();
 
-    // Always record RIP — cheap (one register read + atomic bump).
+    // Always record RIP — cheap (build the sample on the handler's stack, publish it into the
+    // ring with a ticket bump, two sequence stores and plain word stores).
     //
-    size_t pcIdx = g_head.fetch_add(1, std::memory_order_relaxed) & RING_MASK;
-    g_ring[pcIdx].pc = pc;
-    g_ring[pcIdx].timestamp = ts;
-    FillOwner(g_ring[pcIdx].owner, ctx, co);
-    g_total.fetch_add(1, std::memory_order_release);
+    {
+        Sample sample;
+        sample.pc = pc;
+        sample.timestamp = ts;
+        FillOwner(sample.owner, ctx, co);
+        g_ring.Write(sample);
+    }
 
     // In stack mode, subsample the frame walk every Nth signal to limit memory traffic while
     // keeping full-rate PC data.
@@ -126,8 +125,7 @@ static void SigprofHandler(int, siginfo_t*, void* uctx)
 
         if (doStack)
         {
-            size_t idx = g_stackHead.fetch_add(1, std::memory_order_relaxed) & STACK_RING_MASK;
-            auto& s = g_stackRing[idx];
+            StackSample s;
 
             // Bounded frame pointer walk — no locks or allocation.
             // Requires -fno-omit-frame-pointer. Just a few memory loads per frame.
@@ -152,7 +150,7 @@ static void SigprofHandler(int, siginfo_t*, void* uctx)
             s.depth = static_cast<uint8_t>(depth);
             FillOwner(s.owner, ctx, co);
             s.timestamp = ts;
-            g_stackTotal.fetch_add(1, std::memory_order_release);
+            g_stackRing.Write(s);
         }
     }
 
@@ -223,42 +221,18 @@ int SamplingHz()
 
 size_t ReadSamples(Sample* out, size_t maxSamples)
 {
-    size_t total = g_total.load(std::memory_order_acquire);
-
-    size_t available = total < RING_CAPACITY ? total : RING_CAPACITY;
-    size_t count = available < maxSamples ? available : maxSamples;
-    if (count == 0) return 0;
-
-    size_t start = total - available;
-    for (size_t i = 0; i < count; i++)
-    {
-        out[i] = g_ring[(start + i) & RING_MASK];
-    }
-    return count;
+    return g_ring.Read(out, maxSamples);
 }
 
 size_t ReadStackSamples(StackSample* out, size_t maxSamples)
 {
-    size_t total = g_stackTotal.load(std::memory_order_acquire);
-
-    size_t available = total < STACK_RING_CAPACITY ? total : STACK_RING_CAPACITY;
-    size_t count = available < maxSamples ? available : maxSamples;
-    if (count == 0) return 0;
-
-    size_t start = total - available;
-    for (size_t i = 0; i < count; i++)
-    {
-        out[i] = g_stackRing[(start + i) & STACK_RING_MASK];
-    }
-    return count;
+    return g_stackRing.Read(out, maxSamples);
 }
 
 void ResetSamples()
 {
-    g_head.store(0, std::memory_order_relaxed);
-    g_total.store(0, std::memory_order_relaxed);
-    g_stackHead.store(0, std::memory_order_relaxed);
-    g_stackTotal.store(0, std::memory_order_relaxed);
+    g_ring.Reset();
+    g_stackRing.Reset();
     g_signalOrdinal.store(0, std::memory_order_relaxed);
 }
 
@@ -276,8 +250,8 @@ int StackSubsample()
 size_t TotalSamples()
 {
     if (g_stackMode.load(std::memory_order_relaxed))
-        return g_stackTotal.load(std::memory_order_relaxed);
-    return g_total.load(std::memory_order_relaxed);
+        return g_stackRing.Total();
+    return g_ring.Total();
 }
 
 size_t SampleCapacity()

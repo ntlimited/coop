@@ -40,7 +40,11 @@ namespace perf
 // release store of the even value; acquire load of seq before the copy, acquire fence before the
 // re-check.
 //
-// Reset() must not run concurrently with writers (sampling stopped or not yet started).
+// Sessions. Reset() starts a new session without touching the tickets or the slot sequences:
+// m_head and every seq only ever grow, so a ticket, and therefore a seq value, names one write for
+// the life of the ring and a reader that paused across a Reset can never see its expected value
+// again. The session just remembers the ticket it started at (m_base) and reads only tickets from
+// there on. Reset() must not run concurrently with writers (sampling stopped or not yet started).
 //
 template <typename T, size_t N>
 class SeqRing
@@ -111,7 +115,8 @@ class SeqRing
     size_t Read(T* out, size_t max) const
     {
         size_t head = m_head.load(std::memory_order_acquire);
-        size_t available = head < N ? head : N;
+        size_t base = m_base.load(std::memory_order_relaxed);
+        size_t available = head <= base ? 0 : (head - base < N ? head - base : N);
         size_t n = 0;
         for (size_t ticket = head - available; ticket < head && n < max; ticket++)
         {
@@ -120,37 +125,56 @@ class SeqRing
         return n;
     }
 
-    // One wait-free attempt to read the record of `ticket`.
+    // One wait-free attempt to read the record of `ticket`. Exactly ReadBegin, ReadWords(all),
+    // ReadEnd.
     //
     bool TryRead(size_t ticket, T& out) const
     {
-        const Slot& slot = m_slots[ticket & MASK];
-        uint64_t want = 2 * static_cast<uint64_t>(ticket) + 2;
-        if (slot.seq.load(std::memory_order_acquire) != want) return false;
+        if (!ReadBegin(ticket)) return false;
         uint64_t local[WORDS];
-        for (size_t i = 0; i < WORDS; i++)
-        {
-            local[i] = slot.words[i].load(std::memory_order_relaxed);
-        }
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (slot.seq.load(std::memory_order_relaxed) != want) return false;
+        ReadWords(ticket, local, 0, WORDS);
+        if (!ReadEnd(ticket)) return false;
         std::memcpy(&out, local, sizeof(T));
         return true;
     }
 
-    // Number of records completely written since Reset().
+    // The three steps of a read, separate so a test can pause a reader mid-copy.
+    //
+    bool ReadBegin(size_t ticket) const
+    {
+        return m_slots[ticket & MASK].seq.load(std::memory_order_acquire) == WantSeq(ticket);
+    }
+
+    void ReadWords(size_t ticket, uint64_t* local, size_t from, size_t to) const
+    {
+        const Slot& slot = m_slots[ticket & MASK];
+        for (size_t i = from; i < to; i++)
+        {
+            local[i] = slot.words[i].load(std::memory_order_relaxed);
+        }
+    }
+
+    bool ReadEnd(size_t ticket) const
+    {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return m_slots[ticket & MASK].seq.load(std::memory_order_relaxed) == WantSeq(ticket);
+    }
+
+    // Number of records completely written since Reset(). Retained records are those of the
+    // current session only.
     //
     size_t Total() const { return m_total.load(std::memory_order_relaxed); }
 
     void Reset()
     {
-        m_head.store(0, std::memory_order_relaxed);
+        m_base.store(m_head.load(std::memory_order_relaxed), std::memory_order_relaxed);
         m_total.store(0, std::memory_order_relaxed);
-        for (Slot& slot : m_slots) slot.seq.store(0, std::memory_order_relaxed);
     }
 
   private:
     static constexpr size_t MASK = N - 1;
+
+    static uint64_t WantSeq(size_t ticket) { return 2 * static_cast<uint64_t>(ticket) + 2; }
 
     struct Slot
     {
@@ -160,6 +184,7 @@ class SeqRing
 
     Slot                m_slots[N];
     std::atomic<size_t> m_head{0};
+    std::atomic<size_t> m_base{0};  // first ticket of the current session
     std::atomic<size_t> m_total{0};
 };
 

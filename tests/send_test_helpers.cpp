@@ -2,14 +2,18 @@
 
 #include "send_test_helpers.h"
 
-extern "C" bool __real__ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5ratioILl1ELl1000000EEEE(
-    coop::io::Handle&, coop::time::Interval);
+#define COOP_STRINGIFY_IMPL(symbol) #symbol
+#define COOP_STRINGIFY(symbol) COOP_STRINGIFY_IMPL(symbol)
 
-extern "C" bool __wrap__ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5ratioILl1ELl1000000EEEE(
-    coop::io::Handle& handle, coop::time::Interval timeout)
+// Both labels use the same ABI symbol as the build's --wrap option.
+extern "C" bool RealTimeout(coop::io::Handle&, coop::time::Interval)
+    asm("__real_" COOP_STRINGIFY(COOP_TEST_TIMEOUT_SYMBOL));
+extern "C" bool WrapTimeout(coop::io::Handle&, coop::time::Interval)
+    asm("__wrap_" COOP_STRINGIFY(COOP_TEST_TIMEOUT_SYMBOL));
+
+bool WrapTimeout(coop::io::Handle& handle, coop::time::Interval timeout)
 {
-    if (!__real__ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5ratioILl1ELl1000000EEEE(
-            handle, timeout))
+    if (!RealTimeout(handle, timeout))
     {
         return false;
     }
@@ -25,7 +29,7 @@ extern "C" bool __wrap__ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5
             // same cooperator, even if the kernel preempts it before arming.
             const int64_t budget = std::max(int64_t{0}, probe->deadlineUs - probe->peerProgressUs);
             ++probe->armsAfterProgress;
-            probe->largestOverrunUs = std::max(probe->largestOverrunUs, timeout.count() - budget);
+            probe->largestOverrunUs = std::max<int64_t>(probe->largestOverrunUs, timeout.count() - budget);
         }
     }
     return true;

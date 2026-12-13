@@ -346,9 +346,34 @@ target_link_libraries(coop_tests PRIVATE coop GTest::gtest_main)
 if(COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK)
     target_compile_definitions(coop_tests PRIVATE COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK=1)
 endif()
+
+# The Timeout wrap depends on the standard library's chrono ABI. Clang may
+# use either library, so test the headers with the active compiler flags.
+include(CheckCXXSourceCompiles)
+unset(COOP_TEST_USES_LIBCXX CACHE)
+check_cxx_source_compiles([=[
+    #include <chrono>
+    #ifndef _LIBCPP_VERSION
+    #error libc++ is not active
+    #endif
+    int main() {}
+]=] COOP_TEST_USES_LIBCXX)
+if(COOP_TEST_USES_LIBCXX)
+    set(timeout_abi TIMEOUT_LIBCXX)
+else()
+    set(timeout_abi TIMEOUT_LIBSTDCXX)
+endif()
+set(timeout_symbols "${CMAKE_CURRENT_SOURCE_DIR}/bazel/timeout_wrap.bzl")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${timeout_symbols}")
+file(STRINGS "${timeout_symbols}" timeout_assignment REGEX "^${timeout_abi} = \"_Z[A-Za-z0-9_]+\"$")
+if(NOT timeout_assignment)
+    message(FATAL_ERROR "Missing ${timeout_abi} in ${timeout_symbols}")
+endif()
+string(REGEX REPLACE "^.*\"(_Z[A-Za-z0-9_]+)\"$" "\\1" timeout_symbol "${timeout_assignment}")
+target_compile_definitions(coop_tests PRIVATE COOP_TEST_TIMEOUT_SYMBOL=${timeout_symbol})
 target_link_options(coop_tests PRIVATE -rdynamic
     -Wl,--wrap=_ZN4coop2io6Handle8CallbackEP12io_uring_cqe
-    -Wl,--wrap=_ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5ratioILl1ELl1000000EEEE
+    -Wl,--wrap=${timeout_symbol}
     -Wl,--wrap=io_uring_setup_buf_ring
     -Wl,--wrap=io_uring_free_buf_ring
     -Wl,--wrap=io_uring_register_buf_ring

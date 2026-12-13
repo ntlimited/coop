@@ -1,5 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
-load("//bazel:timeout_wrap.bzl", "TIMEOUT_LIBCXX")
+load("//bazel:timeout_wrap.bzl", "TIMEOUT_LIBCXX", "TIMEOUT_LIBSTDCXX")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -79,9 +79,18 @@ cc_library(
     ],
     alwayslink = True,
     copts = COOP_COPTS,
-    # MODULE.bazel registers the hermetic LLVM toolchain with libc++.
-    linkopts = ["-Wl,--wrap=" + TIMEOUT_LIBCXX],
-    local_defines = ["COOP_TEST_TIMEOUT_SYMBOL=" + TIMEOUT_LIBCXX],
+    # This module's own toolchain uses libc++; a consumer may build it with libstdc++. The
+    # source selects the symbol from the standard library in use. Wrapping the spelling the
+    # other library would use is harmless: --wrap only rewrites references, and no object
+    # references the absent symbol.
+    linkopts = [
+        "-Wl,--wrap=" + TIMEOUT_LIBCXX,
+        "-Wl,--wrap=" + TIMEOUT_LIBSTDCXX,
+    ],
+    local_defines = [
+        "COOP_TEST_TIMEOUT_SYMBOL_LIBCXX=" + TIMEOUT_LIBCXX,
+        "COOP_TEST_TIMEOUT_SYMBOL_LIBSTDCXX=" + TIMEOUT_LIBSTDCXX,
+    ],
     deps = [":test_helpers"],
 )
 

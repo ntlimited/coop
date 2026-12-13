@@ -347,33 +347,26 @@ if(COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK)
     target_compile_definitions(coop_tests PRIVATE COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK=1)
 endif()
 
-# The Timeout wrap depends on the standard library's chrono ABI. Clang may
-# use either library, so test the headers with the active compiler flags.
-include(CheckCXXSourceCompiles)
-unset(COOP_TEST_USES_LIBCXX CACHE)
-check_cxx_source_compiles([=[
-    #include <chrono>
-    #ifndef _LIBCPP_VERSION
-    #error libc++ is not active
-    #endif
-    int main() {}
-]=] COOP_TEST_USES_LIBCXX)
-if(COOP_TEST_USES_LIBCXX)
-    set(timeout_abi TIMEOUT_LIBCXX)
-else()
-    set(timeout_abi TIMEOUT_LIBSTDCXX)
-endif()
+# The Timeout wrap depends on the standard library's chrono ABI. The test source selects
+# the spelling matching the library it compiles against; wrapping the other spelling is
+# harmless because nothing references it.
 set(timeout_symbols "${CMAKE_CURRENT_SOURCE_DIR}/bazel/timeout_wrap.bzl")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${timeout_symbols}")
-file(STRINGS "${timeout_symbols}" timeout_assignment REGEX "^${timeout_abi} = \"_Z[A-Za-z0-9_]+\"$")
-if(NOT timeout_assignment)
-    message(FATAL_ERROR "Missing ${timeout_abi} in ${timeout_symbols}")
-endif()
-string(REGEX REPLACE "^.*\"(_Z[A-Za-z0-9_]+)\"$" "\\1" timeout_symbol "${timeout_assignment}")
-target_compile_definitions(coop_tests PRIVATE COOP_TEST_TIMEOUT_SYMBOL=${timeout_symbol})
+foreach(timeout_abi TIMEOUT_LIBCXX TIMEOUT_LIBSTDCXX)
+    file(STRINGS "${timeout_symbols}" timeout_assignment REGEX "^${timeout_abi} = \"_Z[A-Za-z0-9_]+\"$")
+    if(NOT timeout_assignment)
+        message(FATAL_ERROR "Missing ${timeout_abi} in ${timeout_symbols}")
+    endif()
+    string(REGEX REPLACE "^.*\"(_Z[A-Za-z0-9_]+)\"$" "\\1" ${timeout_abi}_SYMBOL "${timeout_assignment}")
+    unset(timeout_assignment)
+endforeach()
+target_compile_definitions(coop_tests PRIVATE
+    COOP_TEST_TIMEOUT_SYMBOL_LIBCXX=${TIMEOUT_LIBCXX_SYMBOL}
+    COOP_TEST_TIMEOUT_SYMBOL_LIBSTDCXX=${TIMEOUT_LIBSTDCXX_SYMBOL})
 target_link_options(coop_tests PRIVATE -rdynamic
     -Wl,--wrap=_ZN4coop2io6Handle8CallbackEP12io_uring_cqe
-    -Wl,--wrap=${timeout_symbol}
+    -Wl,--wrap=${TIMEOUT_LIBCXX_SYMBOL}
+    -Wl,--wrap=${TIMEOUT_LIBSTDCXX_SYMBOL}
     -Wl,--wrap=io_uring_setup_buf_ring
     -Wl,--wrap=io_uring_free_buf_ring
     -Wl,--wrap=io_uring_register_buf_ring

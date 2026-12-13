@@ -47,7 +47,7 @@ struct CooperateHandle;
 class CountdownLatch;
 class CooperateSubmission;
 
-namespace work { struct Participation; }
+namespace work { class Grid; struct Participation; }
 
 static constexpr int COOPERATOR_LIST_REGISTRY = 0;
 
@@ -675,6 +675,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     friend struct TieredWakeTestAccess;
     friend struct Context;
+    friend class work::Grid;
     friend struct epoch::Manager;
     friend void ::CoopContextEntry(::coop::Context*);
 

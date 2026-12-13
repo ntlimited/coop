@@ -96,7 +96,7 @@ struct Transport
         {
             script->sendTimeouts.push_back(timeout.count());
             int64_t const wait = timeout.count() > 0
-                ? std::min(script->sendDelayUs, timeout.count()) : script->sendDelayUs;
+                ? std::min<int64_t>(script->sendDelayUs, timeout.count()) : script->sendDelayUs;
             simulatedNowUs.fetch_add(wait);
             if (wait < script->sendDelayUs) return -ETIMEDOUT;
         }

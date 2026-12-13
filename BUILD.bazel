@@ -1,4 +1,5 @@
 load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+load("//bazel:timeout_wrap.bzl", "TIMEOUT_LIBCXX")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -78,7 +79,9 @@ cc_library(
     ],
     alwayslink = True,
     copts = COOP_COPTS,
-    linkopts = ["-Wl,--wrap=_ZN4coop2io7TimeoutERNS0_6HandleENSt6chrono8durationIlSt5ratioILl1ELl1000000EEEE"],
+    # MODULE.bazel registers the hermetic LLVM toolchain with libc++.
+    linkopts = ["-Wl,--wrap=" + TIMEOUT_LIBCXX],
+    local_defines = ["COOP_TEST_TIMEOUT_SYMBOL=" + TIMEOUT_LIBCXX],
     deps = [":test_helpers"],
 )
 

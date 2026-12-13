@@ -262,6 +262,34 @@ TEST(SeqRingTest, DelayedWriterIsDroppedNotInterleaved)
     ring.End(inflight);
 }
 
+// A reader that validated ticket 0 of one sampling session and copies its first words, then a
+// stop/Reset/start publishes a different ticket-0 sample in the same slot: the reader must not
+// accept the splice. Sequences name a ticket for the life of the ring, so a reset session's first
+// sample never repeats the previous session's.
+//
+TEST(SeqRingTest, ReaderPausedAcrossResetDoesNotAcceptTheNewSessionsSlot)
+{
+    coop::perf::SeqRing<coop::perf::Sample, 4> ring;
+    ASSERT_TRUE(ring.Write(MakeSample(1, "session-one-context")));
+
+    constexpr size_t kWords = coop::perf::SeqRing<coop::perf::Sample, 4>::WORDS;
+    uint64_t local[kWords];
+    ASSERT_TRUE(ring.ReadBegin(0));
+    ring.ReadWords(0, local, 0, 2);  // pc and the first name bytes of session one
+
+    // Session two fills the ring: some write of it reuses slot 0.
+    ring.Reset();
+    for (uint64_t i = 0; i < 4; i++) ASSERT_TRUE(ring.Write(MakeSample(2 + i, "other-session-context")));
+
+    ring.ReadWords(0, local, 2, kWords);
+    EXPECT_FALSE(ring.ReadEnd(0)) << "the reader would return a mix of two sessions";
+
+    coop::perf::Sample out[4];
+    ASSERT_EQ(ring.Read(out, 4), 4u);
+    for (const auto& sample : out) EXPECT_STREQ(sample.owner.contextName, "other-session-context");
+    EXPECT_EQ(ring.Total(), 4u);
+}
+
 // A sampling thread at a very high rate (SIGPROF sent by the reader itself) against a reader that
 // checks every returned sample, PC ring and stack ring (both lap many times). Every name must be
 // one of the two names the sampled context uses, every sample must be internally consistent, and

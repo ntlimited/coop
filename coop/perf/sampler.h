@@ -16,8 +16,8 @@ namespace perf
 //
 // Uses SIGPROF + ITIMER_PROF to periodically capture the instruction pointer and attribute it
 // to the currently-running context. Samples are stored in a lock-free ring buffer (the signal
-// handler is async-signal-safe — just an atomic index bump and struct write). Per-context sample
-// counts are also maintained directly in Context::m_statistics.
+// handler is async-signal-safe — an atomic ticket bump, two sequence stores and word stores).
+// Per-context sample counts are also maintained directly in Context::m_statistics.
 //
 // This is independent of the perf counter system (COOP_PERF_MODE). It can be enabled/disabled
 // at runtime via API, env var (COOP_SAMPLE=<hz>), or programmatically.
@@ -91,7 +91,11 @@ int SamplingHz();
 
 // Read up to `maxSamples` from the ring buffer into `out`. Returns the number of samples
 // written. Samples are returned oldest-first. This is a snapshot — new samples may arrive
-// while reading, but the returned data is consistent (each sample is a complete struct).
+// while reading, but the returned data is consistent: every returned sample equals a sample the
+// signal handler stored completely (never a mixture of two, never one still being written).
+// A slot the handler is writing, or overwrote while it was being copied, is skipped, so under
+// sustained overwrite fewer than the retained samples come back; the read is one bounded pass and
+// never waits. See seq_ring.h.
 //
 size_t ReadSamples(Sample* out, size_t maxSamples);
 

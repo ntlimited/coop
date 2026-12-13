@@ -83,6 +83,7 @@ void Grid::StealerLoop(Context* ctx, int shard)
     //
     time::Interval interval = m_recheckMin;
     int idleRun = 0;
+    bool shortTurn = false;
 
     // Busy stealers must give the cooperator time to reap CQEs and service other contexts. Use a
     // 200us service interval, measured live between indivisible Ergs, rather than an item count
@@ -90,6 +91,7 @@ void Grid::StealerLoop(Context* ctx, int shard)
     //
     using Clock = std::chrono::steady_clock;
     auto runStart = Clock::now();
+    auto lastPull = runStart;
 
     Coordinator& doorbell = m_parts[shard].doorbell;
     StealerStats& stats = m_stats[shard];
@@ -115,7 +117,9 @@ void Grid::StealerLoop(Context* ctx, int shard)
             stats.pulls.store(++pulls, std::memory_order_relaxed);
             interval = m_recheckMin;                         // work found: snap back to aggressive
             idleRun = 0;
-            if (Clock::now() - runStart >= detail::kStealerRunQuantum)
+            shortTurn = false;
+            lastPull = Clock::now();
+            if (lastPull - runStart >= detail::kStealerRunQuantum)
             {
                 // The scheduler batches SQE submission across resumes. Flush and reap here so
                 // this quantum also bounds IO service when the stealer is the only runnable context.
@@ -136,6 +140,27 @@ void Grid::StealerLoop(Context* ctx, int shard)
         {
             continue;
         }
+
+        // With another runnable context, a timer or its cancellation can sit unsubmitted
+        // for a whole scheduler batch. Give the other contexts a turn and then retry the
+        // pull in normal queue order. Allow fast turns for one minimum recheck interval
+        // after work, then park after an empty fast turn. Slow turns already pace retries.
+        // A newly woken waiter or a fresh Spawn parent alone is poor evidence
+        // of ongoing compute. Retry when there is a queue behind it or the
+        // sole runnable context has voluntarily yielded before.
+        //
+        auto& ready = ctx->GetCooperator()->m_yielded;
+        if (parks != 0 && !shortTurn && !ready.IsEmpty() &&
+            (ready.Next(ready.Peek()) || ready.Peek()->m_statistics.yields != 0))
+        {
+            const auto start = Clock::now();
+            ctx->Yield(true);
+            runStart = Clock::now();
+            shortTurn = runStart - start < m_recheckMin &&
+                        runStart - lastPull >= m_recheckMin;
+            continue;
+        }
+        shortTurn = false;
 
         // Idle: park until either the recheck timer fires or a local Shed rings the doorbell,
         // whichever comes first (kill-aware). The timer bounds cross-cooperator rebalancing latency

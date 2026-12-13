@@ -331,6 +331,24 @@ only on real local sheds (an idle grid sheds nothing), and clustered makespan is
 timer). Because local pickup no longer rides on `recheckMax`, the cap is now free to be pushed higher
 purely on the idle-wakeup/cross-cooperator-latency trade — the local hole it used to open is closed.
 
+## Searching between compute turns
+
+An empty scan can coincide with a runnable producer. Arming a timer then can delay both
+its submission and its cancellation until the scheduler finishes a batch of resumes.
+After draining the local doorbell, a stealer can yield through the ordinary runnable
+queue and retry the scan with no timer outstanding. The first park still lets the
+context that started the daemon retire.
+
+A lone waiter returning from a completion often has no more work. The stealer retries
+only when at least two contexts are runnable or the sole runnable context has already
+yielded voluntarily. It samples the queue on its own thread and holds no peer pointer
+across the yield. The scheduler retains its usual selection policy.
+
+A turn lasting at least `recheckMin` already spaces out the scans. After a shorter turn,
+an empty retry returns to timer backoff once `recheckMin` has elapsed since the last
+successful pull. An empty runnable queue always goes straight to the normal park.
+Only actual timer arms count toward the idle streak and park statistics.
+
 ## Active stealer fairness
 
 A busy shard must not prevent its cooperator from servicing IO completions, channels, or other

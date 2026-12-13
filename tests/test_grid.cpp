@@ -266,6 +266,40 @@ TEST(GridTest, ClosureOverflowRunsInlineAndReleasesCaptures)
 
 class GridFairnessTest : public ::testing::TestWithParam<bool> {};
 
+// A producer that has already yielded can stay in rotation with the stealer.
+// Check the park count so a second local doorbell cannot hide a premature park.
+//
+TEST_P(GridFairnessTest, YieldingProducerGetsAnotherScanBeforePark)
+{
+    work::Grid grid;
+    grid.Init(1, std::chrono::hours(1), std::chrono::hours(1));
+    auto config = s_defaultCooperatorConfiguration;
+    config.directYield = GetParam();
+    config.timerMode = TimerMode::UserspaceQueue;
+    Cooperator co(config);
+    Thread thread(&co);
+    grid.Join(&co);
+    EXPECT_TRUE(co.SubmitSync([&](Context* ctx)
+    {
+        // Waking a lone completion waiter should still let the stealer park.
+        //
+        Coordinator done;
+        done.TryAcquire(ctx);
+        const auto initial = grid.Parks();
+        Shed([&] { done.Release(Self(), false); });
+        done.Acquire(ctx);
+        EXPECT_EQ(grid.Parks(), initial + 1);
+
+        ctx->Yield(true);
+        const auto parks = grid.Parks();
+        Shed([] {});
+        ctx->Yield(true);
+        EXPECT_EQ(grid.Pulls(), 2u);
+        EXPECT_EQ(grid.Parks(), parks);
+    }));
+    co.Shutdown();
+}
+
 // Keep a single shard continuously runnable by re-shedding its one Erg. The load stops on its
 // finite run budget so a missing yield fails assertions instead of hanging the test process.
 //

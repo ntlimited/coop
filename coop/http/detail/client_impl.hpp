@@ -14,6 +14,7 @@
 #include <limits>
 #include <strings.h>
 
+#include "coop/http/detail/simd_scan.h"
 #include "coop/self.h"
 #include "coop/io/detail/yield_budget.h"
 #include "coop/io/splice.h"
@@ -26,24 +27,10 @@ namespace http
 {
 namespace detail
 {
-inline constexpr auto kClientTokens = []
-{
-    std::array<bool, 256> tokens{};
-    for (unsigned c = 'a'; c <= 'z'; ++c) tokens[c] = true;
-    for (unsigned c = 'A'; c <= 'Z'; ++c) tokens[c] = true;
-    for (unsigned c = '0'; c <= '9'; ++c) tokens[c] = true;
-    for (unsigned char c : "!#$%&'*+-.^_`|~") if (c) tokens[c] = true;
-    return tokens;
-}();
-inline bool ClientToken(unsigned char c) { return kClientTokens[c]; }
-inline bool ClientValueChar(unsigned char c)
-{
-    return c == '\t' || (c >= 0x20 && c != 0x7f);
-}
-inline unsigned char ClientLower(unsigned char c)
-{
-    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
-}
+inline constexpr auto& kClientTokens = kTokenTable;
+inline bool ClientToken(unsigned char c) { return IsTokenChar(c); }
+inline bool ClientValueChar(unsigned char c) { return IsValueChar(c); }
+inline unsigned char ClientLower(unsigned char c) { return AsciiLower(c); }
 } // namespace detail
 
 template<typename Derived>
@@ -167,9 +154,46 @@ ResponseLine* ClientConnectionImpl<Derived>::GetResponseLine()
     }
     while (true)
     {
+        char* p = Win() + m_parsePos;
         size_t available = m_bufLen - m_parsePos;
-        char* cr = available ? static_cast<char*>(
-            memchr(Win() + m_parsePos, '\r', available)) : nullptr;
+
+        // Single-pass status-line fast path: validate the fixed 13-byte "HTTP/1.x ddd "
+        // prefix and scan the reason phrase in one SIMD pass up to '\r\n'. Incomplete or
+        // malformed lines fall through so truncated receives still refill before failing.
+        //
+        if (available >= 15 &&
+            memcmp(p, "HTTP/1.", 7) == 0 &&
+            (p[7] == '1' || p[7] == '0') &&
+            p[8] == ' ' &&
+            p[9] >= '1' && p[9] <= '5' &&
+            p[10] >= '0' && p[10] <= '9' &&
+            p[11] >= '0' && p[11] <= '9' &&
+            p[12] == ' ')
+        {
+            size_t reasonAvail = available - 13;
+            size_t reasonLen = detail::ScanValueChars(p + 13, reasonAvail);
+            if (reasonLen == reasonAvail)
+            {
+                if (!Receive()) return nullptr;
+                continue;
+            }
+            if (13 + reasonLen + 1 < available &&
+                p[13 + reasonLen] == '\r' &&
+                p[13 + reasonLen + 1] == '\n')
+            {
+                m_keepAlive = p[7] == '1';
+                m_responseLine.status =
+                    (p[9] - '0') * 100 + (p[10] - '0') * 10 + (p[11] - '0');
+                m_responseLine.reason = std::string_view(p + 13, reasonLen);
+                m_parsePos += 13 + reasonLen + 2;
+                m_responseLineEpoch = m_bufEpoch;
+                m_responseLineParsed = true;
+                m_phase = HEADERS;
+                return &m_responseLine;
+            }
+        }
+
+        char* cr = available ? detail::FindByte(p, available, '\r') : nullptr;
         if (cr && cr + 1 < Win() + m_bufLen)
         {
             if (cr[1] != '\n' || !ParseResponseLine())
@@ -191,7 +215,7 @@ template<typename Derived>
 bool ClientConnectionImpl<Derived>::ParseResponseLine()
 {
     char* p = Win() + m_parsePos;
-    char* end = static_cast<char*>(memchr(p, '\r', m_bufLen - m_parsePos));
+    char* end = detail::FindByte(p, m_bufLen - m_parsePos, '\r');
     // Only HTTP/1.0 and HTTP/1.1 have the framing implemented by this connection.
     // Keep the reason phrase borrowed, including an empty phrase.
     //
@@ -205,11 +229,11 @@ bool ClientConnectionImpl<Derived>::ParseResponseLine()
         status = status * 10 + p[i] - '0';
     }
     if (status < 100 || status > 599) return false;
-    for (char* c = p + 13; c < end; ++c)
-        if (!detail::ClientValueChar(static_cast<unsigned char>(*c))) return false;
+    size_t reasonLen = static_cast<size_t>(end - (p + 13));
+    if (detail::ScanValueChars(p + 13, reasonLen) != reasonLen) return false;
     m_keepAlive = p[7] == '1';
     m_responseLine.status = status;
-    m_responseLine.reason = std::string_view(p + 13, end - (p + 13));
+    m_responseLine.reason = std::string_view(p + 13, reasonLen);
     return true;
 }
 
@@ -279,57 +303,42 @@ const char* ClientConnectionImpl<Derived>::NextHeaderName()
     {
         char* start = Win() + m_parsePos;
         size_t available = m_bufLen - m_parsePos;
-        char* colon = static_cast<char*>(memchr(start, ':', available));
-        if (colon)
+        const size_t length = detail::ScanTokenChars(start, available);
+        if (length == available)
         {
-            const size_t length = colon - start;
-            m_pendingContentLength = length == 14 && !strncasecmp(start, "content-length", 14);
-            m_pendingTransferEncoding = length == 17 && !strncasecmp(start, "transfer-encoding", 17);
-            m_pendingConnection = length == 10 && !strncasecmp(start, "connection", 10);
-            if (m_pendingTransferEncoding) m_hasTransferEncoding = true;
-            // A recognized name is already known to consist of token characters.
-            // Other names retain full grammar validation without a second name scan
-            // on the framing-only common path.
-            //
-            if (!m_pendingContentLength && !m_pendingTransferEncoding && !m_pendingConnection)
-            {
-                if (!length) { Fail(-EPROTO); return nullptr; }
-                for (size_t i = 0; i < length; ++i)
-                {
-                    if (!detail::ClientToken(static_cast<unsigned char>(start[i])))
-                    {
-                        Fail(-EPROTO);
-                        return nullptr;
-                    }
-                }
-            }
-            *colon = '\0';
-            m_parsePos += length + 1;
-            if (m_pendingContentLength)
-            {
-                m_fieldNumber = 0;
-                m_fieldState = 0;
-            }
-            else if (m_pendingTransferEncoding || m_pendingConnection)
-            {
-                m_fieldState = 0;
-                m_tokenLength = 0;
-                m_tokenMatches = 7;
-                m_lastTokenChunked = false;
-            }
-            m_valueConsumed = false;
-            m_valueStarted = false;
-            return start;
+            if (!Receive()) return nullptr;
+            continue;
         }
-        for (size_t i = 0; i < available; ++i)
+        if (length == 0 || start[length] != ':')
         {
-            if (!detail::ClientToken(static_cast<unsigned char>(start[i])))
-            {
-                Fail(-EPROTO);
-                return nullptr;
-            }
+            Fail(-EPROTO);
+            return nullptr;
         }
-        if (!Receive()) return nullptr;
+        char* colon = start + length;
+        m_pendingContentLength = length == 14 &&
+            detail::EqualsLowerLiteral(start, "content-length");
+        m_pendingTransferEncoding = length == 17 &&
+            detail::EqualsLowerLiteral(start, "transfer-encoding");
+        m_pendingConnection = length == 10 &&
+            detail::EqualsLowerLiteral(start, "connection");
+        if (m_pendingTransferEncoding) m_hasTransferEncoding = true;
+        *colon = '\0';
+        m_parsePos += length + 1;
+        if (m_pendingContentLength)
+        {
+            m_fieldNumber = 0;
+            m_fieldState = 0;
+        }
+        else if (m_pendingTransferEncoding || m_pendingConnection)
+        {
+            m_fieldState = 0;
+            m_tokenLength = 0;
+            m_tokenMatches = 7;
+            m_lastTokenChunked = false;
+        }
+        m_valueConsumed = false;
+        m_valueStarted = false;
+        return start;
     }
 }
 
@@ -378,18 +387,18 @@ bool ClientConnectionImpl<Derived>::FeedHeaderValue(const char* data, size_t siz
         while (length && (data[length - 1] == ' ' || data[length - 1] == '\t')) --length;
         if (m_pendingConnection)
         {
-            if (length == 10 && !strncasecmp(data, "keep-alive", 10))
+            if (length == 10 && detail::EqualsLowerLiteral(data, "keep-alive"))
             {
                 m_keepAlive = true;
                 return true;
             }
-            if (length == 5 && !strncasecmp(data, "close", 5))
+            if (length == 5 && detail::EqualsLowerLiteral(data, "close"))
             {
                 m_serverClose = true;
                 return true;
             }
         }
-        else if (length == 7 && !strncasecmp(data, "chunked", 7))
+        else if (length == 7 && detail::EqualsLowerLiteral(data, "chunked"))
         {
             if (m_chunkedBody) return Fail(-EPROTO);
             m_transferEncoding = true;
@@ -548,15 +557,11 @@ Chunk* ClientConnectionImpl<Derived>::ReadHeaderValue()
             m_valueStarted = true;
         }
         size_t start = m_parsePos;
-        size_t end = start;
-        while (end < m_bufLen && Win()[end] != '\r')
+        size_t end = start + detail::ScanValueChars(Win() + start, m_bufLen - start);
+        if (end < m_bufLen && Win()[end] != '\r')
         {
-            if (!detail::ClientValueChar(static_cast<unsigned char>(Win()[end])))
-            {
-                Fail(-EPROTO);
-                return nullptr;
-            }
-            ++end;
+            Fail(-EPROTO);
+            return nullptr;
         }
         const bool haveCrlf = end + 1 < m_bufLen;
         if (end < m_bufLen && haveCrlf && Win()[end + 1] != '\n')
@@ -750,6 +755,18 @@ Chunk* ClientConnectionImpl<Derived>::ReadChunkedBody()
                 bool haveName = false;
                 while (true)
                 {
+                    size_t avail = m_bufLen - m_parsePos;
+                    if (avail > 0)
+                    {
+                        size_t run = name
+                            ? detail::ScanTokenChars(Win() + m_parsePos, avail)
+                            : detail::ScanValueChars(Win() + m_parsePos, avail);
+                        if (run > 0)
+                        {
+                            if (name) haveName = true;
+                            m_parsePos += run;
+                        }
+                    }
                     if (!Ensure(1)) return nullptr;
                     unsigned char c = static_cast<unsigned char>(Win()[m_parsePos]);
                     if (c == '\r')

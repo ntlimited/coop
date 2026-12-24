@@ -1350,3 +1350,390 @@ TEST(HttpServerParser, NullTextPointerIsRefusedWithoutReadingOrSending)
     EXPECT_FALSE(parser.conn->SendError());
     EXPECT_TRUE(parser.conn->Send(200, "text/plain", "ok"));
 }
+
+namespace
+{
+std::vector<std::string> ChunkPackets(const std::string& wire, size_t maxRead)
+{
+    std::vector<std::string> packets;
+    for (size_t pos = 0; pos < wire.size(); pos += maxRead)
+    {
+        packets.push_back(wire.substr(pos, std::min(maxRead, wire.size() - pos)));
+    }
+    return packets;
+}
+}
+
+TEST(HttpServerParser, SimdScannersMatchScalarTruthTablesAtEveryAlignmentAndOffset)
+{
+    namespace detail = coop::http::detail;
+
+    alignas(64) char buf[128];
+
+    // All-valid spans of lengths 0..65 across unaligned base offsets 0..15.
+    //
+    for (size_t align = 0; align < 16; ++align)
+    {
+        for (size_t len = 0; len <= 65; ++len)
+        {
+            memset(buf, ':', sizeof(buf));
+            memset(buf + align, 'a', len);
+            EXPECT_EQ(detail::ScanTokenChars(buf + align, len), len);
+
+            memset(buf, '\r', sizeof(buf));
+            memset(buf + align, 'v', len);
+            EXPECT_EQ(detail::ScanValueChars(buf + align, len), len);
+
+            memset(buf, ' ', sizeof(buf));
+            memset(buf + align, 'p', len);
+            EXPECT_EQ(detail::ScanTargetChars(buf + align, len), len);
+            EXPECT_EQ(detail::ScanPathChars(buf + align, len), len);
+
+            memset(buf, 'x', sizeof(buf));
+            EXPECT_EQ(detail::FindByte(buf + align, len, '\r'), nullptr);
+            if (len > 0)
+            {
+                buf[align + len - 1] = '\r';
+                EXPECT_EQ(detail::FindByte(buf + align, len, '\r'), buf + align + len - 1);
+            }
+        }
+    }
+
+    // Every byte value 0x00..0xff at every position 0..31 across every alignment 0..15.
+    //
+    for (size_t align = 0; align < 16; ++align)
+    {
+        char* p = buf + align;
+        for (size_t pos = 0; pos < 32; ++pos)
+        {
+            for (unsigned b = 0; b < 256; ++b)
+            {
+                const uint8_t byte = static_cast<uint8_t>(b);
+
+                memset(p, 'T', 40);
+                p[pos] = static_cast<char>(byte);
+                EXPECT_EQ(detail::ScanTokenChars(p, 40),
+                          detail::ServerToken(byte) ? 40 : pos);
+
+                memset(p, 'V', 40);
+                p[pos] = static_cast<char>(byte);
+                EXPECT_EQ(detail::ScanValueChars(p, 40),
+                          detail::ServerValueChar(byte) ? 40 : pos);
+
+                memset(p, 'U', 40);
+                p[pos] = static_cast<char>(byte);
+                EXPECT_EQ(detail::ScanTargetChars(p, 40),
+                          detail::IsTargetChar(byte) ? 40 : pos);
+
+                memset(p, 'P', 40);
+                p[pos] = static_cast<char>(byte);
+                EXPECT_EQ(detail::ScanPathChars(p, 40),
+                          detail::IsPathChar(byte) ? 40 : pos);
+            }
+        }
+    }
+
+    // Exhaustive single-byte mutation check on EqualsLowerLiteral across all 256 bytes.
+    //
+    auto checkLiteral = []<size_t N>(const char (&lit)[N])
+    {
+        constexpr size_t kLen = N - 1;
+        alignas(16) char sample[32]{};
+        for (size_t off = 0; off < 8; ++off)
+        {
+            memcpy(sample + off, lit, kLen);
+            EXPECT_TRUE(detail::EqualsLowerLiteral(sample + off, lit));
+            for (size_t pos = 0; pos < kLen; ++pos)
+            {
+                const uint8_t expected = static_cast<uint8_t>(lit[pos]);
+                for (unsigned b = 0; b < 256; ++b)
+                {
+                    sample[off + pos] = static_cast<char>(b);
+                    const bool shouldMatch =
+                        detail::AsciiLower(static_cast<uint8_t>(b)) == expected;
+                    EXPECT_EQ(detail::EqualsLowerLiteral(sample + off, lit), shouldMatch);
+                }
+                sample[off + pos] = lit[pos];
+            }
+        }
+    };
+    checkLiteral("host");
+    checkLiteral("close");
+    checkLiteral("chunked");
+    checkLiteral("connection");
+    checkLiteral("keep-alive");
+    checkLiteral("content-length");
+    checkLiteral("transfer-encoding");
+}
+
+TEST(HttpServerParser, HeaderNamesValuesAndTargetsLengthsZeroThroughSixtyFive)
+{
+    for (size_t len = 0; len <= 65; ++len)
+    {
+        SCOPED_TRACE(len);
+
+        // Header name of length `len` (0 is malformed; 1..65 are valid).
+        // Avoid length 4 == "host" collision by using 'X' fill.
+        //
+        std::string name(len, 'X');
+        for (size_t i = 0; i < len; ++i)
+        {
+            static constexpr char kTchars[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
+            name[i] = kTchars[i % (sizeof(kTchars) - 1)];
+        }
+        const std::string nameReq =
+            "GET / HTTP/1.1\r\n" + name + ": ok\r\nHost: example.test\r\n\r\n";
+        Parser nameParser({nameReq}, 256);
+        if (len == 0)
+        {
+            EXPECT_FALSE(nameParser.conn->SkipBody());
+            EXPECT_EQ(nameParser.conn->ParseError(), 400);
+        }
+        else
+        {
+            ASSERT_STREQ(nameParser.conn->NextHeaderName(), name.c_str());
+            auto* val = nameParser.conn->ReadHeaderValue();
+            ASSERT_NE(val, nullptr);
+            EXPECT_TRUE(val->complete);
+            EXPECT_EQ(std::string_view(static_cast<const char*>(val->data), val->size), "ok");
+            EXPECT_TRUE(nameParser.conn->SkipBody());
+        }
+
+        // Header value of length `len` (0..65 all valid; non-whitespace endpoints preserve len).
+        //
+        std::string value(len, 'v');
+        for (size_t i = 0; i < len; ++i)
+        {
+            if (i > 0 && i + 1 < len && (i % 7 == 0)) value[i] = '\t';
+            else if (i > 0 && i + 1 < len && (i % 11 == 0)) value[i] = static_cast<char>(0x80 + (i & 0x7f));
+            else value[i] = static_cast<char>('!' + (i % 90));
+        }
+        const std::string valReq =
+            "GET / HTTP/1.1\r\nX-Field: " + value + "\r\nHost: example.test\r\n\r\n";
+        Parser valParser({valReq}, 256);
+        ASSERT_STREQ(valParser.conn->NextHeaderName(), "X-Field");
+        std::string parsedVal;
+        while (auto* part = valParser.conn->ReadHeaderValue())
+        {
+            parsedVal.append(static_cast<const char*>(part->data), part->size);
+            if (part->complete) break;
+        }
+        EXPECT_EQ(parsedVal, value);
+        EXPECT_TRUE(valParser.conn->SkipBody());
+
+        // Request path and query of length 1..65.
+        //
+        if (len >= 1)
+        {
+            std::string path = "/" + std::string(len - 1, 'p');
+            Parser pathParser({"GET " + path + " HTTP/1.1\r\nHost: example.test\r\n\r\n"}, 256);
+            auto* rl = pathParser.conn->GetRequestLine();
+            ASSERT_NE(rl, nullptr);
+            EXPECT_EQ(rl->path, path);
+            EXPECT_EQ(rl->target, path);
+            EXPECT_TRUE(rl->query.empty());
+            EXPECT_TRUE(pathParser.conn->SkipBody());
+
+            std::string query(len, 'q');
+            Parser queryParser({"GET /item?" + query + " HTTP/1.1\r\nHost: example.test\r\n\r\n"},
+                               256);
+            auto* qrl = queryParser.conn->GetRequestLine();
+            ASSERT_NE(qrl, nullptr);
+            EXPECT_EQ(qrl->path, "/item");
+            EXPECT_EQ(qrl->query, query);
+            EXPECT_EQ(qrl->target, "/item?" + query);
+            EXPECT_TRUE(queryParser.conn->SkipBody());
+        }
+    }
+}
+
+TEST(HttpServerParser, EveryByteValueAtEveryOffsetInHeaderNameValueAndTarget)
+{
+    namespace detail = coop::http::detail;
+
+    // 1. Header name: test all 256 byte values at every position 0..31.
+    //
+    for (size_t pos = 0; pos < 32; ++pos)
+    {
+        for (unsigned b = 0; b < 256; ++b)
+        {
+            const uint8_t byte = static_cast<uint8_t>(b);
+            std::string field = std::string(pos, 'X') + static_cast<char>(byte) +
+                                std::string(31 - pos, 'Y');
+            const std::string wire =
+                "GET / HTTP/1.1\r\n" + field + ": val\r\nHost: example.test\r\n\r\n";
+            Parser parser({wire}, 256);
+            if (byte == ':')
+            {
+                if (pos == 0)
+                {
+                    EXPECT_FALSE(parser.conn->SkipBody()) << "pos=" << pos << " b=" << b;
+                    EXPECT_EQ(parser.conn->ParseError(), 400);
+                }
+                else
+                {
+                    const char* got = parser.conn->NextHeaderName();
+                    ASSERT_NE(got, nullptr) << "pos=" << pos << " b=" << b;
+                    EXPECT_EQ(std::string_view(got), std::string_view(field).substr(0, pos));
+                    EXPECT_TRUE(parser.conn->SkipBody());
+                }
+            }
+            else if (detail::ServerToken(byte))
+            {
+                const char* got = parser.conn->NextHeaderName();
+                ASSERT_NE(got, nullptr) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(std::string_view(got), field);
+                EXPECT_TRUE(parser.conn->SkipBody());
+            }
+            else
+            {
+                EXPECT_FALSE(parser.conn->SkipBody()) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(parser.conn->ParseError(), 400);
+            }
+        }
+    }
+
+    // 2. Header value: test all 256 byte values at every position 0..31.
+    //
+    for (size_t pos = 0; pos < 32; ++pos)
+    {
+        for (unsigned b = 0; b < 256; ++b)
+        {
+            const uint8_t byte = static_cast<uint8_t>(b);
+            std::string rawVal = std::string(pos, 'v') + static_cast<char>(byte) +
+                                 std::string(31 - pos, 'w');
+            const std::string wire =
+                "GET / HTTP/1.1\r\nX-Test: " + rawVal + "\r\nHost: example.test\r\n\r\n";
+            Parser parser({wire}, 256);
+            if (detail::ServerValueChar(byte))
+            {
+                ASSERT_STREQ(parser.conn->NextHeaderName(), "X-Test");
+                std::string actual;
+                bool complete = false;
+                while (auto* part = parser.conn->ReadHeaderValue())
+                {
+                    actual.append(static_cast<const char*>(part->data), part->size);
+                    if (part->complete) { complete = true; break; }
+                }
+                ASSERT_TRUE(complete) << "pos=" << pos << " b=" << b;
+                std::string_view expected(rawVal);
+                while (!expected.empty() && detail::ServerOws(expected.front()))
+                    expected.remove_prefix(1);
+                while (!expected.empty() && detail::ServerOws(expected.back()))
+                    expected.remove_suffix(1);
+                EXPECT_EQ(actual, expected) << "pos=" << pos << " b=" << b;
+                EXPECT_TRUE(parser.conn->SkipBody());
+            }
+            else
+            {
+                EXPECT_FALSE(parser.conn->SkipBody()) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(parser.conn->ParseError(), 400);
+            }
+        }
+    }
+
+    // 3. Request target: test all 256 byte values at every position 0..31.
+    //
+    for (size_t pos = 0; pos < 32; ++pos)
+    {
+        for (unsigned b = 0; b < 256; ++b)
+        {
+            const uint8_t byte = static_cast<uint8_t>(b);
+            std::string target = "/" + std::string(pos, 'a') + static_cast<char>(byte) +
+                                 std::string(31 - pos, 'z');
+            const std::string wire =
+                "GET " + target + " HTTP/1.1\r\nHost: example.test\r\n\r\n";
+            Parser parser({wire}, 256);
+            if (detail::IsTargetChar(byte))
+            {
+                auto* rl = parser.conn->GetRequestLine();
+                ASSERT_NE(rl, nullptr) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(rl->target, target);
+                if (byte == '?')
+                {
+                    EXPECT_EQ(rl->path, std::string_view(target).substr(0, pos + 1));
+                    EXPECT_EQ(rl->query, std::string_view(target).substr(pos + 2));
+                }
+                else
+                {
+                    EXPECT_EQ(rl->path, target);
+                    EXPECT_TRUE(rl->query.empty());
+                }
+                EXPECT_TRUE(parser.conn->SkipBody());
+            }
+            else
+            {
+                EXPECT_FALSE(parser.conn->SkipBody()) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(parser.conn->ParseError(), 400);
+            }
+        }
+    }
+}
+
+TEST(HttpServerParser, FragmentedSimdBoundariesPreserveHeadersObsTextAndPipeline)
+{
+    std::string obsValue = "prefix\t";
+    obsValue.push_back(static_cast<char>(0x80));
+    obsValue.push_back(static_cast<char>(0xa5));
+    obsValue.push_back(static_cast<char>(0xff));
+    obsValue += std::string(41, 'v');
+
+    const std::string name16(16, 'N');
+    const std::string name33(33, 'M');
+    const std::string val16(16, 'a');
+    const std::string val49(49, 'b');
+    const std::string path35 = "/" + std::string(34, 'p');
+    const std::string query19(19, 'q');
+
+    const std::string req =
+        "POST " + path35 + "?" + query19 + " HTTP/1.1\r\n"
+        "HoSt: example.test\r\n" +
+        name16 + ": " + val16 + "\r\n" +
+        name33 + ": " + val49 + "\r\n"
+        "X-Obs: " + obsValue + "\r\n"
+        "CoNnEcTiOn: KeEp-AlIvE\r\n"
+        "CoNtEnT-LeNgTh: 13\r\n\r\n"
+        "Hello, World!" + next;
+
+    for (size_t maxRead : {size_t(1), size_t(7), size_t(15), size_t(16),
+                           size_t(17), size_t(31), size_t(32)})
+    {
+        SCOPED_TRACE(maxRead);
+        Parser parser(ChunkPackets(req, maxRead), 256);
+        auto* rl = parser.conn->GetRequestLine();
+        ASSERT_NE(rl, nullptr);
+        EXPECT_EQ(rl->method, "POST");
+        EXPECT_EQ(rl->path, path35);
+        EXPECT_EQ(rl->query, query19);
+
+        const std::vector<std::pair<std::string, std::string>> expectedHeaders = {
+            {"HoSt", "example.test"},
+            {name16, val16},
+            {name33, val49},
+            {"X-Obs", obsValue},
+            {"CoNnEcTiOn", "KeEp-AlIvE"},
+            {"CoNtEnT-LeNgTh", "13"},
+        };
+        for (const auto& [expName, expVal] : expectedHeaders)
+        {
+            const char* gotName = parser.conn->NextHeaderName();
+            ASSERT_NE(gotName, nullptr);
+            EXPECT_EQ(std::string_view(gotName), expName);
+            std::string gotVal;
+            while (auto* part = parser.conn->ReadHeaderValue())
+            {
+                gotVal.append(static_cast<const char*>(part->data), part->size);
+                if (part->complete) break;
+            }
+            EXPECT_EQ(gotVal, expVal);
+        }
+        EXPECT_EQ(parser.conn->NextHeaderName(), nullptr);
+        EXPECT_EQ(parser.Body(), "Hello, World!");
+        ASSERT_TRUE(parser.conn->Reusable());
+        ASSERT_TRUE(parser.conn->Reset());
+        ASSERT_NE(parser.conn->GetRequestLine(), nullptr);
+        EXPECT_EQ(parser.conn->GetRequestLine()->path, "/next");
+        EXPECT_TRUE(parser.conn->SkipBody());
+    }
+}

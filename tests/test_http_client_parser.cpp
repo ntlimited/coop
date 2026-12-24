@@ -917,4 +917,206 @@ TEST(HttpClientParser, ContentLengthQueryRejectsInvalidFramingAfterPartialIterat
     }
 }
 
+std::vector<std::string> ChunkPackets(const std::string& wire, size_t maxRead)
+{
+    std::vector<std::string> packets;
+    for (size_t pos = 0; pos < wire.size(); pos += maxRead)
+    {
+        packets.push_back(wire.substr(pos, std::min(maxRead, wire.size() - pos)));
+    }
+    return packets;
+}
+
+TEST(HttpClientParser, HeaderNamesValuesAndReasonsLengthsZeroThroughSixtyFive)
+{
+    for (size_t len = 0; len <= 65; ++len)
+    {
+        SCOPED_TRACE(len);
+
+        // Header name of length `len` (0 fails with -EPROTO; 1..65 succeed).
+        //
+        std::string name(len, 'X');
+        for (size_t i = 0; i < len; ++i)
+        {
+            static constexpr char kTchars[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~";
+            name[i] = kTchars[i % (sizeof(kTchars) - 1)];
+        }
+        Parser nameParser({"HTTP/1.1 200 OK\r\n" + name + ": ok\r\nContent-Length: 0\r\n\r\n"},
+                          256);
+        if (len == 0)
+        {
+            EXPECT_FALSE(nameParser.client->SkipBody());
+            EXPECT_EQ(nameParser.client->Error(), -EPROTO);
+        }
+        else
+        {
+            ASSERT_NE(nameParser.client->GetResponseLine(), nullptr);
+            ASSERT_STREQ(nameParser.client->NextHeaderName(), name.c_str());
+            auto* val = nameParser.client->ReadHeaderValue();
+            ASSERT_NE(val, nullptr);
+            EXPECT_TRUE(val->complete);
+            EXPECT_EQ(std::string_view(static_cast<const char*>(val->data), val->size), "ok");
+            ExpectReusableResponse(nameParser, "");
+        }
+
+        // Header value and reason phrase of length `len` (including obs-text and HTAB).
+        //
+        std::string value(len, 'v');
+        for (size_t i = 0; i < len; ++i)
+        {
+            if (i > 0 && (i % 7 == 0)) value[i] = '\t';
+            else if (i > 0 && (i % 11 == 0)) value[i] = static_cast<char>(0x80 + (i & 0x7f));
+            else value[i] = static_cast<char>('!' + (i % 90));
+        }
+        Parser valParser({"HTTP/1.1 200 " + value + "\r\nX-Field: " + value +
+                          "\r\nContent-Length: 0\r\n\r\n"}, 256);
+        auto* rl = valParser.client->GetResponseLine();
+        ASSERT_NE(rl, nullptr);
+        EXPECT_EQ(rl->status, 200);
+        EXPECT_EQ(rl->reason, value);
+        ASSERT_STREQ(valParser.client->NextHeaderName(), "X-Field");
+        std::string parsedVal;
+        while (auto* part = valParser.client->ReadHeaderValue())
+        {
+            parsedVal.append(static_cast<const char*>(part->data), part->size);
+            if (part->complete) break;
+        }
+        EXPECT_EQ(parsedVal, value);
+        ExpectReusableResponse(valParser, "");
+    }
+}
+
+TEST(HttpClientParser, EveryByteValueAtEveryOffsetInHeaderNameAndValue)
+{
+    namespace detail = coop::http::detail;
+
+    // 1. Response header name: all 256 byte values at every position 0..31.
+    //
+    for (size_t pos = 0; pos < 32; ++pos)
+    {
+        for (unsigned b = 0; b < 256; ++b)
+        {
+            const uint8_t byte = static_cast<uint8_t>(b);
+            std::string field = std::string(pos, 'X') + static_cast<char>(byte) +
+                                std::string(31 - pos, 'Y');
+            const std::string wire =
+                "HTTP/1.1 200 OK\r\n" + field + ": val\r\nContent-Length: 0\r\n\r\n";
+            Parser parser({wire}, 256);
+            if (byte == ':')
+            {
+                if (pos == 0)
+                {
+                    EXPECT_FALSE(parser.client->SkipBody()) << "pos=" << pos << " b=" << b;
+                    EXPECT_EQ(parser.client->Error(), -EPROTO);
+                }
+                else
+                {
+                    const char* got = parser.client->NextHeaderName();
+                    ASSERT_NE(got, nullptr) << "pos=" << pos << " b=" << b;
+                    EXPECT_EQ(std::string_view(got), std::string_view(field).substr(0, pos));
+                    ExpectReusableResponse(parser, "");
+                }
+            }
+            else if (detail::ClientToken(byte))
+            {
+                const char* got = parser.client->NextHeaderName();
+                ASSERT_NE(got, nullptr) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(std::string_view(got), field);
+                ExpectReusableResponse(parser, "");
+            }
+            else
+            {
+                EXPECT_FALSE(parser.client->SkipBody()) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(parser.client->Error(), -EPROTO);
+            }
+        }
+    }
+
+    // 2. Response header value: all 256 byte values at every position 0..31.
+    //
+    for (size_t pos = 0; pos < 32; ++pos)
+    {
+        for (unsigned b = 0; b < 256; ++b)
+        {
+            const uint8_t byte = static_cast<uint8_t>(b);
+            std::string rawVal = std::string(pos, 'v') + static_cast<char>(byte) +
+                                 std::string(31 - pos, 'w');
+            const std::string wire =
+                "HTTP/1.1 200 OK\r\nX-Test: " + rawVal + "\r\nContent-Length: 0\r\n\r\n";
+            Parser parser({wire}, 256);
+            if (detail::ClientValueChar(byte))
+            {
+                ASSERT_STREQ(parser.client->NextHeaderName(), "X-Test");
+                std::string actual;
+                bool complete = false;
+                while (auto* part = parser.client->ReadHeaderValue())
+                {
+                    actual.append(static_cast<const char*>(part->data), part->size);
+                    if (part->complete) { complete = true; break; }
+                }
+                ASSERT_TRUE(complete) << "pos=" << pos << " b=" << b;
+                std::string_view expected(rawVal);
+                while (!expected.empty() && (expected.front() == ' ' || expected.front() == '\t'))
+                    expected.remove_prefix(1);
+                EXPECT_EQ(actual, expected) << "pos=" << pos << " b=" << b;
+                ExpectReusableResponse(parser, "");
+            }
+            else
+            {
+                EXPECT_FALSE(parser.client->SkipBody()) << "pos=" << pos << " b=" << b;
+                EXPECT_EQ(parser.client->Error(), -EPROTO);
+            }
+        }
+    }
+}
+
+TEST(HttpClientParser, FragmentedSimdBoundariesPreserveHeadersObsTextTrailersAndPipeline)
+{
+    std::string obsValue = "obs\t";
+    obsValue.push_back(static_cast<char>(0x80));
+    obsValue.push_back(static_cast<char>(0xc3));
+    obsValue.push_back(static_cast<char>(0xff));
+    obsValue += std::string(42, 'z');
+
+    const std::string name16(16, 'N');
+    const std::string name33(33, 'M');
+    const std::string val16(16, 'a');
+    const std::string val49(49, 'b');
+
+    const std::string resp =
+        "HTTP/1.1 200 Everything Is Fine And Well\r\n" +
+        name16 + ": " + val16 + "\r\n" +
+        name33 + ": " + val49 + "\r\n"
+        "X-Obs: " + obsValue + "\r\n"
+        "CoNnEcTiOn: KeEp-AlIvE\r\n"
+        "TrAnSfEr-EnCoDiNg: ChUnKeD\r\n\r\n"
+        "d\r\nHello, World!\r\n"
+        "0\r\n"
+        "X-Long-Trailer-Name-Crossing-16B: " + std::string(40, 't') + "\r\n\r\n" +
+        kNextResponse;
+
+    for (size_t maxRead : {size_t(1), size_t(7), size_t(15), size_t(16),
+                           size_t(17), size_t(31), size_t(32)})
+    {
+        SCOPED_TRACE(maxRead);
+        Parser parser(ChunkPackets(resp, maxRead), 256);
+        auto* rl = parser.client->GetResponseLine();
+        ASSERT_NE(rl, nullptr);
+        EXPECT_EQ(rl->status, 200);
+        EXPECT_EQ(rl->reason, "Everything Is Fine And Well");
+        auto headers = parser.Headers();
+        ASSERT_EQ(headers.size(), 5);
+        EXPECT_EQ(headers[0], std::make_pair(name16, val16));
+        EXPECT_EQ(headers[1], std::make_pair(name33, val49));
+        EXPECT_EQ(headers[2], std::make_pair(std::string("X-Obs"), obsValue));
+        EXPECT_EQ(headers[3], std::make_pair(std::string("CoNnEcTiOn"), std::string("KeEp-AlIvE")));
+        EXPECT_EQ(headers[4],
+                  std::make_pair(std::string("TrAnSfEr-EnCoDiNg"), std::string("ChUnKeD")));
+        ExpectReusableResponse(parser, "Hello, World!");
+        ASSERT_TRUE(parser.client->Reset());
+        ExpectReusableResponse(parser, "ok");
+    }
+}
+
 } // namespace

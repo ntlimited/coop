@@ -464,6 +464,16 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
         return m_yielded.Size();
     }
 
+    // True when at least one other context or continuation is queued to run on this cooperator.
+    // O(1) list-sentinel check, unlike YieldedCount() which walks the list. Consulted by
+    // io::Handle::DeferSubmit() so an ordinary ring operation only trades its inline completion
+    // check for batch-boundary submission when runnable peers exist to form a batch.
+    //
+    bool HasRunnablePeers() const
+    {
+        return !m_yielded.IsEmpty() || !m_pendingContinuations.IsEmpty();
+    }
+
     size_t BlockedCount() const
     {
         return m_blocked.Size();

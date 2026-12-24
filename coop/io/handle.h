@@ -126,6 +126,14 @@ struct Handle : EmbeddedListHookups<Handle>
 
     bool TimedOut() const { return m_timedOut; }
 
+    // Mark this submission as the io_uring fallback of a speculative nonblocking syscall that
+    // just returned EAGAIN/EWOULDBLOCK. Wait()/WaitKill() then skip their eager inline-completion
+    // Poll() and let the SQE accumulate for the scheduler's batch-boundary Poll(), avoiding a
+    // guaranteed-empty per-op io_uring_submit(). Reset on Submit()/SubmitWithTimeout() and when
+    // consumed by Wait()/WaitKill().
+    //
+    void MarkFastPathArmed() { m_fastPathArmed = true; }
+
     void Submit(struct io_uring_sqe*);
 
     // Multi-CQE submission for operations that complete in a fixed number of CQEs
@@ -184,8 +192,9 @@ private:
     void Finalize(int cqeResult, uintptr_t cqeUserData);
 
     // Whether Wait()/WaitKill() should skip the eager submit and let the SQE accumulate for the
-    // scheduler's batch-boundary Poll(). Gated purely on in-flight depth (PendingOps > threshold):
-    // a fan-out server batches; a serial flow eager-submits for latency. See handle.cpp.
+    // scheduler's batch-boundary Poll(). True when MarkFastPathArmed() recorded a prior nonblocking
+    // EAGAIN, or when both in-flight ring depth exceeds the batching threshold and runnable peers
+    // exist on the cooperator to contribute to the batch. See handle.cpp.
     //
     bool DeferSubmit() const;
 
@@ -198,6 +207,7 @@ private:
     int     m_pendingCqes;
     bool    m_expectNotif{false};
     bool    m_timedOut;
+    bool    m_fastPathArmed{false};
     SyncCqeFn m_syncCqe{nullptr};
     void* m_syncCqeArg{nullptr};
 

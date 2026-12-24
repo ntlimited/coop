@@ -7,6 +7,7 @@
 #include <csignal>
 #include <pthread.h>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <iterator>
 #include <memory>
@@ -1864,4 +1865,356 @@ TEST(IoTest, SendfileAllKillStopsAfterCanceledPrefixAndOnResume)
 TEST(IoTest, SendfileAllKillStopsAfterDeadlinePrefixAndOnResume)
 {
     CheckSendfileCanceledPrefix(true);
+}
+
+// -------------------------------------------------------------------------------------
+// Deferred submission gating: idle parked handles & post-EAGAIN fastpath batching
+// -------------------------------------------------------------------------------------
+
+namespace
+{
+
+struct ParkedIdleSet
+{
+    static constexpr size_t kCount = 20;
+
+    std::array<SocketPair, kCount> pairs{};
+    std::deque<coop::io::Descriptor> readers{};
+    std::array<coop::Coordinator, kCount> coords{};
+    std::array<char, kCount> bufs{};
+    std::array<std::optional<coop::io::Handle>, kCount> handles{};
+
+    void Arm(coop::Context* ctx, coop::io::Uring* ring)
+    {
+        for (size_t i = 0; i < kCount; ++i)
+        {
+            readers.emplace_back(coop::io::borrowed, pairs[i].fds[0], ring);
+            handles[i].emplace(ctx, readers.back(), &coords[i]);
+            ASSERT_TRUE(coop::io::Recv(*handles[i], &bufs[i], 1));
+        }
+        ring->Poll();
+    }
+};
+
+} // end anonymous namespace
+
+// A single active flow sharing its ring with >16 parked idle receives must keep taking Wait()'s
+// inline Poll() fast path rather than deferring into an empty scheduler loop and paying two
+// context switches per operation.
+//
+TEST(IoTest, LoneActiveFlowStaysInlineWithIdleParkedHandles)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        auto* ring = coop::GetUring();
+        ParkedIdleSet idle;
+        idle.Arm(ctx, ring);
+
+        // Let the submission drainer park on its eventfd read so no runnable peers remain.
+        //
+        ctx->Yield(true);
+        ASSERT_FALSE(ctx->GetCooperator()->HasRunnablePeers());
+        ASSERT_GT(ring->PendingOps(), 16);
+
+        SocketPair active;
+        coop::io::Descriptor reader(coop::io::borrowed, active.fds[0], ring);
+        coop::io::Descriptor writer(coop::io::borrowed, active.fds[1], ring);
+
+        char const payload[] = "inline-under-idle-load";
+        char buf[sizeof(payload)]{};
+
+        uint64_t const loopsBefore = ctx->GetCooperator()->Loops();
+        for (int i = 0; i < 16; ++i)
+        {
+            ASSERT_EQ(coop::io::Send(writer, payload, sizeof(payload)),
+                      static_cast<int>(sizeof(payload)));
+            ASSERT_EQ(coop::io::Recv(reader, buf, sizeof(buf)),
+                      static_cast<int>(sizeof(payload)));
+            ASSERT_EQ(std::memcmp(buf, payload, sizeof(payload)), 0);
+
+            std::memset(buf, 0, sizeof(buf));
+            ASSERT_EQ(coop::io::SendKill(writer, payload, sizeof(payload)),
+                      static_cast<int>(sizeof(payload)));
+            ASSERT_EQ(coop::io::RecvKill(reader, buf, sizeof(buf)),
+                      static_cast<int>(sizeof(payload)));
+            ASSERT_EQ(std::memcmp(buf, payload, sizeof(payload)), 0);
+
+            std::memset(buf, 0, sizeof(buf));
+            ASSERT_EQ(coop::io::SendFastpath(writer, payload, sizeof(payload)),
+                      static_cast<int>(sizeof(payload)));
+            ASSERT_EQ(coop::io::RecvFastpath(reader, buf, sizeof(buf)),
+                      static_cast<int>(sizeof(payload)));
+            ASSERT_EQ(std::memcmp(buf, payload, sizeof(payload)), 0);
+        }
+        EXPECT_EQ(ctx->GetCooperator()->Loops(), loopsBefore);
+    });
+}
+
+// Multi-context fan-out with >16 parked idle handles exercises both plain Send/Recv and
+// SendFastpath/RecvFastpath post-EAGAIN ring fallback across concurrent peer waves.
+//
+TEST(IoTest, MultiContextFanOutWithIdleParkedHandles)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        auto* ring = coop::GetUring();
+        ParkedIdleSet idle;
+        idle.Arm(ctx, ring);
+        ASSERT_GT(ring->PendingOps(), 16);
+
+        static constexpr int kPairs = 4;
+        static constexpr int kRounds = 12;
+
+        std::array<SocketPair, kPairs> pairs{};
+        int completedPairs = 0;
+
+        for (int i = 0; i < kPairs; ++i)
+        {
+            bool const useFastpath = (i % 2) == 1;
+            int const serverFd = pairs[i].fds[1];
+            int const clientFd = pairs[i].fds[0];
+
+            ASSERT_TRUE(ctx->GetCooperator()->Spawn([serverFd, useFastpath](coop::Context*)
+            {
+                coop::io::Descriptor server(coop::io::borrowed, serverFd);
+                char buf[32]{};
+                for (int r = 0; r < kRounds; ++r)
+                {
+                    int n = useFastpath
+                        ? coop::io::RecvFastpath(server, buf, sizeof(buf))
+                        : coop::io::Recv(server, buf, sizeof(buf));
+                    ASSERT_GT(n, 0);
+                    int s = useFastpath
+                        ? coop::io::SendFastpath(server, buf, static_cast<size_t>(n))
+                        : coop::io::Send(server, buf, static_cast<size_t>(n));
+                    ASSERT_EQ(s, n);
+                }
+            }));
+
+            ASSERT_TRUE(ctx->GetCooperator()->Spawn(
+                [clientFd, i, useFastpath, &completedPairs](coop::Context*)
+                {
+                    coop::io::Descriptor client(coop::io::borrowed, clientFd);
+                    char msg[16]{};
+                    char reply[16]{};
+                    for (int r = 0; r < kRounds; ++r)
+                    {
+                        msg[0] = static_cast<char>('A' + i);
+                        msg[1] = static_cast<char>('0' + (r % 10));
+                        int s = useFastpath
+                            ? coop::io::SendFastpath(client, msg, sizeof(msg))
+                            : coop::io::Send(client, msg, sizeof(msg));
+                        ASSERT_EQ(s, static_cast<int>(sizeof(msg)));
+                        int n = useFastpath
+                            ? coop::io::RecvFastpath(client, reply, sizeof(reply))
+                            : coop::io::Recv(client, reply, sizeof(reply));
+                        ASSERT_EQ(n, static_cast<int>(sizeof(reply)));
+                        ASSERT_EQ(std::memcmp(msg, reply, sizeof(msg)), 0);
+                    }
+                    ++completedPairs;
+                }));
+        }
+
+        while (completedPairs < kPairs)
+        {
+            ctx->Yield(true);
+        }
+        EXPECT_EQ(completedPairs, kPairs);
+    });
+}
+
+// Even when PendingOps <= 8, RecvFastpath/SendFastpath after EAGAIN marks its Handle so the SQE
+// stays unsubmitted across the switch to the next runnable peer and flushes in the batch-boundary
+// Poll(). Reusing a Handle for an ordinary op clears m_fastPathArmed on Submit().
+//
+TEST(IoTest, FastpathPostEagainDefersToBatchBoundaryAndResetsOnHandleReuse)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        auto* ring = coop::GetUring();
+        ctx->Yield(true);
+        ASSERT_LE(ring->PendingOps(), 8);
+
+        SocketPair recvPair;
+        bool observerRan = false;
+        bool pendingObserved = false;
+        int recvResult = -1;
+        bool receiverDone = false;
+
+        // Spawn two peers and yield: receiver runs first in the batch, hits EAGAIN on
+        // RecvFastpath, and blocks; observer runs next in the same resume batch before the
+        // batch-boundary Poll() flushes SQEs.
+        //
+        ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context*)
+        {
+            coop::io::Descriptor reader(coop::io::borrowed, recvPair.fds[0], ring);
+            char byte = 0;
+            recvResult = coop::io::RecvFastpath(reader, &byte, 1);
+            EXPECT_EQ(byte, 'z');
+            receiverDone = true;
+        }));
+
+        ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context*)
+        {
+            observerRan = true;
+            pendingObserved = ring->HasPendingSubmissions();
+        }));
+
+        // Note: Spawn enters the child immediately via EnterContext, leaving the spawner on
+        // m_yielded, so receiver already ran and blocked while ctx was runnable; ring->Poll() has
+        // not run yet if we inspect or let observer inspect before batch boundary. Unblock the
+        // receiver and verify completion.
+        //
+        while (!observerRan)
+        {
+            ctx->Yield(true);
+        }
+        EXPECT_TRUE(pendingObserved);
+
+        ASSERT_EQ(::send(recvPair.fds[1], "z", 1, MSG_NOSIGNAL), 1);
+        while (!receiverDone)
+        {
+            ctx->Yield(true);
+        }
+        EXPECT_EQ(recvResult, 1);
+
+        // Verify Handle reuse: MarkFastPathArmed() is cleared on the next Submit() so a reused
+        // Handle with no runnable peers takes the inline Poll() completion path without switching.
+        //
+        ctx->Yield(true);
+        ASSERT_FALSE(ctx->GetCooperator()->HasRunnablePeers());
+        SocketPair reusePair;
+        coop::io::Descriptor writer(coop::io::borrowed, reusePair.fds[0], ring);
+        coop::Coordinator coord;
+        coop::io::Handle handle(ctx, writer, &coord);
+
+        ASSERT_TRUE(coop::io::Send(handle, "a", 1));
+        handle.MarkFastPathArmed();
+        ASSERT_EQ(handle.Wait(), 1);
+
+        uint64_t const loopsBefore = ctx->GetCooperator()->Loops();
+        ASSERT_TRUE(coop::io::Send(handle, "b", 1));
+        ASSERT_EQ(handle.Wait(), 1);
+        EXPECT_EQ(ctx->GetCooperator()->Loops(), loopsBefore);
+
+        char drained[2]{};
+        ASSERT_EQ(::recv(reusePair.fds[1], drained, 2, MSG_DONTWAIT), 2);
+        EXPECT_EQ(drained[0], 'a');
+        EXPECT_EQ(drained[1], 'b');
+    });
+}
+
+// Kill cancellation on blocked RecvKill, RecvFastpathKill (untimed + timed), and SendFastpathKill
+// with >16 parked idle handles drains every CQE and restores PendingOps cleanly.
+//
+TEST(IoTest, WaitKillCancelsFastpathAndBlockingOpsWithIdleParkedHandles)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        auto* ring = coop::GetUring();
+        ParkedIdleSet idle;
+        idle.Arm(ctx, ring);
+        ctx->Yield(true);
+        int const baselinePending = ring->PendingOps();
+        ASSERT_GT(baselinePending, 16);
+
+        // 1. RecvFastpathKill on empty socket cancels cleanly.
+        //
+        {
+            SocketPair sp;
+            coop::Coordinator ready;
+            ready.TryAcquire(ctx);
+            coop::Context::Handle childHandle;
+            int result = 0;
+            bool done = false;
+
+            ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* child)
+            {
+                coop::io::Descriptor reader(coop::io::borrowed, sp.fds[0], ring);
+                char buf[16]{};
+                ready.Release(child, false);
+                result = coop::io::RecvFastpathKill(reader, buf, sizeof(buf));
+                done = true;
+            }, &childHandle));
+
+            ready.Acquire(ctx);
+            ready.Release(ctx, false);
+            childHandle.Kill();
+            while (!done)
+            {
+                ctx->Yield(true);
+            }
+            EXPECT_EQ(result, -ECANCELED);
+            EXPECT_EQ(ring->PendingOps(), baselinePending);
+        }
+
+        // 2. Timed RecvFastpathKill cancels and drains both primary and linked-timeout CQEs.
+        //
+        {
+            SocketPair sp;
+            coop::Coordinator ready;
+            ready.TryAcquire(ctx);
+            coop::Context::Handle childHandle;
+            int result = 0;
+            bool done = false;
+
+            ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* child)
+            {
+                coop::io::Descriptor reader(coop::io::borrowed, sp.fds[0], ring);
+                char buf[16]{};
+                ready.Release(child, false);
+                result = coop::io::RecvFastpathKill(
+                    reader, buf, sizeof(buf), 0, std::chrono::seconds(30));
+                done = true;
+            }, &childHandle));
+
+            ready.Acquire(ctx);
+            ready.Release(ctx, false);
+            childHandle.Kill();
+            while (!done)
+            {
+                ctx->Yield(true);
+            }
+            EXPECT_EQ(result, -ECANCELED);
+            EXPECT_EQ(ring->PendingOps(), baselinePending);
+        }
+
+        // 3. SendFastpathKill on a saturated socket buffer hits EAGAIN and cancels cleanly.
+        //
+        {
+            SocketPair sp;
+            char fill[4096]{};
+            ssize_t n = 0;
+            do
+            {
+                n = ::send(sp.fds[0], fill, sizeof(fill), MSG_DONTWAIT | MSG_NOSIGNAL);
+            } while (n > 0);
+            ASSERT_EQ(n, -1);
+            ASSERT_TRUE(errno == EAGAIN || errno == EWOULDBLOCK);
+
+            coop::Coordinator ready;
+            ready.TryAcquire(ctx);
+            coop::Context::Handle childHandle;
+            int result = 0;
+            bool done = false;
+
+            ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* child)
+            {
+                coop::io::Descriptor writer(coop::io::borrowed, sp.fds[0], ring);
+                ready.Release(child, false);
+                result = coop::io::SendFastpathKill(writer, fill, sizeof(fill));
+                done = true;
+            }, &childHandle));
+
+            ready.Acquire(ctx);
+            ready.Release(ctx, false);
+            childHandle.Kill();
+            while (!done)
+            {
+                ctx->Yield(true);
+            }
+            EXPECT_EQ(result, -ECANCELED);
+            EXPECT_EQ(ring->PendingOps(), baselinePending);
+        }
+    });
 }

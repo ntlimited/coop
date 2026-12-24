@@ -36,6 +36,7 @@ Handle::Handle(
 , m_result(0)
 , m_pendingCqes(0)
 , m_timedOut(false)
+, m_fastPathArmed(false)
 {
 }
 
@@ -50,6 +51,7 @@ Handle::Handle(
 , m_result(0)
 , m_pendingCqes(0)
 , m_timedOut(false)
+, m_fastPathArmed(false)
 {
 }
 
@@ -75,6 +77,7 @@ void Handle::Submit(struct io_uring_sqe* sqe, int pendingCqes)
     COOP_PERF_INC(m_context->GetCooperator()->GetPerfCounters(), perf::Counter::IoSubmit);
     ++m_context->m_statistics.ioSubmits;
     m_timedOut = false;
+    m_fastPathArmed = false;
     m_pendingCqes = pendingCqes;
     m_expectNotif = pendingCqes > 1;
     m_ring->m_pendingOps++;
@@ -108,6 +111,7 @@ void Handle::SubmitLinked(struct io_uring_sqe* sqe)
     SPDLOG_TRACE("handle submit_linked ctx={}", m_context->GetName());
 
     m_timedOut = false;
+    m_fastPathArmed = false;
     m_pendingCqes = 2;
     m_ring->m_pendingOps++;
     m_coord->TryAcquire(m_context);
@@ -169,30 +173,45 @@ void Handle::Cancel()
 // DECLARED-PRIOR(io-defer-min-pending-ops,
 // owner=declared-prior-gate,
 // expires=first-independent-multi-architecture-io-batching-calibration):
-// Minimum in-flight io_uring operations before a fast-path-armed op defers its submit. Below this
-// the flow is effectively serial and benefits from a prompt eager submit; above it there is enough
-// concurrency that folding the submit into the batch-boundary Poll() amortizes the io_uring_enter().
-// The threshold is fixed without knowledge of this system's measured workload behaviour. It changes
-// batching timing only -- when a submit reaches the kernel -- never whether an fsync runs.
+// Minimum in-flight io_uring operations before an ordinary blocking op defers its submit across
+// runnable peers. Below this the flow is effectively serial and benefits from a prompt eager
+// submit; above it, when runnable peers exist on the cooperator, folding the submit into the
+// batch-boundary Poll() amortizes the io_uring_enter(). The threshold is fixed without knowledge
+// of this system's measured workload behaviour. It changes batching timing only -- when a submit
+// reaches the kernel -- never whether an fsync runs.
 //
 static constexpr int kDeferMinPendingOps = 8;
 
 bool Handle::DeferSubmit() const
 {
-    // Defer the eager submit when enough IO is in flight that the deferred io_uring_enter() has a
-    // batch to amortize into. Gated purely on in-flight depth -- the threshold is what decides it:
+    // Two distinct cases benefit from skipping Wait()'s eager Poll() and letting the SQE flush at
+    // the scheduler's batch-boundary Poll():
     //
-    // A serial flow keeps only a handful of ops in flight (its own pending recv, the partner's,
-    // the cross-thread submission drainer) and gains nothing from waiting for the batch boundary
-    // — it instead pays an extra scheduler traversal of latency before its sole SQE reaches the
-    // kernel, so it eager-submits to catch an inline completion. A concurrent server keeps many ops
-    // in flight, so deferring folds the submit into the loop's batch-boundary Poll() / WaitAndPoll
-    // submit_and_wait, flushing a real batch in one enter. On a fan-out echo server this batching is
-    // a large win (recvs and sends ride one enter instead of one each), provided the ops actually go
-    // through io_uring -- which is why it pairs with the io_uring-default Recv/Send (the nonblocking
-    // fastpath does its own inline syscall and never reaches here).
+    //   1. Fast-path-armed ops (m_fastPathArmed): a nonblocking direct syscall just returned
+    //      EAGAIN/EWOULDBLOCK, so an immediate io_uring_submit() has no inline completion to
+    //      harvest. Deferring lets every active connection that hits EAGAIN in the same resume
+    //      wave (including low-concurrency waves with PendingOps <= kDeferMinPendingOps) batch
+    //      into one io_uring_enter() at the batch boundary, and lets ReapOnly() wake any peer
+    //      whose CQE arrived meanwhile before the ring enters the kernel.
     //
-    return m_ring->PendingOps() > kDeferMinPendingOps;
+    //   2. High-concurrency ordinary ring ops: io::Recv/Send/Read/Statx submit straight to
+    //      io_uring without a prior nonblocking probe, so an eager Poll() often catches an inline
+    //      completion and avoids two context switches. Deferring trades that inline check for
+    //      cross-context SQE batching, which only amortizes io_uring_enter() when enough ops are
+    //      in flight (PendingOps > kDeferMinPendingOps) AND runnable peers exist on this
+    //      cooperator (HasRunnablePeers()) to contribute more SQEs before the batch boundary.
+    //      Parked background operations (the submission drainer, multishot accept, idle keep-alive
+    //      receives) contribute to PendingOps without providing runnable peers to batch with;
+    //      requiring HasRunnablePeers() keeps a lone active flow on the zero-switch inline path
+    //      and lets the tail context of a runnable wave flush the accumulated batch inline.
+    //
+    if (m_fastPathArmed)
+    {
+        return true;
+    }
+
+    return m_ring->PendingOps() > kDeferMinPendingOps &&
+           m_context->GetCooperator()->HasRunnablePeers();
 }
 
 int Handle::Wait()
@@ -208,13 +227,13 @@ int Handle::Wait()
     // the yielded list. This is safe — cooperative scheduling means no context switch occurs
     // until we explicitly block or yield.
     //
-    // Fast-path-armed ops can skip the eager submit (see MarkFastPathArmed): a MSG_DONTWAIT
-    // syscall already returned EAGAIN, so there is no inline completion to catch and the eager
-    // submit would only cost a per-op io_uring_enter(). The SQE then accumulates and flushes with
-    // the rest of the resume batch at the scheduler's batch-boundary Poll(). DeferSubmit() gates
-    // this on in-flight concurrency so a lone flow keeps its prompt eager submit.
+    // DeferSubmit() skips this eager Poll() when a prior nonblocking syscall already returned
+    // EAGAIN (MarkFastPathArmed) or when runnable peer contexts exist under high in-flight
+    // concurrency so SQEs accumulate into the scheduler's batch-boundary Poll().
     //
-    if (!DeferSubmit())
+    bool const defer = DeferSubmit();
+    m_fastPathArmed = false;
+    if (!defer)
     {
         m_ring->Poll();
         if (m_pendingCqes == 0)
@@ -233,11 +252,13 @@ int Handle::Wait()
 
 int Handle::WaitKill()
 {
-    // Same fast path as Wait(): submit pending SQEs and consume any CQEs that are already ready.
-    // A fast-path-armed op with a resume batch to amortize into defers the eager submit to the
-    // batch boundary (see MarkFastPathArmed / DeferSubmit).
+    // Same fast path as Wait(): submit pending SQEs and consume any CQEs that are already ready,
+    // unless DeferSubmit() folds submission into the scheduler's batch-boundary Poll() (see
+    // MarkFastPathArmed / DeferSubmit).
     //
-    if (!DeferSubmit())
+    bool const defer = DeferSubmit();
+    m_fastPathArmed = false;
+    if (!defer)
     {
         m_ring->Poll();
         if (m_pendingCqes == 0)

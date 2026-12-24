@@ -107,6 +107,20 @@ class Deque
         return true;
     }
 
+    // Fast fence-free emptiness check so shard scans do not execute Steal's seq_cst barrier on
+    // idle victims. Acquire on bottom pairs with PushBottom's release fence and orders the
+    // subsequent top load on weak memory models so a drained deque cannot combine an older bottom
+    // with a newer top. On the owner thread bottom is exact and top only grows, so false proves
+    // the deque is empty; on a thief thread a concurrent push not yet visible here is picked up on
+    // a subsequent scan.
+    //
+    bool MayHaveWork() const
+    {
+        const int64_t b = m_bottom.load(std::memory_order_acquire);
+        const int64_t t = m_top.load(std::memory_order_relaxed);
+        return b > t;
+    }
+
     // Owner's approximate view of the size. Exact when no steal is in flight; for idle/steal
     // heuristics only, never for correctness.
     //

@@ -547,3 +547,471 @@ TEST(GridTest, ReshedWorkDoesNotOvertakeQueuedWork)
         }));
     }
 }
+
+namespace
+{
+
+// Move-only capture tracker verifying exact destructor execution and zero live leaks across local
+// and cross-cooperator Erg retirement.
+//
+struct TrackedCapture
+{
+    std::atomic<int>* live      = nullptr;
+    std::atomic<int>* destroyed = nullptr;
+    bool              active    = false;
+
+    TrackedCapture(std::atomic<int>* l, std::atomic<int>* d)
+        : live(l), destroyed(d), active(true)
+    {
+        live->fetch_add(1, std::memory_order_relaxed);
+    }
+
+    TrackedCapture(const TrackedCapture&) = delete;
+    TrackedCapture& operator=(const TrackedCapture&) = delete;
+
+    TrackedCapture(TrackedCapture&& other) noexcept
+        : live(other.live), destroyed(other.destroyed), active(other.active)
+    {
+        other.active = false;
+    }
+
+    TrackedCapture& operator=(TrackedCapture&&) = delete;
+
+    ~TrackedCapture()
+    {
+        if (active)
+        {
+            destroyed->fetch_add(1, std::memory_order_relaxed);
+            live->fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+};
+
+template<size_t PadBytes>
+struct PaddedTask
+{
+    TrackedCapture cap;
+    std::atomic<int>* runs;
+    uint8_t pad[PadBytes]{};
+
+    void operator()()
+    {
+        runs->fetch_add(1, std::memory_order_relaxed);
+    }
+};
+
+} // namespace
+
+// Pooled MakeErg must invoke non-trivial capture destructors exactly once across both owner-local
+// recycling and cross-cooperator stolen retirement, covering all four ErgPool size classes.
+//
+TEST(GridTest, PooledErgDestructorsLocalAndStolen)
+{
+    work::Grid grid;
+    grid.Init(4);
+
+    std::vector<std::unique_ptr<Cooperator>> coops(4);
+    std::vector<std::unique_ptr<Thread>> threads(4);
+    for (int m = 0; m < 4; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < 4; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    // Verify tag assignment, local FreeLocal reuse, and cross-cooperator FreeRemote adoption.
+    //
+    std::atomic<int> live{0};
+    std::atomic<int> destroyed{0};
+    std::atomic<int> runs{0};
+    work::Erg* firstSlot = nullptr;
+    work::Erg* remoteErg = nullptr;
+
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context*)
+    {
+        work::Erg* e0 = work::MakeErg(PaddedTask<8>{TrackedCapture(&live, &destroyed), &runs});
+        EXPECT_TRUE(e0->m_poolTag.IsPooled());
+        EXPECT_EQ(e0->m_poolTag.ClassIndex(), 0u);
+        firstSlot = e0;
+        work::RunErg(e0);
+
+        work::Erg* e0Reused = work::MakeErg(PaddedTask<8>{TrackedCapture(&live, &destroyed), &runs});
+        EXPECT_EQ(e0Reused, firstSlot) << "owner-local FreeLocal must recycle the slot LIFO";
+        work::RunErg(e0Reused);
+
+        // Drain the local free slot so the next allocation after a remote free adopts m_remoteFree.
+        //
+        remoteErg = work::MakeErg(PaddedTask<8>{TrackedCapture(&live, &destroyed), &runs});
+        EXPECT_EQ(remoteErg, firstSlot);
+    }));
+
+    // Retire remoteErg on cooperator 1 (cross-cooperator FreeRemote), then re-allocate on
+    // cooperator 0 and confirm the returned block is adopted back into shard 0's pool.
+    //
+    ASSERT_TRUE(coops[1]->SubmitSync([&](Context*)
+    {
+        work::RunErg(remoteErg);
+    }));
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context*)
+    {
+        work::Erg* adopted = work::MakeErg(PaddedTask<8>{TrackedCapture(&live, &destroyed), &runs});
+        EXPECT_EQ(adopted, firstSlot) << "owner Allocate must adopt remotely freed slots";
+        work::RunErg(adopted);
+    }));
+
+    EXPECT_EQ(runs.load(), 4);
+    EXPECT_EQ(destroyed.load(), 4);
+    EXPECT_EQ(live.load(), 0);
+
+    // Clustered multi-class burst stolen across all 4 cooperators.
+    //
+    constexpr int kPerClass = 300;
+    constexpr int kTotal = kPerClass * 4;
+    live.store(0);
+    destroyed.store(0);
+    runs.store(0);
+    std::atomic<int> stolenCount{0};
+
+    coops[0]->Submit([&](Context*)
+    {
+        Cooperator* origin = GetCooperator();
+        for (int i = 0; i < kPerClass; ++i)
+        {
+            Shed([&stolenCount, &runs, origin, cap = TrackedCapture(&live, &destroyed)]
+            {
+                (void)cap;
+                BusyFor(2000);
+                if (GetCooperator() != origin)
+                    stolenCount.fetch_add(1, std::memory_order_relaxed);
+                runs.fetch_add(1, std::memory_order_acq_rel);
+            });
+            Shed(PaddedTask<64>{TrackedCapture(&live, &destroyed), &runs});
+            Shed(PaddedTask<160>{TrackedCapture(&live, &destroyed), &runs});
+            Shed(PaddedTask<320>{TrackedCapture(&live, &destroyed), &runs});
+        }
+    });
+
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (runs.load(std::memory_order_acquire) < kTotal && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    while (live.load(std::memory_order_acquire) > 0 && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    for (int m = 0; m < 4; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+
+    EXPECT_EQ(runs.load(), kTotal);
+    EXPECT_EQ(destroyed.load(), kTotal);
+    EXPECT_EQ(live.load(), 0);
+    EXPECT_GT(stolenCount.load(), 0) << "peers must steal and retire pooled Ergs cross-thread";
+}
+
+// Closures exceeding ErgPool::kMaxSize (> 512B) or requiring extended alignment (alignas(64)) must
+// bypass the size-only pool transparently, preserve alignment, and destroy captures once.
+//
+TEST(GridTest, LargeAndOverAlignedClosuresBypassPoolCleanly)
+{
+    struct LargeClosure
+    {
+        TrackedCapture cap;
+        std::atomic<int>* runs;
+        uint64_t payload[80];
+
+        void operator()()
+        {
+            uint64_t sum = 0;
+            for (int i = 0; i < 80; ++i) sum += payload[i];
+            EXPECT_EQ(sum, 80u * 7u);
+            runs->fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+
+    struct alignas(64) OverAlignedClosure
+    {
+        TrackedCapture cap;
+        std::atomic<int>* runs;
+        uint64_t magic = 0xCAFEBABE12345678ULL;
+
+        void operator()()
+        {
+            EXPECT_EQ(reinterpret_cast<uintptr_t>(this) % 64u, 0u)
+                << "over-aligned closure must preserve 64-byte alignment";
+            EXPECT_EQ(magic, 0xCAFEBABE12345678ULL);
+            runs->fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+    static_assert(sizeof(work::ErgImpl<OverAlignedClosure>) <= work::detail::ErgPool::kMaxSize,
+        "OverAlignedClosure should fit in size bounds so alignment alone triggers unpooled new");
+
+    work::Grid grid;
+    grid.Init(3);
+    std::vector<std::unique_ptr<Cooperator>> coops(3);
+    std::vector<std::unique_ptr<Thread>> threads(3);
+    for (int m = 0; m < 3; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < 3; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    std::atomic<int> live{0};
+    std::atomic<int> destroyed{0};
+    std::atomic<int> runs{0};
+    constexpr int kPairs = 120;
+
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context*)
+    {
+        LargeClosure large{TrackedCapture(&live, &destroyed), &runs, {}};
+        for (int i = 0; i < 80; ++i) large.payload[i] = 7;
+        work::Erg* eLarge = work::MakeErg(std::move(large));
+        EXPECT_FALSE(eLarge->m_poolTag.IsPooled());
+        work::RunErg(eLarge);
+
+        work::Erg* eAligned = work::MakeErg(
+            OverAlignedClosure{TrackedCapture(&live, &destroyed), &runs});
+        EXPECT_FALSE(eAligned->m_poolTag.IsPooled());
+        work::RunErg(eAligned);
+    }));
+    EXPECT_EQ(runs.load(), 2);
+    EXPECT_EQ(destroyed.load(), 2);
+    EXPECT_EQ(live.load(), 0);
+
+    runs.store(0);
+    destroyed.store(0);
+    coops[0]->Submit([&](Context*)
+    {
+        for (int i = 0; i < kPairs; ++i)
+        {
+            LargeClosure large{TrackedCapture(&live, &destroyed), &runs, {}};
+            for (int j = 0; j < 80; ++j) large.payload[j] = 7;
+            Shed(std::move(large));
+            Shed(OverAlignedClosure{TrackedCapture(&live, &destroyed), &runs});
+        }
+    });
+
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (runs.load(std::memory_order_acquire) < kPairs * 2 && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    while (live.load(std::memory_order_acquire) > 0 && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    for (int m = 0; m < 3; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+
+    EXPECT_EQ(runs.load(), kPairs * 2);
+    EXPECT_EQ(destroyed.load(), kPairs * 2);
+    EXPECT_EQ(live.load(), 0);
+}
+
+// High-volume bursts exceeding both ErgPool's per-class retention cap (4096) and the shard deque
+// capacity (8192) must trim excess blocks cleanly without leaking captures or pooled slabs.
+//
+TEST(GridTest, HighVolumePooledBurstCapsAndDrainsWithoutLeaks)
+{
+    constexpr int M = 4;
+    constexpr int kTotal = 16000;
+
+    work::Grid grid;
+    grid.Init(M);
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    std::atomic<int> live{0};
+    std::atomic<int> destroyed{0};
+    std::atomic<int> runs{0};
+
+    // Two waves of 8000 tasks from shard 0: exercises remote free batch adoption above kCaps[0],
+    // local cap overflow, and ~ErgPool cleanup on teardown.
+    //
+    for (int wave = 0; wave < 2; ++wave)
+    {
+        const int target = (wave + 1) * (kTotal / 2);
+        coops[0]->Submit([&](Context*)
+        {
+            for (int i = 0; i < kTotal / 2; ++i)
+            {
+                Shed([&runs, cap = TrackedCapture(&live, &destroyed)]
+                {
+                    (void)cap;
+                    runs.fetch_add(1, std::memory_order_acq_rel);
+                });
+            }
+        });
+        const auto deadline = Clock::now() + std::chrono::seconds(5);
+        while (runs.load(std::memory_order_acquire) < target && Clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    }
+
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (live.load(std::memory_order_acquire) > 0 && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+
+    EXPECT_EQ(runs.load(), kTotal);
+    EXPECT_EQ(destroyed.load(), kTotal);
+    EXPECT_EQ(live.load(), 0);
+}
+
+// Verify two-tier NUMA victim partitioning and randomized starting offsets: same-socket peers must
+// drain before cross-socket peers, degenerate topologies collapse to a single tier, and multi-shard
+// Grid stealing distributes load fairly with zero lost tasks.
+//
+TEST(GridTest, NumaTieredAndRandomizedStealingFairness)
+{
+    // 1. Two-socket topology: shards 0..2 on node 0, shards 3..5 on node 1.
+    //
+    {
+        const int nodes[6] = {0, 0, 0, 1, 1, 1};
+        int peers[5] = {};
+        const int localCount = work::detail::BuildStealTiers(0, nodes, 6, peers);
+        ASSERT_EQ(localCount, 2);
+        EXPECT_EQ(peers[0], 1);
+        EXPECT_EQ(peers[1], 2);
+        EXPECT_EQ(peers[2], 3);
+        EXPECT_EQ(peers[3], 4);
+        EXPECT_EQ(peers[4], 5);
+
+        work::detail::Shards<int*> shards;
+        shards.Init(6);
+        int localA = 10, localB = 20, remoteC = 30;
+        ASSERT_TRUE(shards.Shed(1, &localA));
+        ASSERT_TRUE(shards.Shed(2, &localB));
+        ASSERT_TRUE(shards.Shed(4, &remoteC));
+
+        // Varying `start` selects different first victims within the local tier, while keeping
+        // remote-tier items untouched until the local tier is empty.
+        //
+        int* first = shards.StealPeers(peers, localCount, /*start=*/1);
+        ASSERT_EQ(first, &localB);
+        int* second = shards.StealPeers(peers, localCount, /*start=*/0);
+        ASSERT_EQ(second, &localA);
+        EXPECT_EQ(shards.StealPeers(peers, localCount, /*start=*/0), nullptr);
+
+        int* third = shards.StealPeers(peers + localCount, 5 - localCount, /*start=*/1);
+        ASSERT_EQ(third, &remoteC);
+    }
+
+    // 2. Degenerate topologies collapse to a single tier (localCount == n - 1).
+    //
+    {
+        const int sameSocket[4] = {0, 0, 0, 0};
+        const int unknownSelf[4] = {-1, 0, 1, 1};
+        const int loneSelf[4] = {2, 0, 0, 1};
+        int peers[3] = {};
+        EXPECT_EQ(work::detail::BuildStealTiers(1, sameSocket, 4, peers), 3);
+        EXPECT_EQ(work::detail::BuildStealTiers(0, unknownSelf, 4, peers), 3);
+        EXPECT_EQ(work::detail::BuildStealTiers(0, loneSelf, 4, peers), 3);
+    }
+
+    // 3. Multi-cooperator Grid with two concurrent burst producers and four stealers: every task
+    //    must execute once and work must spread across the grid without convoy starvation.
+    //
+    constexpr int M = 6;
+    constexpr int kPerProducer = 400;
+    constexpr int kTotal = kPerProducer * 2;
+
+    work::Grid grid;
+    grid.Init(M);
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    std::vector<std::atomic<int>> seen(kTotal);
+    for (auto& s : seen) s.store(0, std::memory_order_relaxed);
+    std::vector<std::atomic<int>> ranOn(M);
+    for (auto& r : ranOn) r.store(0, std::memory_order_relaxed);
+    std::atomic<int> remaining{kTotal};
+
+    for (int p = 0; p < 2; ++p)
+    {
+        coops[p]->Submit([&seen, &coops, &ranOn, &remaining, p](Context*)
+        {
+            const int base = p * kPerProducer;
+            for (int i = 0; i < kPerProducer; ++i)
+            {
+                const int id = base + i;
+                Shed([&seen, &coops, &ranOn, &remaining, id]
+                {
+                    BusyFor(3000);
+                    seen[id].fetch_add(1, std::memory_order_relaxed);
+                    Cooperator* me = GetCooperator();
+                    for (int m = 0; m < M; ++m)
+                    {
+                        if (coops[m].get() == me)
+                        {
+                            ranOn[m].fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    remaining.fetch_sub(1, std::memory_order_acq_rel);
+                });
+            }
+        });
+    }
+
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (remaining.load(std::memory_order_acquire) > 0 && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+
+    ASSERT_EQ(remaining.load(), 0);
+    for (int i = 0; i < kTotal; ++i)
+    {
+        ASSERT_EQ(seen[i].load(std::memory_order_relaxed), 1) << "task " << i;
+    }
+    int activeStealers = 0;
+    for (int m = 0; m < M; ++m)
+    {
+        if (ranOn[m].load(std::memory_order_relaxed) > 0) ++activeStealers;
+    }
+    EXPECT_GE(activeStealers, 3) << "randomized stealing must spread dual bursts across peers";
+}

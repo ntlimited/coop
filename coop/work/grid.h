@@ -28,30 +28,6 @@ namespace detail
 
 class Grid;
 
-// What a cooperator's Cooperator::m_participation points to once it has joined a Grid: the grid,
-// this cooperator's shard index, and the doorbell its own idle stealer parks on. Owned by the Grid
-// (one per joined cooperator).
-//
-// The doorbell wakes the local consumer of a shard: its own stealer. That stealer
-// parks on an io_uring timer when idle. Without a wake, a cooperator that sheds locally and then
-// goes idle would not drain its own freshly-shed work until its stealer's next timer tick -- up to
-// the backed-off recheck cap. The doorbell closes that hole: a local Shed releases it, and because
-// the shedder and the stealer run on the same cooperator (same thread), the wake is a plain
-// same-thread Coordinator release with no atomics and no cross-thread signal.
-//
-// Held-state convention: the stealer "owns" the doorbell whenever it is not parked on it. Idle, it
-// blocks trying to re-acquire; a local Shed releases it to hand ownership back, waking the stealer.
-// A Shed that lands while the stealer is busy (not parked) simply leaves the doorbell released, so
-// the stealer's next idle pre-check picks it up without sleeping and re-takes ownership -- the
-// doorbell is a single-bit "work may be local, do not sleep" latch, not a count.
-//
-struct Participation
-{
-    Grid*       grid  = nullptr;
-    int         shard = -1;
-    Coordinator doorbell;
-};
-
 // A Grid is the work-sharing domain: a set of cooperators that balance Ergs among themselves by
 // stealing. Each joined cooperator owns one shard (a Deque) and runs a daemon stealer context that
 // pulls oldest local work, steals from peers, and runs each Erg to completion. Under sustained load it
@@ -119,6 +95,7 @@ class Grid
     detail::Shards<Erg*>             m_shards;
     std::unique_ptr<Participation[]> m_parts;
     std::atomic<int>                 m_joined{0};
+    std::atomic<int>                 m_ready{0};
     int                              m_n = 0;
     time::Interval                   m_recheckMin    = std::chrono::microseconds(10);
     time::Interval                   m_recheckMax    = std::chrono::microseconds(200);

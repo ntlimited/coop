@@ -4,11 +4,13 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <vector>
 
 #include "coop/context.h"
 #include "coop/coordinate_with.h"
 #include "coop/coordinator.h"
 #include "coop/detail/exception.h"
+#include "coop/prng.h"
 #include "coop/time/sleep.h"
 
 namespace coop
@@ -21,6 +23,8 @@ void Grid::Init(int n, time::Interval recheckMin, time::Interval recheckMax, int
     m_recheckMin = recheckMin;
     m_recheckMax = recheckMax;
     m_idleGrowAfter = idleGrowAfter;
+    m_joined.store(0, std::memory_order_relaxed);
+    m_ready.store(0, std::memory_order_relaxed);
     m_shards.Init(n);
     m_parts.reset(new Participation[n]);
     m_stats.reset(new StealerStats[n]);
@@ -59,12 +63,16 @@ void Grid::Join(Cooperator* co)
     m_parts[shard].shard = shard;
     Participation* p = &m_parts[shard];
 
-    // Run setup on the cooperator's own thread: publish its participation field, then spawn the
-    // stealer as a detached daemon (so the transient setup context exiting does not kill it).
+    // Run setup on the cooperator's own thread: record its NUMA placement (already resolved by
+    // Cooperator::Launch), publish its participation field, then spawn the stealer as a detached
+    // daemon (so the transient setup context exiting does not kill it).
     //
     co->Submit([this, p, shard](Context* ctx)
     {
-        ctx->GetCooperator()->m_participation = p;
+        Cooperator* owner = ctx->GetCooperator();
+        p->numaNode.store(owner->NumaNode(), std::memory_order_relaxed);
+        owner->m_participation = p;
+        m_ready.fetch_add(1, std::memory_order_release);
         static constexpr SpawnConfiguration daemonConfig = {
             .priority = 0, .stackSize = COOP_DEFAULT_STACK_SIZE, .daemon = true };
         Spawn(daemonConfig, [this, shard](Context* s)
@@ -85,6 +93,72 @@ void Grid::StealerLoop(Context* ctx, int shard)
     int idleRun = 0;
     bool shortTurn = false;
 
+    // Peer victim tiers: start with a flat list of all peers while sibling cooperators finish
+    // their asynchronous Join setup, then partition once into [same-NUMA | remote-NUMA] tiers so
+    // stealers drain same-socket peers before crossing NUMA boundaries. Each scan starts from a
+    // stealer-private PRNG offset so idle stealers spread across busy victims instead of colliding
+    // in cyclic order on the first non-empty shard's top CAS.
+    //
+    const int peerCount = m_n > 1 ? m_n - 1 : 0;
+    std::vector<int> peers(static_cast<size_t>(peerCount));
+    for (int v = 0, w = 0; v < m_n; ++v)
+    {
+        if (v != shard)
+        {
+            peers[static_cast<size_t>(w++)] = v;
+        }
+    }
+    int localPeerCount = peerCount;
+    bool tiersReady = (m_n <= 1);
+    Prng rng = Prng::Seeded(
+        ctx->GetCooperator()->Seed() ^
+        (static_cast<uint64_t>(shard + 1) * 0x9e3779b97f4a7c15ULL));
+
+    auto pullNext = [&]() -> Erg*
+    {
+        // CQE service can re-shed a pipeline while older work is still queued. Pull oldest first
+        // so fresh stages cannot continually jump ahead and lengthen the older pipelines' tails.
+        //
+        if (Erg* e = m_shards.PullLocal(shard, /*oldestFirst=*/true))
+        {
+            return e;
+        }
+        if (peerCount == 0)
+        {
+            return nullptr;
+        }
+        if (!tiersReady && m_ready.load(std::memory_order_acquire) == m_n) [[unlikely]]
+        {
+            std::vector<int> nodes(static_cast<size_t>(m_n));
+            for (int i = 0; i < m_n; ++i)
+            {
+                nodes[static_cast<size_t>(i)] =
+                    m_parts[i].numaNode.load(std::memory_order_relaxed);
+            }
+            localPeerCount = detail::BuildStealTiers(shard, nodes.data(), m_n, peers.data());
+            tiersReady = true;
+        }
+        if (localPeerCount > 0)
+        {
+            const int start = static_cast<int>(rng.Below(static_cast<uint64_t>(localPeerCount)));
+            if (Erg* e = m_shards.StealPeers(peers.data(), localPeerCount, start))
+            {
+                return e;
+            }
+        }
+        const int remotePeerCount = peerCount - localPeerCount;
+        if (remotePeerCount > 0)
+        {
+            const int start = static_cast<int>(rng.Below(static_cast<uint64_t>(remotePeerCount)));
+            if (Erg* e = m_shards.StealPeers(
+                    peers.data() + localPeerCount, remotePeerCount, start))
+            {
+                return e;
+            }
+        }
+        return nullptr;
+    };
+
     // Busy stealers must give the cooperator time to reap CQEs and service other contexts. Use a
     // 200us service interval, measured live between indivisible Ergs, rather than an item count
     // whose latency would depend on morsel cost. This clock and the yield belong only to stealers.
@@ -101,10 +175,7 @@ void Grid::StealerLoop(Context* ctx, int shard)
 
     while (!ctx->IsKilled())
     {
-        // CQE service can re-shed a pipeline while older work is still queued. Pull oldest first
-        // so fresh stages cannot continually jump ahead and lengthen the older pipelines' tails.
-        //
-        if (Erg* e = m_shards.Pull(shard, true /* oldestFirst */))
+        if (Erg* e = pullNext())
         {
             try
             {

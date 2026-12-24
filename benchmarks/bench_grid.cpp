@@ -1,12 +1,17 @@
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <semaphore>
 #include <thread>
 #include <vector>
 
 #include <benchmark/benchmark.h>
 
-#include "coop/work/erg.h"
+#include "coop/cooperator.h"
+#include "coop/thread.h"
 #include "coop/work/detail/deque.h"
+#include "coop/work/erg.h"
+#include "coop/work/grid.h"
 
 // ---------------------------------------------------------------------------
 // Gating microbenchmarks for the two speculative concurrency builds in the
@@ -59,6 +64,32 @@ static void BM_ErgAllocFree(benchmark::State& state)
     state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_ErgAllocFree);
+
+// Pooled local alloc + run + free on a Grid-participating cooperator (owner-local ErgPool fast
+// path: zero atomics, zero system allocator calls in steady state).
+//
+static void BM_ErgAllocFree_GridLocal(benchmark::State& state)
+{
+    coop::work::Grid grid;
+    grid.Init(1, std::chrono::hours(1), std::chrono::hours(1));
+    coop::Cooperator co;
+    {
+        coop::Thread thread(&co);
+        grid.Join(&co);
+        co.SubmitSync([](coop::Context*) {});
+        co.SubmitSync([&](coop::Context*)
+        {
+            for (auto _ : state)
+            {
+                coop::work::Erg* e = coop::work::MakeErg(Noop{});
+                coop::work::RunErg(e);
+            }
+            state.SetItemsProcessed(state.iterations());
+        });
+        co.Shutdown();
+    }
+}
+BENCHMARK(BM_ErgAllocFree_GridLocal);
 
 // -- (1b) Run only, no allocation -------------------------------------------
 //
@@ -149,6 +180,86 @@ static void BM_ErgAllocFree_CrossThread(benchmark::State& state)
     state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_ErgAllocFree_CrossThread)->UseRealTime();
+
+// Same cross-core SPSC pipeline as BM_ErgAllocFree_CrossThread, run between two Grid-joined
+// cooperators so MakeErg allocates from the producer shard's ErgPool and RunErg returns blocks via
+// the lock-free MPSC remote-free list instead of cross-arena malloc/free.
+//
+static void BM_ErgAllocFree_GridCrossCoop(benchmark::State& state)
+{
+    constexpr size_t kRing = 4096;
+    constexpr size_t kMask = kRing - 1;
+    std::vector<std::atomic<coop::work::Erg*>> ring(kRing);
+    for (auto& slot : ring)
+    {
+        slot.store(nullptr, std::memory_order_relaxed);
+    }
+
+    std::atomic<bool> stop{false};
+    std::binary_semaphore consumerDone{0};
+    alignas(64) std::atomic<uint64_t> head{0};
+    alignas(64) std::atomic<uint64_t> tail{0};
+
+    coop::work::Grid grid;
+    grid.Init(2, std::chrono::hours(1), std::chrono::hours(1));
+    coop::Cooperator producerCo;
+    coop::Cooperator consumerCo;
+    {
+        coop::Thread producerThread(&producerCo);
+        coop::Thread consumerThread(&consumerCo);
+        consumerThread.PinToCore(3);
+        grid.Join(&producerCo);
+        grid.Join(&consumerCo);
+        producerCo.SubmitSync([](coop::Context*) {});
+        consumerCo.SubmitSync([](coop::Context*) {});
+
+        consumerCo.Submit([&](coop::Context*)
+        {
+            uint64_t h = 0;
+            while (true)
+            {
+                coop::work::Erg* e = ring[h & kMask].exchange(nullptr, std::memory_order_acquire);
+                if (e == nullptr)
+                {
+                    if (stop.load(std::memory_order_acquire) &&
+                        head.load(std::memory_order_relaxed) ==
+                            tail.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                coop::work::RunErg(e);
+                ++h;
+                head.store(h, std::memory_order_release);
+            }
+            consumerDone.release();
+        });
+
+        producerCo.SubmitSync([&](coop::Context*)
+        {
+            uint64_t t = 0;
+            for (auto _ : state)
+            {
+                coop::work::Erg* e = coop::work::MakeErg(Noop{});
+                while (t - head.load(std::memory_order_acquire) >= kRing)
+                {
+                    benchmark::DoNotOptimize(t);
+                }
+                ring[t & kMask].store(e, std::memory_order_release);
+                ++t;
+                tail.store(t, std::memory_order_release);
+            }
+        });
+
+        stop.store(true, std::memory_order_release);
+        consumerDone.acquire();
+        producerCo.Shutdown();
+        consumerCo.Shutdown();
+    }
+    state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_ErgAllocFree_GridCrossCoop)->UseRealTime();
 
 // -- (1d) Cross-thread handoff only, no malloc ------------------------------
 //

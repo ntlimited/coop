@@ -9,8 +9,10 @@
 #include "coop/cooperator.h"
 #include "coop/cooperator_configuration.h"
 #include "coop/context.h"
+#include "coop/coordinate_with.h"
 #include "coop/io/uring.h"
 #include "coop/coordinator.h"
+#include "coop/signal.h"
 #include "coop/thread.h"
 #include "coop/time/sleep.h"
 #include "coop/time/timer_queue.h"
@@ -400,4 +402,292 @@ TEST_P(TimerIntegrationTest, KillMidSleepRemovesFromQueue)
         EXPECT_EQ(victimResult, coop::time::SleepResult::Killed);
         EXPECT_EQ(bgCompleted, 4);          // the kill did not disturb the other sleeps
     });
+}
+
+// Contended timed CoordinateWith / CoordinateWithKill where a user Coordinator or Signal wins
+// before the timeout expires. Under UserspaceQueue, arming and cancelling the timeout performs
+// zero Handle IO submissions.
+//
+TEST_P(TimerIntegrationTest, ContendedCoordinateWithUserWinsBeforeTimeout)
+{
+    const auto mode = GetParam();
+    RunWithTimerMode(mode, [mode](coop::Context* ctx)
+    {
+        coop::Coordinator coord(ctx);
+        const size_t submitsBefore = ctx->m_statistics.ioSubmits;
+
+        ctx->GetCooperator()->Spawn([&](coop::Context* releaser)
+        {
+            coop::time::Sleep(releaser, 5ms);
+            coord.Release(releaser, false);
+        });
+
+        auto r1 = coop::CoordinateWith(ctx, &coord, 5s);
+        EXPECT_FALSE(r1.TimedOut());
+        EXPECT_FALSE(r1.Error());
+        EXPECT_EQ(r1.index, 0u);
+        EXPECT_EQ(r1.coordinator, &coord);
+        EXPECT_TRUE(coord.IsHeld());
+
+        if (mode == coop::TimerMode::UserspaceQueue)
+        {
+            EXPECT_EQ(ctx->m_statistics.ioSubmits, submitsBefore);
+        }
+
+        // Repeat with CoordinateWithKill over a contended Coordinator and a Signal notified first.
+        //
+        coop::Signal sig(ctx);
+        ctx->GetCooperator()->Spawn([&](coop::Context* notifier)
+        {
+            coop::time::Sleep(notifier, 5ms);
+            sig.Notify(notifier, false);
+        });
+
+        auto r2 = coop::CoordinateWithKill(ctx, &coord, &sig, 5s);
+        EXPECT_FALSE(r2.Killed());
+        EXPECT_FALSE(r2.TimedOut());
+        EXPECT_FALSE(r2.Error());
+        EXPECT_EQ(r2.index, 1u);
+        EXPECT_NE(r2.coordinator, nullptr);
+
+        if (mode == coop::TimerMode::UserspaceQueue)
+        {
+            EXPECT_EQ(ctx->m_statistics.ioSubmits, submitsBefore);
+        }
+
+        // Signal remains reset and reusable after winning on the contended timeout path.
+        //
+        auto r3 = coop::CoordinateWith(ctx, &sig, 1s);
+        EXPECT_FALSE(r3.TimedOut());
+        EXPECT_EQ(r3.index, 0u);
+
+        coord.Release(ctx, false);
+    });
+}
+
+// Contended timed CoordinateWith and CoordinateWithKill both report TimedOut() (not Killed()) and
+// honor the never-early covenant under both timer modes.
+//
+TEST_P(TimerIntegrationTest, ContendedCoordinateWithTimeoutFires)
+{
+    RunWithTimerMode(GetParam(), [](coop::Context* ctx)
+    {
+        coop::Coordinator held(ctx);
+
+        auto t0 = std::chrono::steady_clock::now();
+        auto r1 = coop::CoordinateWith(ctx, &held, 20ms);
+        auto elapsed1 = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        EXPECT_TRUE(r1.TimedOut());
+        EXPECT_FALSE(r1.Error());
+        EXPECT_EQ(r1.coordinator, nullptr);
+        EXPECT_GE(elapsed1, 20'000);
+
+        auto t1 = std::chrono::steady_clock::now();
+        auto r2 = coop::CoordinateWithKill(ctx, &held, 20ms);
+        auto elapsed2 = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t1).count();
+
+        EXPECT_TRUE(r2.TimedOut());
+        EXPECT_FALSE(r2.Killed());
+        EXPECT_FALSE(r2.Error());
+        EXPECT_FALSE(ctx->IsKilled());
+        EXPECT_GE(elapsed2, 20'000);
+
+        held.Release(ctx, false);
+    });
+}
+
+// Contended CoordinateWithKill with explicit timeout and with SetDeadlineIn: covers kill beating
+// timeout, deadline expiry killing with KillCause::Deadline, and user coordinator beating an
+// active deadline under both timer modes.
+//
+TEST_P(TimerIntegrationTest, ContendedCoordinateWithKillAndDeadline)
+{
+    RunWithTimerMode(GetParam(), [](coop::Context* ctx)
+    {
+        coop::Coordinator held(ctx);
+
+        // Background sleep keeps the timer queue populated so cancellations exercise interior
+        // heap removal under UserspaceQueue.
+        //
+        bool bgDone = false;
+        ctx->GetCooperator()->Spawn([&](coop::Context* bg)
+        {
+            EXPECT_EQ(coop::time::Sleep(bg, 30ms), coop::time::SleepResult::Ok);
+            bgDone = true;
+        });
+
+        // 1. Kill wins over both explicit-timeout CoordinateWithKill and deadline-bounded
+        //    CoordinateWithKill.
+        //
+        coop::Context::Handle timedVictim;
+        bool timedKilled = false;
+        coop::KillCause timedCause = coop::KillCause::None;
+        bool timedDone = false;
+
+        ctx->GetCooperator()->Spawn([&](coop::Context* child)
+        {
+            auto r = coop::CoordinateWithKill(child, &held, 60s);
+            timedKilled = r.Killed();
+            timedCause = child->WhyKilled();
+            timedDone = true;
+        }, &timedVictim);
+
+        coop::Context::Handle deadlineKillVictim;
+        bool deadlineKillResult = false;
+        coop::KillCause deadlineKillCause = coop::KillCause::None;
+        bool deadlineKillDone = false;
+
+        ctx->GetCooperator()->Spawn([&](coop::Context* child)
+        {
+            child->SetDeadlineIn(60s);
+            auto r = coop::CoordinateWithKill(child, &held);
+            deadlineKillResult = r.Killed();
+            deadlineKillCause = child->WhyKilled();
+            deadlineKillDone = true;
+        }, &deadlineKillVictim);
+
+        for (int i = 0; i < 4; i++) ctx->Yield(true);
+
+        timedVictim.Kill();
+        deadlineKillVictim.Kill(coop::KillCause::Drain);
+
+        while (!timedDone || !deadlineKillDone)
+        {
+            ctx->Yield(true);
+        }
+
+        EXPECT_TRUE(timedKilled);
+        EXPECT_EQ(timedCause, coop::KillCause::Kill);
+        EXPECT_TRUE(deadlineKillResult);
+        EXPECT_EQ(deadlineKillCause, coop::KillCause::Drain);
+
+        // 2. Expiring SetDeadlineIn on contended CoordinateWithKill kills with KillCause::Deadline.
+        //
+        bool expiredKilled = false;
+        coop::KillCause expiredCause = coop::KillCause::None;
+        bool expiredDone = false;
+
+        ctx->GetCooperator()->Spawn([&](coop::Context* child)
+        {
+            child->SetDeadlineIn(20ms);
+            auto r = coop::CoordinateWithKill(child, &held);
+            expiredKilled = r.Killed();
+            expiredCause = child->WhyKilled();
+            expiredDone = true;
+        });
+
+        while (!expiredDone)
+        {
+            ctx->Yield(true);
+        }
+
+        EXPECT_TRUE(expiredKilled);
+        EXPECT_EQ(expiredCause, coop::KillCause::Deadline);
+
+        // 3. User coordinator released before SetDeadlineIn expires wakes cleanly without kill.
+        //
+        coop::Coordinator gate(ctx);
+        bool gateAcquired = false;
+        bool gateChildAlive = false;
+        bool gateDone = false;
+
+        ctx->GetCooperator()->Spawn([&](coop::Context* waiter)
+        {
+            waiter->SetDeadlineIn(5s);
+            auto r = coop::CoordinateWithKill(waiter, &gate);
+            gateAcquired = (r == &gate) && !r.Killed();
+            gateChildAlive = !waiter->IsKilled();
+            if (r == &gate)
+            {
+                gate.Release(waiter, false);
+            }
+            gateDone = true;
+        });
+
+        ctx->GetCooperator()->Spawn([&](coop::Context* releaser)
+        {
+            coop::time::Sleep(releaser, 5ms);
+            gate.Release(releaser, false);
+        });
+
+        while (!gateDone || !bgDone)
+        {
+            ctx->Yield(true);
+        }
+
+        EXPECT_TRUE(gateAcquired);
+        EXPECT_TRUE(gateChildAlive);
+        EXPECT_TRUE(bgDone);
+
+        held.Release(ctx, false);
+    });
+}
+
+// Under virtualTime, timed CoordinateWith, CoordinateWithKill, and SetDeadlineIn register on the
+// cooperator's userspace timer queue and advance the virtual clock without waiting in wall time.
+//
+TEST(TimerVirtualTimeTest, CoordinateWithTimeoutAdvancesVirtualClock)
+{
+    auto wallStart = std::chrono::steady_clock::now();
+
+    RunWithTimerMode(coop::TimerMode::UserspaceQueue, [](coop::Context* ctx)
+    {
+        auto* co = ctx->GetCooperator();
+        coop::Coordinator held(ctx);
+
+        const int64_t t0 = co->VirtualNowUs();
+        auto r1 = coop::CoordinateWith(ctx, &held, std::chrono::seconds(30));
+        const int64_t t1 = co->VirtualNowUs();
+        EXPECT_TRUE(r1.TimedOut());
+        EXPECT_EQ(t1 - t0, 30'000'000);
+
+        auto r2 = coop::CoordinateWithKill(ctx, &held, std::chrono::seconds(15));
+        const int64_t t2 = co->VirtualNowUs();
+        EXPECT_TRUE(r2.TimedOut());
+        EXPECT_FALSE(r2.Killed());
+        EXPECT_FALSE(ctx->IsKilled());
+        EXPECT_EQ(t2 - t1, 15'000'000);
+
+        // Context deadline expiry advances virtual clock by the exact 20s deadline budget.
+        //
+        bool childExpired = false;
+        coop::KillCause childCause = coop::KillCause::None;
+        coop::Signal childDone(ctx);
+        co->Spawn([&](coop::Context* child)
+        {
+            child->SetDeadlineIn(std::chrono::seconds(20));
+            auto r = coop::CoordinateWithKill(child, &held);
+            childExpired = r.Killed();
+            childCause = child->WhyKilled();
+            childDone.Notify(child, false);
+        });
+        childDone.Wait(ctx);
+        EXPECT_TRUE(childExpired);
+        EXPECT_EQ(childCause, coop::KillCause::Deadline);
+        const int64_t t3 = co->VirtualNowUs();
+        EXPECT_EQ(t3 - t2, 20'000'000);
+
+        // User coordinator released at +5s cancels a +60s CoordinateWith timeout at +5s.
+        //
+        co->Spawn([&](coop::Context* releaser)
+        {
+            coop::time::Sleep(releaser, std::chrono::seconds(5));
+            held.Release(releaser, false);
+        });
+
+        auto r3 = coop::CoordinateWith(ctx, &held, std::chrono::seconds(60));
+        const int64_t t4 = co->VirtualNowUs();
+        EXPECT_FALSE(r3.TimedOut());
+        EXPECT_EQ(r3.coordinator, &held);
+        EXPECT_EQ(t4 - t3, 5'000'000);
+
+        held.Release(ctx, false);
+    }, /*virtualTime=*/true);
+
+    auto wallElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - wallStart).count();
+    EXPECT_LT(wallElapsedMs, 2000);
 }

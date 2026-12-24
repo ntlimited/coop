@@ -6,9 +6,8 @@
 
 #include "coop/detail/multi_coordinator.h"
 #include "coop/self.h"
-#include "coop/io/handle.h"
-#include "coop/io/timeout.h"
 #include "coop/time/interval.h"
+#include "coop/time/sleep.h"
 
 namespace coop
 {
@@ -155,19 +154,50 @@ CoordinationResult CoordinateWithImpl(Context* ctx, Args... args)
     }
 }
 
-// Implementation for the timeout path. Timeout coordinator is appended so user arguments take
-// priority in "leftmost wins" semantics. The timeout is submitted as an IORING_OP_TIMEOUT via
-// the cooperator's io_uring ring; the io::Handle destructor cancels it if it hasn't fired.
+// Contended slow path for timed coordination. Kept out-of-line over pre-converted Coordinator*
+// pointers so the Sleeper and MultiCoordinator frame stays off the caller's stack on uncontended
+// waits and mixed Signal*/Coordinator* calls of the same arity share a single instantiation.
+//
+template<typename... Coords>
+[[gnu::noinline]]
+CoordinationResult CoordinateWithTimeoutSlow(
+    Context* ctx, time::Interval timeout, Coords... coords)
+{
+    time::Sleeper sleeper(ctx, timeout);
+    if (!sleeper.Arm())
+    {
+        return CoordinationResult { static_cast<size_t>(-3), nullptr };
+    }
+
+    // Order: [user args..., timeout]
+    //
+    MultiCoordinator<Coords..., Coordinator*> mc(coords..., sleeper.GetCoordinator());
+    auto result = mc.Acquire(ctx);
+
+    // Sleeper destructor cancels any unreached timeout (removing the TimerNode in userspace under
+    // UserspaceQueue, or cancelling and draining the io::Handle under KernelPerTimer).
+    //
+    constexpr size_t timeoutIdx = sizeof...(Coords);
+    if (result.index == timeoutIdx)
+    {
+        return CoordinationResult { static_cast<size_t>(-2), nullptr };
+    }
+
+    return result;
+}
+
+// Implementation for the timeout path. User arguments take leftmost-wins priority over the
+// trailing timeout, so ready arguments are checked before arming any timer — an already satisfied
+// wait returns without touching the timer queue or io_uring. When every user argument is
+// contended, time::Sleeper backs the timeout according to the cooperator's TimerMode.
 //
 template<typename... Args>
 CoordinationResult CoordinateWithTimeoutImpl(Context* ctx, time::Interval timeout, Args... args)
 {
-    Coordinator timeoutCoord;
-    io::Handle timeoutHandle(ctx, GetUring(), &timeoutCoord);
-    if (!io::Timeout(timeoutHandle, timeout))
-    {
-        return CoordinationResult { static_cast<size_t>(-3), nullptr };
-    }
+    static_assert(((std::is_same_v<Args, Coordinator*>
+        || std::is_same_v<Args, Signal*>) && ...),
+        "CoordinateWith arguments must be Coordinator* or Signal* pointers, "
+        "optionally followed by a time::Interval timeout.");
 
     auto toCoord = [](auto arg) -> Coordinator* {
         if constexpr (std::is_same_v<decltype(arg), Signal*>)
@@ -176,30 +206,47 @@ CoordinationResult CoordinateWithTimeoutImpl(Context* ctx, time::Interval timeou
             return arg;
     };
 
-    // Order: [user args..., timeout]
-    //
-    MultiCoordinator<AlwaysCoordinatorPtr<Args>..., Coordinator*> mc(
-        toCoord(args)..., &timeoutCoord);
-    auto result = mc.Acquire(ctx);
+    {
+        CoordinationResult ready{0, nullptr};
+        size_t idx = 0;
+        auto tryReady = [&](auto arg) -> bool {
+            Coordinator* coord = toCoord(arg);
+            if (coord->TryAcquire(ctx))
+            {
+                if constexpr (std::is_same_v<decltype(arg), Signal*>)
+                {
+                    arg->ResetCoordinator();
+                }
+                ready = CoordinationResult{idx, coord};
+                return true;
+            }
+            idx++;
+            return false;
+        };
+        if ((tryReady(args) || ...))
+        {
+            return ready;
+        }
+    }
 
-    // io::Handle destructor cancels the pending timeout if it hasn't fired yet
+    auto result = CoordinateWithTimeoutSlow(ctx, timeout, toCoord(args)...);
 
     // Reset any Signal whose coordinator won
     //
-    size_t idx = 0;
-    auto maybeReset = [&](auto arg) {
-        if constexpr (std::is_same_v<decltype(arg), Signal*>)
-        {
-            if (result.index == idx) arg->ResetCoordinator();
-        }
-        idx++;
-    };
-    (maybeReset(args), ...);
-
-    constexpr size_t timeoutIdx = sizeof...(Args);
-    if (result.index == timeoutIdx)
+    if constexpr ((std::is_same_v<Args, Signal*> || ...))
     {
-        return CoordinationResult { static_cast<size_t>(-2), nullptr };
+        if (result.coordinator != nullptr)
+        {
+            size_t idx = 0;
+            auto maybeReset = [&](auto arg) {
+                if constexpr (std::is_same_v<decltype(arg), Signal*>)
+                {
+                    if (result.index == idx) arg->ResetCoordinator();
+                }
+                idx++;
+            };
+            (maybeReset(args), ...);
+        }
     }
 
     return result;

@@ -5,6 +5,7 @@
 #include "coop/context.h"
 #include "coop/coordinate_with.h"
 #include "coop/cooperator.h"
+#include "coop/cooperator_configuration.h"
 #include "coop/coordinator.h"
 #include "coop/self.h"
 #include "coop/thread.h"
@@ -21,9 +22,10 @@ struct BenchmarkArgs
 };
 
 static void RunBenchmark(benchmark::State& state,
-    std::function<void(coop::Context*, benchmark::State&)> fn)
+    std::function<void(coop::Context*, benchmark::State&)> fn,
+    coop::CooperatorConfiguration const& config = coop::s_defaultCooperatorConfiguration)
 {
-    coop::Cooperator cooperator;
+    coop::Cooperator cooperator(config);
     coop::Thread t(&cooperator);
 
     BenchmarkArgs args;
@@ -127,6 +129,26 @@ static void BM_CoordinateWithKill_2Coords(benchmark::State& state)
     });
 }
 BENCHMARK(BM_CoordinateWithKill_2Coords);
+
+// CoordinateWithKill with an active 10s context deadline and two unheld coordinators. Exercises
+// CoordinateWithKillDeadline's delegation to CoordinateWithTimeoutImpl when a user coordinator is
+// already ready.
+//
+static void BM_CoordinateWithKill_Deadline_2Coords_NoFire(benchmark::State& state)
+{
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        coop::Coordinator c1, c2;
+        ctx->SetDeadlineIn(std::chrono::seconds(10));
+        for (auto _ : state)
+        {
+            auto result = coop::CoordinateWithKill(ctx, &c1, &c2);
+            benchmark::DoNotOptimize(result.coordinator);
+            result.coordinator->Release(ctx, false);
+        }
+    });
+}
+BENCHMARK(BM_CoordinateWithKill_Deadline_2Coords_NoFire);
 
 // CoordinateWith with one unheld coordinator + a timeout that never fires. Measures timer
 // setup + cancel overhead on the fast path.
@@ -299,6 +321,71 @@ static void BM_PingPong_CoordinateWithKill(benchmark::State& state)
     });
 }
 BENCHMARK(BM_PingPong_CoordinateWithKill);
+
+// Contended lockstep ping-pong where each wait carries a 1000ms timeout that never fires.
+// Comparing KernelPerTimer against UserspaceQueue isolates the per-wait cost of submitting an
+// IORING_OP_TIMEOUT SQE and draining IORING_OP_ASYNC_CANCEL via Handle::Flash on cancellation
+// versus registering and unlinking an intrusive TimerNode in pure userspace.
+//
+static void RunPingPongCoordinateWithKillTimeout(
+    benchmark::State& state, coop::TimerMode timerMode)
+{
+    coop::CooperatorConfiguration cfg;
+    cfg.timerMode = timerMode;
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        coop::Coordinator ping(ctx);
+        coop::Coordinator pong(ctx);
+        bool done = false;
+
+        ctx->GetCooperator()->Spawn([&](coop::Context* child)
+        {
+            while (true)
+            {
+                auto r = coop::CoordinateWithKill(
+                    child, &ping, std::chrono::milliseconds(1000));
+                benchmark::DoNotOptimize(r.coordinator);
+                if (done)
+                {
+                    pong.Release(child, false);
+                    break;
+                }
+                pong.Release(child, false);
+            }
+        });
+
+        // Child is now blocked on ping with an armed 1000ms timeout. Releasing with
+        // schedule=false queues the peer while the caller immediately blocks on its own
+        // held coordinator, guaranteeing every wait on both sides is genuinely contended
+        // even when ~Handle() blocks in Flash() to drain a kernel cancel CQE.
+        //
+        for (auto _ : state)
+        {
+            ping.Release(ctx, false);
+            auto r = coop::CoordinateWithKill(
+                ctx, &pong, std::chrono::milliseconds(1000));
+            benchmark::DoNotOptimize(r.coordinator);
+        }
+
+        done = true;
+        ping.Release(ctx, false);
+        pong.Acquire(ctx);
+        pong.Release(ctx, false);
+        ping.Release(ctx, false);
+    }, cfg);
+}
+
+static void BM_PingPong_CoordinateWithKill_Timeout_Kernel(benchmark::State& state)
+{
+    RunPingPongCoordinateWithKillTimeout(state, coop::TimerMode::KernelPerTimer);
+}
+BENCHMARK(BM_PingPong_CoordinateWithKill_Timeout_Kernel);
+
+static void BM_PingPong_CoordinateWithKill_Timeout_UserspaceQueue(benchmark::State& state)
+{
+    RunPingPongCoordinateWithKillTimeout(state, coop::TimerMode::UserspaceQueue);
+}
+BENCHMARK(BM_PingPong_CoordinateWithKill_Timeout_UserspaceQueue);
 
 // ---------------------------------------------------------------------------
 // Kill signal

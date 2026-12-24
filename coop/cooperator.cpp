@@ -464,7 +464,7 @@ void Cooperator::CheckShutdownInvariant(bool shutdownKillDone, Context::Handle c
 
     Context* wakeContext = drainer.m_context;
     bool const wakeBlocked = wakeContext && wakeContext->m_state == SchedulerState::BLOCKED;
-    size_t const stuck = m_blocked.Size() - size_t(wakeBlocked);
+    size_t const stuck = m_blockedCount - size_t(wakeBlocked);
     if (stuck && m_uring.PendingOps() <= int(wakeBlocked))
         FailShutdownInvariant(stuck, wakeContext);
 }
@@ -478,9 +478,9 @@ void Cooperator::CheckShutdownInvariant(bool shutdownKillDone, Context::Handle c
     size_t used = snprintf(diagnostic, sizeof(diagnostic),
                            "coop: shutdown invariant: %s: %zu stuck context(s)",
                            m_name[0] ? m_name : "[unnamed]", stuck);
-    m_blocked.Visit([&](Context* ctx) -> bool
+    m_contexts.Visit([&](Context* ctx) -> bool
     {
-        if (ctx != wakeContext)
+        if (ctx != wakeContext && ctx->m_state == SchedulerState::BLOCKED)
         {
             int written = snprintf(diagnostic + used, sizeof(diagnostic) - used,
                                    "; %s", ctx->GetName());
@@ -538,7 +538,7 @@ void Cooperator::WaitTiered(bool shutdownKillDone, Context::Handle& submissionDr
         if (RetireSubmissionDrainer(shutdownKillDone, submissionDrainer))
             return true;
         CheckShutdownInvariant(shutdownKillDone, submissionDrainer);
-        return (shutdownKillDone && m_blocked.IsEmpty() && m_completionWaits == 0 &&
+        return (shutdownKillDone && m_blockedCount == 0 && m_completionWaits == 0 &&
                 m_uring.PendingOps() == 0) ||
                (m_shutdown.load(detail::kLoadFlag) && !shutdownKillDone) ||
                m_hasSubmissions.load(std::memory_order_acquire) || !m_yielded.IsEmpty() ||
@@ -812,7 +812,7 @@ void Cooperator::HandleCooperatorResumption(const SchedulerJumpResult res)
         {
             COOP_PERF_INC(m_perf, perf::Counter::ContextBlock);
             m_scheduled->m_state = SchedulerState::BLOCKED;
-            m_blocked.Push(m_scheduled);
+            m_blockedCount++;
             break;
         }
     }
@@ -969,7 +969,7 @@ void Cooperator::Launch()
     bool shutdownKillDone = false;
 
     while (wakeReady &&
-           (!m_yielded.IsEmpty() || !m_blocked.IsEmpty() || !m_shutdown.load(detail::kLoadFlag)
+           (!m_yielded.IsEmpty() || m_blockedCount > 0 || !m_shutdown.load(detail::kLoadFlag)
                                  || !shutdownKillDone
                                  || !m_pendingContinuations.IsEmpty()
                                  || m_uring.PendingOps() > 0
@@ -1072,7 +1072,7 @@ void Cooperator::Launch()
             // The submission drainer's eventfd read is an ordinary in-flight uring op, so
             // cross-thread Submit() also wakes this path via CQE delivery.
             //
-            if ((m_config.tieredWake && !shutdownKillDone) || !m_blocked.IsEmpty() ||
+            if ((m_config.tieredWake && !shutdownKillDone) || m_blockedCount > 0 ||
                 m_uring.PendingOps() > 0 || m_completionWaits > 0)
             {
                 // Virtual time advances to the nearest timer whenever idle, including while
@@ -1359,22 +1359,22 @@ void Cooperator::Block(Context* ctx)
         assert(ctx->m_state == SchedulerState::YIELDED);
         ctx->m_state = SchedulerState::BLOCKED;
         m_yielded.Remove(ctx);
-        m_blocked.Push(ctx);
+        m_blockedCount++;
 
         return;
     }
 
     // The currently running context is placing itself into a blocked state. Direct-switch fastpath:
-    // park it in the blocked list and switch straight into the next runnable, skipping the loop
-    // trampoline (a second switch + HandleCooperatorResumption). The block/wake path is the bulk of a
+    // mark it blocked and switch straight into the next runnable, skipping the loop trampoline
+    // (a second switch + HandleCooperatorResumption). The block/wake path is the bulk of a
     // contended Coordinator's cost, so this is where the fastpath pays off for cooperative locks and
     // sleeps.
     //
     // Crucially there is NO inline governor poll here, unlike the yield fastpath. A self-block can be
     // a teardown Flash whose own coordinator a completion would release; polling before this context
-    // is parked in m_blocked would deliver that wake to a context not yet on the blocked list and lose
-    // it (a hang). The original loop path registers the block first and only polls once control is
-    // back in the loop -- this matches that ordering: register, switch, and let directYieldBudget
+    // is marked BLOCKED would deliver that wake to a context not yet in BLOCKED state and lose
+    // it (a hang). The original loop path records the block first and only polls once control is
+    // back in the loop -- this matches that ordering: record, switch, and let directYieldBudget
     // bring the loop (and its poll) back. Yields can poll inline because a yielding context waits on
     // nothing, so nothing can wake it mid-poll.
     //
@@ -1383,7 +1383,7 @@ void Cooperator::Block(Context* ctx)
         --m_directYieldsRemaining;
 
         ctx->m_state = SchedulerState::BLOCKED;
-        m_blocked.Push(ctx);
+        m_blockedCount++;
 
         Context* next = NextRunnable();
 
@@ -1429,7 +1429,8 @@ void Cooperator::Unblock(Context* ctx, const bool schedule)
         return;
     }
 
-    m_blocked.Remove(ctx);
+    assert(m_blockedCount > 0);
+    m_blockedCount--;
 
     // Adversarial policy: a scheduled wake hands control straight from the waker to the waiter, so
     // no third context ever runs in the interval between the release and the waiter resuming. That
@@ -1633,8 +1634,8 @@ void Cooperator::ArmNearestTimer()
 
 void Cooperator::SanityCheck()
 {
-    int yielded = 0;
-    int blocked = 0;
+    size_t yielded = 0;
+    size_t blocked = 0;
     m_contexts.Visit([this, &yielded, &blocked](Context* ctx) -> bool
     {
         switch (ctx->m_state)
@@ -1647,6 +1648,8 @@ void Cooperator::SanityCheck()
                 yielded++;
                 break;
             case SchedulerState::BLOCKED:
+                assert((static_cast<EmbeddedListHookups<Context, int, CONTEXT_LIST_STATE>*>(ctx))
+                           ->Disconnected());
                 blocked++;
                 break;
             case SchedulerState::RUNNING:
@@ -1656,7 +1659,7 @@ void Cooperator::SanityCheck()
     });
 
     assert(yielded == YieldedCount());
-    assert(blocked == BlockedCount());
+    assert(blocked == m_blockedCount);
 
     m_yielded.Visit([&yielded](Context* ctx) -> bool
     {
@@ -1665,13 +1668,6 @@ void Cooperator::SanityCheck()
         return true;
     });
     assert(yielded == 0);
-    m_blocked.Visit([&blocked](Context* ctx) -> bool
-    {
-        blocked--;
-        assert(ctx->m_state == SchedulerState::BLOCKED);
-        return true;
-    });
-    assert(blocked == 0);
 }
 
 } // end namespace coop (resumed below after extern "C" trampoline)

@@ -9,7 +9,6 @@
 #include <utility>
 #include <vector>
 
-#include "descriptor.h"
 #include "pipe_pool.h"
 #include "uring_configuration.h"
 
@@ -26,6 +25,7 @@ namespace io
 
 struct BufferArena;
 struct BufferRing;
+struct Descriptor;
 
 // the coop::io::Uring serves as a wrapper around io_uring, as wrapped by liburing. It is not
 // expected that most developers will need to interact with the uring in any direct fashion:
@@ -195,3 +195,5 @@ struct Uring
 } // end namespace io
 
 } // end namespace coop
+
+#include "descriptor.h"

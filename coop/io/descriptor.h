@@ -1,16 +1,17 @@
 #pragma once
 
 #include "coop/detail/embedded_list.h"
-#include "coop/self.h"
 
 namespace coop
 {
+
+namespace io { struct Uring; }
+inline io::Uring* GetUring();
 
 namespace io
 {
 
 struct Handle;
-struct Uring;
 
 // Tag type for opting a descriptor into io_uring fd registration
 //
@@ -62,3 +63,5 @@ struct Descriptor : EmbeddedListHookups<Descriptor>
 
 } // end namespace coop::io
 } // end namespace coop
+
+#include "coop/self.h"

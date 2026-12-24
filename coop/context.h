@@ -3,7 +3,7 @@
 #include <cstdint>
 
 #include "coordinator.h"
-#include "epoch/epoch.h"
+#include "epoch/state.h"
 #include "signal.h"
 #include "time/interval.h"
 #include "detail/embedded_list.h"

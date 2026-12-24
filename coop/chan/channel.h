@@ -51,14 +51,13 @@ inline bool ShutdownEnds(bool& shutdown, Coordinator& recv, Coordinator& send)
         return false;
     }
     shutdown = true;
-    Context* ctx = Self();
     if (recv.IsHeld())
     {
-        recv.Release(ctx);
+        recv.Release(nullptr);
     }
     if (send.IsHeld())
     {
-        send.Release(ctx);
+        send.Release(nullptr);
     }
     return true;
 }
@@ -119,16 +118,15 @@ struct Channel
         }
 
         RecvImpl(value);
-        Context* ctx = Self();
 
         if (IsEmpty())
         {
-            m_recv.Acquire(ctx);
+            m_recv.Acquire(Self());
         }
 
         if (m_send.IsHeld())
         {
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
         }
 
         return true;
@@ -144,7 +142,6 @@ struct Channel
     {
         if (IsEmpty()) return 0;
 
-        Context* ctx = Self();
         size_t n = 0;
 
         while (n < maxCount && !IsEmpty())
@@ -153,31 +150,29 @@ struct Channel
             RecvImpl(data[n++]);
 
             if (wasFull && m_send.IsHeld())
-                m_send.Release(ctx, false);
+                m_send.Release(nullptr, false);
         }
 
         if (IsEmpty() && !IsShutdown())
-            m_recv.Acquire(ctx);
+            m_recv.Acquire(Self());
 
         return n;
     }
 
     bool RecvAcquired(T& value)
     {
-        Context* ctx = Self();
-
         if (!RecvImpl(value))
         {
             assert(IsShutdown());
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
             return false;
         }
 
         if ((IsShutdown() && IsEmpty()) || !IsEmpty())
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
 
         if (m_send.IsHeld() && !IsFull())
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
 
         return true;
     }
@@ -194,16 +189,15 @@ struct Channel
 
         [[maybe_unused]] bool sent = SendImpl(std::forward<U>(value));
         assert(sent);
-        Context* ctx = Self();
 
         if (IsFull())
         {
-            m_send.Acquire(ctx);
+            m_send.Acquire(Self());
         }
 
         if (m_recv.IsHeld())
         {
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
         }
         return true;
     }
@@ -253,11 +247,9 @@ struct Channel
 
     bool SendAcquired(T value)
     {
-        Context* ctx = Self();
-
         if (IsShutdown())
         {
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
             return false;
         }
 
@@ -265,10 +257,10 @@ struct Channel
         assert(ok);
 
         if (!IsFull())
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
 
         if (m_recv.IsHeld() && !IsEmpty())
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
 
         return true;
     }
@@ -284,16 +276,16 @@ struct Channel
             return true;
         }
 
-        Context* ctx = Self();
-
         if (IsShutdown())
         {
             if (m_recv.IsHeld())
             {
-                m_recv.Release(ctx);
+                m_recv.Release(nullptr);
             }
             return false;
         }
+
+        Context* ctx = Self();
 
         if (!WaitCoordinator(&m_recv, ctx, killAware))
         {
@@ -349,16 +341,15 @@ struct Channel
         {
             [[maybe_unused]] bool sent = SendImpl(std::move(value));
             assert(sent);
-            Context* ctx = Self();
 
             if (IsFull())
             {
-                m_send.Acquire(ctx);
+                m_send.Acquire(Self());
             }
 
             if (m_recv.IsHeld())
             {
-                m_recv.Release(ctx);
+                m_recv.Release(nullptr);
             }
             return true;
         }
@@ -489,13 +480,12 @@ struct Channel<void> : BaseChannel
         if (IsShutdown() || IsFull()) return false;
 
         m_count++;
-        Context* ctx = Self();
 
         if (IsFull())
-            m_send.Acquire(ctx);
+            m_send.Acquire(Self());
 
         if (m_recv.IsHeld())
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
 
         return true;
     }
@@ -508,13 +498,12 @@ struct Channel<void> : BaseChannel
         if (IsEmpty()) return false;
 
         m_count--;
-        Context* ctx = Self();
 
         if (IsEmpty())
-            m_recv.Acquire(ctx);
+            m_recv.Acquire(Self());
 
         if (m_send.IsHeld())
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
 
         return true;
     }
@@ -524,41 +513,37 @@ struct Channel<void> : BaseChannel
 
     bool RecvAcquired()
     {
-        Context* ctx = Self();
-
         if (!RecvImpl())
         {
             assert(IsShutdown());
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
             return false;
         }
 
         if ((IsShutdown() && IsEmpty()) || !IsEmpty())
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
 
         if (m_send.IsHeld() && !IsFull())
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
 
         return true;
     }
 
     bool SendAcquired()
     {
-        Context* ctx = Self();
-
         if (IsShutdown())
         {
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
             return false;
         }
 
         m_count++;
 
         if (!IsFull())
-            m_send.Release(ctx);
+            m_send.Release(nullptr);
 
         if (m_recv.IsHeld() && !IsEmpty())
-            m_recv.Release(ctx);
+            m_recv.Release(nullptr);
 
         return true;
     }
@@ -568,14 +553,14 @@ struct Channel<void> : BaseChannel
     {
         if (TryRecv()) return true;
 
-        Context* ctx = Self();
-
         if (IsShutdown())
         {
             if (m_recv.IsHeld())
-                m_recv.Release(ctx);
+                m_recv.Release(nullptr);
             return false;
         }
+
+        Context* ctx = Self();
 
         if (!WaitCoordinator(&m_recv, ctx, killAware))
         {

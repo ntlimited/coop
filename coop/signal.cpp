@@ -12,11 +12,6 @@ Signal::Signal(Context* owner)
 {
 }
 
-bool Signal::IsSignaled() const
-{
-    return m_signaled;
-}
-
 void Signal::Wait(Context* ctx)
 {
     if (m_signaled)

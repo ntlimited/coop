@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <new>
 
-#include "self.h"
 #include "context.h"
 
 namespace coop
@@ -48,16 +47,15 @@ struct ContextVarRegistry
 {
     struct Entry
     {
-        size_t offset;
-        size_t size;
-        size_t align;
-        void (*construct)(void*);
-        void (*destruct)(void*);
+        size_t offset{0};
+        size_t size{0};
+        size_t align{0};
+        void (*construct)(void*){nullptr};
+        void (*destruct)(void*){nullptr};
     };
 
-    static ContextVarRegistry& Instance()
+    static ContextVarRegistry& Instance() noexcept
     {
-        static ContextVarRegistry s_instance;
         return s_instance;
     }
 
@@ -66,7 +64,8 @@ struct ContextVarRegistry
     //
     size_t Register(size_t size, size_t align, void (*ctor)(void*), void (*dtor)(void*))
     {
-        assert(!m_frozen.load(std::memory_order_relaxed) && "ContextVar registered after first Context creation");
+        assert(!m_frozen.load(std::memory_order_relaxed)
+               && "ContextVar registered after first Context creation");
         assert(m_count < MAX_VARS);
 
         // Align the current watermark
@@ -82,7 +81,7 @@ struct ContextVarRegistry
     // Total reserved bytes at the base of every context segment. Called by Spawn/Launch to
     // position the Launchable above the ContextVar region.
     //
-    size_t TotalSize() const
+    size_t TotalSize() const noexcept
     {
         // Align up to 16 so the Launchable placement starts on a clean boundary
         //
@@ -90,10 +89,43 @@ struct ContextVarRegistry
     }
 
     // Construct all registered ContextVars in a freshly-created context's segment.
+    // Fast-paths m_count == 0 inline so spawns with no ContextVars pay neither a static-init
+    // guard check nor an out-of-line call.
     //
     void ConstructAll(void* segmentBase)
     {
-        m_frozen.store(true, std::memory_order_relaxed);
+#ifndef NDEBUG
+        if (!m_frozen.load(std::memory_order_relaxed)) [[unlikely]]
+        {
+            m_frozen.store(true, std::memory_order_relaxed);
+        }
+#endif
+        if (m_count == 0)
+        {
+            return;
+        }
+        ConstructAllSlow(segmentBase);
+    }
+
+    // Destruct all registered ContextVars. Called during context teardown, after the Launchable
+    // destructor but before ~Context(). Reverse order for symmetry.
+    //
+    void DestructAll(void* segmentBase) noexcept
+    {
+        if (m_count == 0)
+        {
+            return;
+        }
+        DestructAllSlow(segmentBase);
+    }
+
+    size_t Count() const noexcept { return m_count; }
+
+private:
+    constexpr ContextVarRegistry() noexcept = default;
+
+    [[gnu::noinline]] void ConstructAllSlow(void* segmentBase)
+    {
         size_t constructed = 0;
         try
         {
@@ -107,6 +139,7 @@ struct ContextVarRegistry
         {
             // A failing constructor never creates its slot; destroy only its completed
             // predecessors before the owner rolls back the unentered context.
+            //
             while (constructed)
             {
                 auto const& entry = m_entries[--constructed];
@@ -116,10 +149,7 @@ struct ContextVarRegistry
         }
     }
 
-    // Destruct all registered ContextVars. Called during context teardown, after the Launchable
-    // destructor but before ~Context(). Reverse order for symmetry.
-    //
-    void DestructAll(void* segmentBase)
+    [[gnu::noinline]] void DestructAllSlow(void* segmentBase) noexcept
     {
         for (size_t i = m_count; i > 0; i--)
         {
@@ -128,29 +158,40 @@ struct ContextVarRegistry
         }
     }
 
-    size_t Count() const { return m_count; }
-
-private:
-    ContextVarRegistry() = default;
-
     static constexpr size_t MAX_VARS = 32;
 
-    Entry   m_entries[MAX_VARS] = {};
+    static ContextVarRegistry s_instance;
+
+    Entry   m_entries[MAX_VARS]{};
     size_t  m_count{0};
     size_t  m_totalSize{0};
+#ifndef NDEBUG
     std::atomic<bool> m_frozen{false};
+#endif
 };
+
+// Constant-initialized at load time before any dynamic static constructors run, eliminating
+// both the function-local static guard atomic on Spawn/Launch/exit and any cross-TU static
+// initialization ordering hazard when ContextVars register at file scope.
+//
+inline constinit ContextVarRegistry ContextVarRegistry::s_instance{};
 
 } // end namespace coop::detail
 
 
 // ContextVarTotalSize is the public accessor for use by Spawn/Launch and trampolines.
 //
-inline size_t ContextVarTotalSize()
+inline size_t ContextVarTotalSize() noexcept
 {
     return detail::ContextVarRegistry::Instance().TotalSize();
 }
 
+} // end namespace coop
+
+#include "self.h"
+
+namespace coop
+{
 
 template<typename T>
 struct ContextVar

@@ -6,6 +6,7 @@
 #include "context.h"
 #include "context_var.h"
 #include "cooperate.h"
+#include "cooperator.h"
 #include "detail/scheduler_state.h"
 #include "self.h"
 

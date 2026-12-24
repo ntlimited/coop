@@ -138,8 +138,8 @@ loop. Off by default; default path unchanged.
 The same direct-switch also applies to the **self-block** path (`Cooperator::Block`) — a contended
 `Coordinator`'s block/wake is the bulk of a cooperative lock/sleep's cost (sleep round-trip 81→35ns,
 lock cycle 90→60ns with directYield on). The block fastpath does **not** poll inline (the yield one
-does): a self-block can be a teardown `Flash` whose wake a premature poll would lose, so it registers
-in `m_blocked` first and lets the budget bring the loop's poll back.
+does): a self-block can be a teardown `Flash` whose wake a premature poll would lose, so it marks
+the context `BLOCKED` first and lets the budget bring the loop's poll back.
 
 **IO governor** (`ioPresentLimit`, default 8; 0 disables): the budget bound alone defers io_uring
 polling, which under `COOP_TASKRUN` can leave a queued SQE unsubmitted (timer never arms) for

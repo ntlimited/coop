@@ -14,19 +14,21 @@ namespace io { struct Uring; }
 // the state is being tracked already, and the thread local hookup is only done when the cooperator
 // starts.
 //
-Context* Self();
+inline Context* Self();
 
-bool Yield();
+inline bool Yield();
 
-bool IsKilled();
+inline bool IsKilled();
 
-bool IsShuttingDown();
+inline bool IsShuttingDown();
 
 // Convenience accessors that go straight through the thread-local cooperator, avoiding the
 // Self() -> Context -> Cooperator round-trip.
 //
-Cooperator* GetCooperator();
+inline Cooperator* GetCooperator();
 
-io::Uring* GetUring();
+inline io::Uring* GetUring();
 
 } // end namespace coop
+
+#include "cooperator.h"

@@ -35,7 +35,10 @@ struct Signal
     //
     Signal(Context* owner);
 
-    bool IsSignaled() const;
+    bool IsSignaled() const
+    {
+        return m_signaled;
+    }
 
     // Block the calling context until Notify is called. Returns immediately if already signaled.
     //

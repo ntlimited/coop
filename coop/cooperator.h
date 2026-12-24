@@ -476,7 +476,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
 
     size_t BlockedCount() const
     {
-        return m_blocked.Size();
+        return m_blockedCount;
     }
 
     template<typename Fn>
@@ -695,7 +695,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     Context::AllContextsList    m_contexts;
     size_t                      m_daemonCount{0};
     Context::ContextStateList   m_yielded;
-    Context::ContextStateList   m_blocked;
+    size_t                      m_blockedCount{0};
     Coordinated::List           m_pendingContinuations;
     ContinuationPool            m_continuationPool;
     Context::ContextStateList   m_zombie;
@@ -713,6 +713,36 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     static std::mutex        s_registryMutex;
     static RegistryList      s_registry;
 };
+
+inline Context* Self()
+{
+    return Cooperator::thread_cooperator->Scheduled();
+}
+
+inline bool Yield()
+{
+    return Self()->Yield();
+}
+
+inline bool IsKilled()
+{
+    return Self()->IsKilled();
+}
+
+inline bool IsShuttingDown()
+{
+    return Cooperator::thread_cooperator->IsShuttingDown();
+}
+
+inline Cooperator* GetCooperator()
+{
+    return Cooperator::thread_cooperator;
+}
+
+inline io::Uring* GetUring()
+{
+    return Cooperator::thread_cooperator->GetUring();
+}
 
 } // end namespace coop
 

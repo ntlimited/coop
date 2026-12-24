@@ -48,16 +48,15 @@ struct CooperatorVarRegistry
 {
     struct Entry
     {
-        size_t offset;
-        size_t size;
-        size_t align;
-        void (*construct)(void*);
-        void (*destruct)(void*);
+        size_t offset{0};
+        size_t size{0};
+        size_t align{0};
+        void (*construct)(void*){nullptr};
+        void (*destruct)(void*){nullptr};
     };
 
-    static CooperatorVarRegistry& Instance()
+    static CooperatorVarRegistry& Instance() noexcept
     {
-        static CooperatorVarRegistry s_instance;
         return s_instance;
     }
 
@@ -82,7 +81,7 @@ struct CooperatorVarRegistry
 
     // Total reserved bytes in the cooperator's local storage.
     //
-    size_t TotalSize() const
+    size_t TotalSize() const noexcept
     {
         return (m_totalSize + 15) & ~size_t(15);
     }
@@ -91,7 +90,9 @@ struct CooperatorVarRegistry
     //
     void ConstructAll(void* storage)
     {
+#ifndef NDEBUG
         m_frozen = true;
+#endif
         for (size_t i = 0; i < m_count; i++)
         {
             m_entries[i].construct(static_cast<char*>(storage) + m_entries[i].offset);
@@ -100,7 +101,7 @@ struct CooperatorVarRegistry
 
     // Destruct all registered CooperatorVars. Reverse order for symmetry with construction.
     //
-    void DestructAll(void* storage)
+    void DestructAll(void* storage) noexcept
     {
         for (size_t i = m_count; i > 0; i--)
         {
@@ -109,18 +110,24 @@ struct CooperatorVarRegistry
         }
     }
 
-    size_t Count() const { return m_count; }
+    size_t Count() const noexcept { return m_count; }
 
 private:
-    CooperatorVarRegistry() = default;
+    constexpr CooperatorVarRegistry() noexcept = default;
 
     static constexpr size_t MAX_VARS = 16;
 
-    Entry   m_entries[MAX_VARS] = {};
+    static CooperatorVarRegistry s_instance;
+
+    Entry   m_entries[MAX_VARS]{};
     size_t  m_count{0};
     size_t  m_totalSize{0};
+#ifndef NDEBUG
     bool    m_frozen{false};
+#endif
 };
+
+inline constinit CooperatorVarRegistry CooperatorVarRegistry::s_instance{};
 
 } // end namespace coop::detail
 

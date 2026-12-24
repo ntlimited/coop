@@ -791,11 +791,15 @@ int Uring::Poll()
     struct io_uring_cqe* cqe;
     unsigned head;
 
+#if COOP_PERF_MODE > 0
+    auto& perf = Cooperator::thread_cooperator->GetPerfCounters();
+#endif
+
     io_uring_for_each_cqe(&m_ring, head, cqe)
     {
         SPDLOG_TRACE("uring cqe result={}", cqe->res);
 
-        COOP_PERF_INC(Cooperator::thread_cooperator->GetPerfCounters(), perf::Counter::PollCqe);
+        COOP_PERF_INC(perf, perf::Counter::PollCqe);
         Handle::Callback(cqe);
         dispatched++;
     }
@@ -820,9 +824,13 @@ int Uring::ReapOnly()
     struct io_uring_cqe* cqe;
     unsigned head;
 
+#if COOP_PERF_MODE > 0
+    auto& perf = Cooperator::thread_cooperator->GetPerfCounters();
+#endif
+
     io_uring_for_each_cqe(&m_ring, head, cqe)
     {
-        COOP_PERF_INC(Cooperator::thread_cooperator->GetPerfCounters(), perf::Counter::PollCqe);
+        COOP_PERF_INC(perf, perf::Counter::PollCqe);
         Handle::Callback(cqe);
         dispatched++;
     }

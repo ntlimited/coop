@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cassert>
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 
 namespace coop
@@ -10,6 +12,7 @@ namespace epoch
 
 struct Manager;
 struct RetireEntry;
+struct ApplicationPinHeap;
 
 // Epoch: strongly-typed monotonic counter value. Wraps uint64_t to prevent accidental
 // mixing with unrelated integers and to give sentinels readable names.
@@ -51,13 +54,110 @@ private:
 //                managed entirely by the application. Coop never touches this slot. Prevents
 //                reclamation of versions that a transaction's snapshot can still see.
 //
-// Epoch::Unpinned() means "not pinned." SafeEpoch scans both slots across all contexts
-// plus manager-owned application pins; reclamation is blocked by the minimum live pin.
+// Epoch::Unpinned() means "not pinned." Active traversal pins are counted on the owning
+// Cooperator (every active traversal pins Epoch{1}), and active application pins link this
+// State intrusively into the Cooperator's ApplicationPinHeap so watermark publication and
+// pin snapshots never scan unpinned contexts.
 //
 struct State
 {
     Epoch traversal{Epoch::Unpinned()};
     Epoch application{Epoch::Unpinned()};
+
+    State() = default;
+    State(State const&) = delete;
+    State& operator=(State const&) = delete;
+
+    ~State()
+    {
+        assert(!m_appLinked && "epoch::State destroyed while linked in ApplicationPinHeap");
+    }
+
+    bool ApplicationLinked() const { return m_appLinked; }
+
+private:
+    friend struct ApplicationPinHeap;
+
+    State* m_appChild{nullptr};
+    State* m_appNext{nullptr};
+    State* m_appPrev{nullptr};
+    bool   m_appLinked{false};
+};
+
+// Per-cooperator intrusive pairing heap of live Context application pins, keyed by
+// State::application. Single-threaded: mutated and read only on the owning cooperator
+// thread, so there are no atomics and no locks.
+//
+// Embedding the pairing-heap triple directly in State keeps Pin, Unpin, PublishWatermark,
+// and SnapshotPins independent of total parked contexts on the cooperator without
+// allocating: Insert and MinEpoch are O(1), and Remove is amortized O(log K) in the number
+// of actively pinned contexts K (O(1) for the common K <= 2 case).
+//
+struct ApplicationPinHeap
+{
+    bool Empty() const { return m_root == nullptr; }
+
+    size_t Count() const { return m_count; }
+
+    Epoch MinEpoch() const
+    {
+        return m_root ? m_root->application : Epoch::Alive();
+    }
+
+    void Insert(State* node, Epoch epoch)
+    {
+        assert(node != nullptr);
+        assert(!node->m_appLinked);
+        assert(!epoch.IsUnpinned());
+        node->application = epoch;
+        node->m_appChild = nullptr;
+        node->m_appNext = nullptr;
+        node->m_appPrev = nullptr;
+        node->m_appLinked = true;
+        ++m_count;
+        m_root = Meld(m_root, node);
+        m_root->m_appPrev = nullptr;
+    }
+
+    // Remove a node from the heap and reset node->application to Epoch::Unpinned().
+    // Idempotent: a no-op if the node is not currently linked, so ~Context cleanup
+    // paths remain unconditionally safe.
+    //
+    void Remove(State* node);
+
+    // Heap-order, back-link, and count check. A test/debug helper, not used on any hot path.
+    //
+    bool Validate() const;
+
+private:
+    static State* Meld(State* a, State* b)
+    {
+        if (!a) return b;
+        if (!b) return a;
+        if (a->application <= b->application)
+        {
+            AddChild(a, b);
+            return a;
+        }
+        AddChild(b, a);
+        return b;
+    }
+
+    static void AddChild(State* parent, State* child)
+    {
+        child->m_appPrev = parent;
+        child->m_appNext = parent->m_appChild;
+        if (parent->m_appChild)
+        {
+            parent->m_appChild->m_appPrev = child;
+        }
+        parent->m_appChild = child;
+    }
+
+    static State* MergePairs(State* first);
+
+    State* m_root{nullptr};
+    size_t m_count{0};
 };
 
 } // end namespace coop::epoch

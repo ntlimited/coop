@@ -213,15 +213,15 @@ struct Manager
     PinSnapshot SnapshotPins();
 
 private:
-    // Recompute the minimum pinned epoch across all contexts on m_cooperator and publish
-    // it. When m_externalWatermark is set, publishes there (external model). Otherwise
-    // publishes to m_cooperator->m_epochWatermark (standalone model, e.g. tests).
+    // Recompute the minimum pinned epoch from m_cooperator's active traversal count,
+    // application-pin pairing heap, and this Manager's managed pins, then publish it to
+    // m_cooperator->m_epochWatermark (and m_externalWatermark when attached).
     //
     void PublishWatermark();
 
     // True for the Manager the cooperator itself holds (Cooperator::m_epochMgr). Only that
-    // Manager's scan sees every pin on the cooperator, so only it may write or use
-    // Cooperator::m_epochExact.
+    // Manager sees both the cooperator's context pins and its own managed-pin list, so only it
+    // may write or restore Cooperator::m_epochExact.
     //
     bool IsOwnManager() const;
 
@@ -233,7 +233,7 @@ private:
     Epoch m_current{Epoch{1}};  // starts at 1; Epoch::Unpinned() (0) means "not pinned"
 
     // Back-pointer to the owning cooperator. Set in the Manager constructor from
-    // Cooperator::thread_cooperator. Used to publish the watermark and to scan contexts.
+    // Cooperator::thread_cooperator. Used to access active-pin state and publish the watermark.
     //
     Cooperator* m_cooperator;
 

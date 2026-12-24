@@ -1543,11 +1543,34 @@ TEST(EpochWatermarkTest, OwnManagerScanDoesNotHideSecondManagedPinFromSecondLook
     });
 }
 
-// The fast path is taken for the cooperator's own Manager and not for any other. A pin written
-// straight into a context's State (which the contract forbids; only a scan may add a pin) is
-// invisible to an Exit that restores the word and visible to one that scans, so the published
-// value says which of the two ran. This also guards the fast path against being silently dead,
-// which no other case can see.
+namespace coop
+{
+
+struct EpochWatermarkTestAccess
+{
+    static epoch::ApplicationPinHeap& ApplicationPins(Cooperator* co)
+    {
+        return co->m_applicationPins;
+    }
+
+    static size_t ActiveTraversalPins(Cooperator const* co)
+    {
+        return co->m_activeTraversalPins;
+    }
+
+    static bool ValidateHeap(Cooperator const* co)
+    {
+        return co->m_applicationPins.Validate();
+    }
+};
+
+} // end namespace coop
+
+// The fast path is taken for the cooperator's own Manager and not for any other. A pin inserted
+// directly into the cooperator's ApplicationPinHeap (which the contract forbids; only Manager::Pin
+// may add a pin) is invisible to an Exit that restores m_epochExact and visible to one that
+// recomputes, so the published value says which of the two ran. This also guards the fast path
+// against being silently dead, which no other case can see.
 //
 TEST(EpochWatermarkTest, ExitRestoresOnlyThroughOwnManager)
 {
@@ -1556,22 +1579,367 @@ TEST(EpochWatermarkTest, ExitRestoresOnlyThroughOwnManager)
         ParkedContext reader(driver), other(driver);
         coop::epoch::Manager second(driver->GetCooperator());
         mgr.Pin(other.ctx, Epoch{1});
-        mgr.Unpin(other.ctx);   // an own-Manager scan: the word is the exact minimum, Alive()
-        other.ctx->m_epochState.application = Epoch{9};
+        mgr.Unpin(other.ctx);   // an own-Manager evaluation: m_epochExact is Alive()
+        coop::EpochWatermarkTestAccess::ApplicationPins(driver->GetCooperator())
+            .Insert(&other.ctx->m_epochState, Epoch{9});
         for (int i = 0; i < 3; ++i)   // the word survives its own restores
         {
             mgr.Enter(reader.ctx);
             mgr.Exit(reader.ctx);
-            EXPECT_EQ(Watermark(driver), Epoch::Alive()) << "own Manager scanned in round " << i;
+            EXPECT_EQ(Watermark(driver), Epoch::Alive())
+                << "own Manager recomputed in round " << i;
         }
         second.Enter(reader.ctx);
         second.Exit(reader.ctx);
         EXPECT_EQ(Watermark(driver), Epoch{9}) << "second Manager restored the word";
         mgr.Enter(reader.ctx);
         mgr.Exit(reader.ctx);
-        EXPECT_EQ(Watermark(driver), Epoch{9}) << "the second Manager's scan left a word behind";
-        other.ctx->m_epochState.application = Epoch::Unpinned();
+        EXPECT_EQ(Watermark(driver), Epoch{9})
+            << "the second Manager's recomputation left a word behind";
+        coop::EpochWatermarkTestAccess::ApplicationPins(driver->GetCooperator())
+            .Remove(&other.ctx->m_epochState);
         reader.Release(driver); other.Release(driver);
+    });
+}
+
+// Pin and unpin across many contexts in ascending, descending, duplicate-epoch, and randomized
+// orders while 1,024 idle unpinned contexts sit parked on the cooperator. Verifies the published
+// watermark, SafeEpoch(), SnapshotPins(), and pairing-heap structural invariants at every step.
+//
+TEST(EpochWatermarkTest, ApplicationPinHeapOrdersWith1024ParkedContexts)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        constexpr size_t kParkedCount = 1024;
+        constexpr size_t kActivePool = 32;
+        for (int i = 0; i < 250; ++i) mgr.Advance();
+
+        auto* co = driver->GetCooperator();
+        coop::Signal releaseAll(driver);
+        std::vector<coop::Context*> parked(kParkedCount, nullptr);
+        size_t exitedCount = 0;
+
+        coop::SpawnConfiguration smallStack{.stackSize = 4096};
+        for (size_t i = 0; i < kParkedCount; ++i)
+        {
+            ASSERT_TRUE(co->Spawn(smallStack, [&, i](coop::Context* self)
+            {
+                parked[i] = self;
+                releaseAll.Wait(self);
+                ++exitedCount;
+            }));
+        }
+
+        std::vector<coop::Context*> pool(kActivePool);
+        for (size_t i = 0; i < kActivePool; ++i)
+        {
+            pool[i] = parked[i * (kParkedCount / kActivePool)];
+            ASSERT_NE(pool[i], nullptr);
+        }
+
+        std::vector<uint64_t> activeEpoch(kActivePool, 0);
+        auto checkInvariants = [&](char const* phase)
+        {
+            uint64_t expectedMin = UINT64_MAX;
+            size_t expectedCount = 0;
+            for (uint64_t e : activeEpoch)
+            {
+                if (e != 0)
+                {
+                    ++expectedCount;
+                    expectedMin = std::min(expectedMin, e);
+                }
+            }
+            Epoch const want{expectedMin};
+            EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co)) << phase;
+            EXPECT_EQ(Watermark(driver), want) << phase;
+            EXPECT_EQ(mgr.SafeEpoch(), want) << phase;
+            auto const snap = mgr.SnapshotPins();
+            EXPECT_EQ(snap.traversalPins, 0u) << phase;
+            EXPECT_EQ(snap.oldestTraversal, Epoch::Alive()) << phase;
+            EXPECT_EQ(snap.applicationPins, expectedCount) << phase;
+            EXPECT_EQ(snap.oldestApplication, want) << phase;
+        };
+
+        checkInvariants("initial");
+
+        // 1. Ascending pin order, then interleaved middle/root/tail unpins.
+        //
+        for (size_t i = 0; i < kActivePool; ++i)
+        {
+            uint64_t const ep = 10 + i * 5;
+            activeEpoch[i] = ep;
+            mgr.Pin(pool[i], Epoch{ep});
+            checkInvariants("ascending-pin");
+        }
+        static constexpr size_t kInterleavedOrder[kActivePool] = {
+            15, 0, 31, 7, 1, 2, 24, 8, 16, 3, 19, 4, 28, 11, 5, 6,
+            22, 9, 10, 29, 12, 13, 27, 14, 17, 18, 30, 20, 21, 23, 25, 26
+        };
+        for (size_t idx : kInterleavedOrder)
+        {
+            activeEpoch[idx] = 0;
+            mgr.Unpin(pool[idx]);
+            checkInvariants("ascending-unpin");
+        }
+
+        // 2. Descending pin order (each pin becomes the new root), then reverse removal.
+        //
+        for (size_t i = 0; i < kActivePool; ++i)
+        {
+            uint64_t const ep = 200 - i * 4;
+            activeEpoch[i] = ep;
+            mgr.Pin(pool[i], Epoch{ep});
+            checkInvariants("descending-pin");
+        }
+        for (size_t i = kActivePool; i-- > 0;)
+        {
+            activeEpoch[i] = 0;
+            mgr.Unpin(pool[i]);
+            checkInvariants("descending-unpin");
+        }
+
+        // 3. Duplicate epochs (multiple contexts sharing each epoch tier).
+        //
+        static constexpr uint64_t kTiers[4] = {25, 40, 25, 60};
+        for (size_t i = 0; i < kActivePool; ++i)
+        {
+            uint64_t const ep = kTiers[i % 4];
+            activeEpoch[i] = ep;
+            mgr.Pin(pool[i], Epoch{ep});
+            checkInvariants("duplicate-pin");
+        }
+        // Remove every Epoch{25} pin one by one; watermark must hold at 25 until the last leaves.
+        //
+        for (size_t i = 0; i < kActivePool; ++i)
+        {
+            if (activeEpoch[i] == 25)
+            {
+                activeEpoch[i] = 0;
+                mgr.Unpin(pool[i]);
+                checkInvariants("duplicate-unpin-25");
+            }
+        }
+        EXPECT_EQ(Watermark(driver), Epoch{40});
+        for (size_t i = 0; i < kActivePool; ++i)
+        {
+            if (activeEpoch[i] != 0)
+            {
+                activeEpoch[i] = 0;
+                mgr.Unpin(pool[i]);
+                checkInvariants("duplicate-unpin-rest");
+            }
+        }
+
+        // 4. Deterministic pseudo-random non-monotonic churn with duplicates.
+        //
+        std::mt19937_64 rng(0x5eed'1024ULL);
+        for (size_t step = 0; step < 2000; ++step)
+        {
+            size_t const idx = static_cast<size_t>(rng() % kActivePool);
+            if (activeEpoch[idx] == 0)
+            {
+                // Small domain [1..16] forces frequent ties at the minimum.
+                //
+                uint64_t const ep = 1 + (rng() % 16);
+                activeEpoch[idx] = ep;
+                mgr.Pin(pool[idx], Epoch{ep});
+            }
+            else
+            {
+                activeEpoch[idx] = 0;
+                mgr.Unpin(pool[idx]);
+            }
+            checkInvariants("random-churn");
+        }
+
+        for (size_t i = 0; i < kActivePool; ++i)
+        {
+            if (activeEpoch[i] != 0)
+            {
+                activeEpoch[i] = 0;
+                mgr.Unpin(pool[i]);
+            }
+        }
+        checkInvariants("drained");
+
+        releaseAll.Notify(driver, false);
+        while (exitedCount < kParkedCount)
+        {
+            driver->Yield(true);
+        }
+        driver->Yield(true);
+    });
+}
+
+// Overlapping traversals combined with application pins, managed pins, and a secondary Manager.
+//
+TEST(EpochWatermarkTest, OverlappingTraversalsWithApplicationPinsAndSecondManager)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 30; ++i) mgr.Advance();
+        ParkedContext c1(driver), c2(driver), appA(driver), appB(driver);
+
+        // Overlapping traversals while application pins change underneath.
+        //
+        mgr.Pin(appA.ctx, Epoch{20});
+        mgr.Pin(appB.ctx, Epoch{11});
+        EXPECT_EQ(Watermark(driver), Epoch{11});
+
+        mgr.Enter(c1.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        auto snap = mgr.SnapshotPins();
+        EXPECT_EQ(snap.traversalPins, 1u);
+        EXPECT_EQ(snap.oldestTraversal, Epoch{1});
+        EXPECT_EQ(snap.applicationPins, 2u);
+        EXPECT_EQ(snap.oldestApplication, Epoch{11});
+
+        mgr.Enter(c2.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        snap = mgr.SnapshotPins();
+        EXPECT_EQ(snap.traversalPins, 2u);
+        EXPECT_EQ(snap.oldestTraversal, Epoch{1});
+
+        // First traversal exits while c2 remains open: watermark must stay at 1.
+        //
+        mgr.Exit(c1.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        EXPECT_EQ(mgr.SnapshotPins().traversalPins, 1u);
+
+        // Remove the Epoch{11} pin while c2 is still traversing; final Exit must land on 20.
+        //
+        mgr.Unpin(appB.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        mgr.Exit(c2.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{20});
+        EXPECT_EQ(mgr.SnapshotPins().traversalPins, 0u);
+        EXPECT_EQ(mgr.SnapshotPins().oldestTraversal, Epoch::Alive());
+
+        // Cross-Manager overlapping traversals with a managed pin on each Manager.
+        //
+        coop::epoch::Manager second(driver->GetCooperator());
+        for (int i = 0; i < 30; ++i) second.Advance();
+        coop::epoch::ManagedPin ownManaged, secondManaged;
+        mgr.Pin(ownManaged, Epoch{8});
+        coop::epoch::SetManager(&second);
+        second.Pin(secondManaged, Epoch{14});
+        coop::epoch::SetManager(&mgr);
+
+        mgr.Enter(c1.ctx);
+        second.Enter(c2.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        EXPECT_EQ(mgr.SnapshotPins().traversalPins, 2u);
+        EXPECT_EQ(second.SnapshotPins().traversalPins, 2u);
+
+        // Exit c1 via second and c2 via own Manager: own Manager must publish min(20, 8) = 8.
+        //
+        second.Exit(c1.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        mgr.Exit(c2.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{8});
+
+        // Now reverse the exit order so second finishes last: second publishes min(20, 14) = 14,
+        // and a subsequent lookup on own Manager repairs back to 8.
+        //
+        mgr.Enter(c1.ctx);
+        second.Enter(c2.ctx);
+        mgr.Exit(c1.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        second.Exit(c2.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{14});
+
+        mgr.Enter(c1.ctx);
+        mgr.Exit(c1.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{8});
+
+        coop::epoch::SetManager(&second);
+        second.Unpin(secondManaged);
+        coop::epoch::SetManager(&mgr);
+        mgr.Unpin(ownManaged);
+        mgr.Unpin(appA.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+
+        c1.Release(driver);
+        c2.Release(driver);
+        appA.Release(driver);
+        appB.Release(driver);
+    });
+}
+
+// Contexts dying while holding application pins (minimum, duplicate-minimum, and non-minimum)
+// while other contexts remain pinned. Destruction must unlink the dying context from the
+// pairing heap immediately without dangling pointers, leave the published watermark stale-low,
+// and allow the next publication to heal to the exact remaining minimum.
+//
+TEST(EpochWatermarkTest, ContextDiedHoldingApplicationPinWhileOtherPinsRemain)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 30; ++i) mgr.Advance();
+        auto* co = driver->GetCooperator();
+
+        ParkedContext doomedMin(driver);
+        ParkedContext doomedDup(driver);
+        ParkedContext survivorDup(driver);
+        ParkedContext doomedHigh(driver);
+        ParkedContext reader(driver);
+
+        mgr.Pin(doomedMin.ctx, Epoch{5});
+        mgr.Pin(doomedDup.ctx, Epoch{12});
+        mgr.Pin(survivorDup.ctx, Epoch{12});
+        mgr.Pin(doomedHigh.ctx, Epoch{25});
+        EXPECT_EQ(Watermark(driver), Epoch{5});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+
+        // 1. Minimum holder dies: watermark stays stale-low at 5, heap immediately reflects 12.
+        //
+        doomedMin.Release(driver);
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch{5});
+        auto snap = mgr.SnapshotPins();
+        EXPECT_EQ(snap.applicationPins, 3u);
+        EXPECT_EQ(snap.oldestApplication, Epoch{12});
+
+        // A traversal heals the published watermark to 12 (not Alive()).
+        //
+        mgr.Enter(reader.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        // 2. One of two duplicate-minimum holders dies: minimum remains 12.
+        //
+        doomedDup.Release(driver);
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        snap = mgr.SnapshotPins();
+        EXPECT_EQ(snap.applicationPins, 2u);
+        EXPECT_EQ(snap.oldestApplication, Epoch{12});
+        mgr.Enter(reader.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        // 3. Non-minimum holder dies while survivorDup still holds 12.
+        //
+        doomedHigh.Release(driver);
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        snap = mgr.SnapshotPins();
+        EXPECT_EQ(snap.applicationPins, 1u);
+        EXPECT_EQ(snap.oldestApplication, Epoch{12});
+        mgr.Enter(reader.ctx);
+        mgr.Exit(reader.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        // 4. Survivor unpins normally: watermark reaches Alive().
+        //
+        mgr.Unpin(survivorDup.ctx);
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        snap = mgr.SnapshotPins();
+        EXPECT_EQ(snap.applicationPins, 0u);
+        EXPECT_EQ(snap.oldestApplication, Epoch::Alive());
+
+        survivorDup.Release(driver);
+        reader.Release(driver);
     });
 }
 

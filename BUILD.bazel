@@ -353,6 +353,7 @@ cc_binary(
         "benchmarks/bench_ssl.cpp",
         "benchmarks/bench_http.cpp",
         "benchmarks/bench_perf.cpp",
+        "benchmarks/bench_epoch.cpp",
     ],
     copts = COOP_COPTS,
     deps = [":coop", "@google_benchmark//:benchmark_main"],

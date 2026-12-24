@@ -25,6 +25,184 @@ bool Manager::IsCurrentThreadManager() const
         && Cooperator::thread_cooperator == m_cooperator;
 }
 
+// ---- ApplicationPinHeap ----
+
+State* ApplicationPinHeap::MergePairs(State* first)
+{
+    if (!first)
+    {
+        return nullptr;
+    }
+
+    // Pass 1: meld consecutive pairs left to right, pushing each merged subtree onto a
+    // temporary stack threaded through m_appNext.
+    //
+    State* stack = nullptr;
+    State* cur = first;
+    while (cur)
+    {
+        State* a = cur;
+        State* b = a->m_appNext;
+        if (b)
+        {
+            cur = b->m_appNext;
+            a->m_appNext = a->m_appPrev = nullptr;
+            b->m_appNext = b->m_appPrev = nullptr;
+            State* merged = Meld(a, b);
+            merged->m_appNext = stack;
+            stack = merged;
+        }
+        else
+        {
+            cur = nullptr;
+            a->m_appPrev = nullptr;
+            a->m_appNext = stack;
+            stack = a;
+        }
+    }
+
+    // Pass 2: fold the stack right to left into a single tree.
+    //
+    State* result = nullptr;
+    while (stack)
+    {
+        State* next = stack->m_appNext;
+        stack->m_appNext = nullptr;
+        stack->m_appPrev = nullptr;
+        result = Meld(result, stack);
+        stack = next;
+    }
+    return result;
+}
+
+void ApplicationPinHeap::Remove(State* node)
+{
+    if (!node || !node->m_appLinked)
+    {
+        return;
+    }
+    node->m_appLinked = false;
+    node->application = Epoch::Unpinned();
+    assert(m_count > 0);
+    --m_count;
+
+    if (node == m_root)
+    {
+        m_root = MergePairs(node->m_appChild);
+        if (m_root)
+        {
+            m_root->m_appPrev = nullptr;
+        }
+    }
+    else
+    {
+        // Unlink the node from its parent's child list. m_appPrev is the parent when the node is
+        // the leftmost child, otherwise a left sibling.
+        //
+        if (node->m_appPrev->m_appChild == node)
+        {
+            node->m_appPrev->m_appChild = node->m_appNext;
+        }
+        else
+        {
+            node->m_appPrev->m_appNext = node->m_appNext;
+        }
+        if (node->m_appNext)
+        {
+            node->m_appNext->m_appPrev = node->m_appPrev;
+        }
+
+        State* sub = MergePairs(node->m_appChild);
+        if (sub)
+        {
+            sub->m_appPrev = nullptr;
+        }
+        m_root = Meld(m_root, sub);
+        if (m_root)
+        {
+            m_root->m_appPrev = nullptr;
+        }
+    }
+
+    node->m_appChild = nullptr;
+    node->m_appNext = nullptr;
+    node->m_appPrev = nullptr;
+}
+
+bool ApplicationPinHeap::Validate() const
+{
+    if (!m_root)
+    {
+        return m_count == 0;
+    }
+    if (m_root->m_appPrev != nullptr || m_root->m_appNext != nullptr)
+    {
+        return false;
+    }
+
+    size_t seen = 0;
+    State const* cur = m_root;
+    bool descending = true;
+
+    while (true)
+    {
+        if (descending)
+        {
+            if (!cur->m_appLinked || cur->application.IsUnpinned())
+            {
+                return false;
+            }
+            if (++seen > m_count)
+            {
+                return false;
+            }
+
+            State const* prev = cur;
+            for (State const* c = cur->m_appChild; c; c = c->m_appNext)
+            {
+                if (c->m_appPrev != prev || c->application < cur->application)
+                {
+                    return false;
+                }
+                prev = c;
+            }
+
+            if (cur->m_appChild)
+            {
+                cur = cur->m_appChild;
+                continue;
+            }
+            if (cur->m_appNext)
+            {
+                cur = cur->m_appNext;
+                continue;
+            }
+            descending = false;
+        }
+        else
+        {
+            while (cur != m_root)
+            {
+                State const* prev = cur->m_appPrev;
+                bool const leftmost = (prev->m_appChild == cur);
+                cur = prev;
+                if (leftmost && cur->m_appNext)
+                {
+                    cur = cur->m_appNext;
+                    descending = true;
+                    break;
+                }
+            }
+            if (!descending)
+            {
+                break;
+            }
+        }
+    }
+
+    return seen == m_count;
+}
+
 // ---- Manager ----
 
 Manager::Manager()
@@ -72,36 +250,30 @@ bool Manager::IsOwnManager() const
 
 void Manager::PublishWatermark()
 {
-    // Scan all contexts on the local cooperator (same-thread, no atomic reads needed for State).
-    // Store the result atomically so remote cooperators can read it via SafeEpoch().
+    // Every live traversal pins Epoch{1}, the domain floor, so any active traversal fixes the
+    // minimum at 1 immediately. Otherwise the cooperator's pairing-heap root gives the oldest
+    // context application pin in O(1), refined by this Manager's context-independent pins.
     //
-    Epoch safe = Epoch::Alive();
+    Epoch safe = (m_cooperator->m_activeTraversalPins > 0)
+        ? Epoch{1}
+        : m_cooperator->m_applicationPins.MinEpoch();
 
-    m_cooperator->VisitContexts([&](Context* ctx) -> bool
+    if (safe > Epoch{1})
     {
-        epoch::State& state = ctx->m_epochState;
-        if (!state.traversal.IsUnpinned() && state.traversal < safe)
+        for (ManagedPin* pin = m_managedPinHead; pin; pin = pin->m_next)
         {
-            safe = state.traversal;
+            if (pin->m_epoch < safe)
+            {
+                safe = pin->m_epoch;
+            }
         }
-        if (!state.application.IsUnpinned() && state.application < safe)
-        {
-            safe = state.application;
-        }
-        return true;
-    });
-
-    for (ManagedPin* pin = m_managedPinHead; pin; pin = pin->m_next)
-    {
-        if (pin->m_epoch < safe)
-            safe = pin->m_epoch;
     }
 
-    // The scan sees every context slot on the cooperator but only this Manager's managed pins. For
-    // the cooperator's own Manager that is every pin there is, so the value is exactly the minimum
-    // at this moment and is what Exit may restore later. Any other Manager's scan omits the own
-    // Manager's managed pins, so what it publishes is not known to be the minimum and must not be
-    // restored.
+    // This evaluation sees every context pin on the cooperator plus this Manager's managed pins.
+    // For the cooperator's own Manager that is every pin there is, so the value is exact at this
+    // moment and Exit may restore it later. Any other Manager omits the own Manager's managed
+    // pins, so what it publishes is not known to be the cooperator-wide minimum and must not be
+    // cached.
     //
     m_cooperator->m_epochExact = IsOwnManager() ? safe : Epoch::Unpinned();
     Store(safe);
@@ -152,19 +324,16 @@ Epoch Manager::Enter(Context* ctx)
     // Because the traversal pin is itself Epoch{1} and no pin of any other kind
     // can be lower (a pin is never Unpinned and every epoch is >= 1), the
     // minimum over any set of pins that contains this one is exactly 1. Entry
-    // therefore publishes the floor directly instead of scanning every context
-    // on the cooperator: the cost of a traversal no longer grows with the
-    // number of idle contexts parked on the worker.
+    // increments the active traversal counter and publishes the floor directly.
+    // When another traversal is already open, m_epochExact is cleared so an
+    // earlier Exit cannot restore a pre-traversal value while a peer remains
+    // inside its traversal.
     //
     ctx->m_epochState.traversal = Epoch{1};
-
-    // m_epochExact already holds the minimum before this traversal. It stays valid for this
-    // traversal's Exit only while this is the sole open traversal; a published 1 means another
-    // traversal (or a pin at 1, or a pin leaked by a destroyed context) is present, and
-    // restoring the value at the other one's Exit would drop its pin.
-    //
-    if (m_cooperator->m_epochWatermark.load(std::memory_order_relaxed) == Epoch{1})
+    if (++m_cooperator->m_activeTraversalPins > 1)
+    {
         m_cooperator->m_epochExact = Epoch::Unpinned();
+    }
     Store(Epoch{1});
     // EBR entry handshake: publish the pin before the caller can load a
     // structure pointer. SafeEpoch's matching post-unlink fence prevents the
@@ -186,16 +355,20 @@ void Manager::Exit(Context* ctx)
     assert(!ctx->m_epochState.traversal.IsUnpinned()
            && "traversal epoch already unpinned; mismatched Exit/Guard lifetime");
     ctx->m_epochState.traversal = Epoch::Unpinned();
+    assert(m_cooperator->m_activeTraversalPins > 0);
+    if (--m_cooperator->m_activeTraversalPins > 0)
+    {
+        m_cooperator->m_epochExact = IsOwnManager() ? Epoch{1} : Epoch::Unpinned();
+        Store(Epoch{1});
+        return;
+    }
 
     // Above 1 (Unpinned() is 0), m_epochExact is the minimum over every pin that was present
-    // before this traversal entered, and nothing has changed them since: each change on the
-    // cooperator, through any Manager, runs a scan that overwrites it with that scan's result
-    // (1 while this traversal is open), and a second Enter, ~Manager or a context dying with a
-    // pin invalidates it. This traversal's pin was the only one added, so the pins that remain
-    // are the old ones minus any that vanished, and the saved value is at or below their
-    // minimum. A published value at or below the true minimum can only delay reclamation.
-    // The word is the own Manager's view (see PublishWatermark), so an Exit through any other
-    // Manager, like anything else, takes the exact scan of its own view.
+    // before this traversal entered, and nothing has changed them since: each pin mutation on
+    // the cooperator recomputes and overwrites m_epochExact (to 1 while this traversal was
+    // open), and overlapping traversals, ~Manager, SetExternalWatermark, or a context dying
+    // with a pin invalidates it. Restoring it directly keeps the single-traversal fast path on
+    // the watermark's own cache line without dereferencing the pairing-heap root.
     //
     Epoch const exact = m_cooperator->m_epochExact;
     if (exact > Epoch{1} && IsOwnManager())
@@ -219,10 +392,10 @@ void Manager::Pin(Context* ctx, Epoch epoch)
     assert(epoch <= m_current && "cannot pin at a future epoch");
     assert(ctx->m_epochState.application.IsUnpinned()
            && "application epoch already pinned; missing Unpin before Pin");
-    ctx->m_epochState.application = epoch;
+    m_cooperator->m_applicationPins.Insert(&ctx->m_epochState, epoch);
     PublishWatermark();
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    COOP_PERF_INC(Cooperator::thread_cooperator->GetPerfCounters(),
+    COOP_PERF_INC(m_cooperator->GetPerfCounters(),
         perf::Counter::EpochPin);
 }
 
@@ -237,9 +410,9 @@ void Manager::Unpin(Context* ctx)
     assert(ctx != nullptr && "epoch::Manager::Unpin requires a non-null context");
     assert(!ctx->m_epochState.application.IsUnpinned()
            && "application epoch already unpinned; mismatched Unpin");
-    ctx->m_epochState.application = Epoch::Unpinned();
+    m_cooperator->m_applicationPins.Remove(&ctx->m_epochState);
     PublishWatermark();
-    COOP_PERF_INC(Cooperator::thread_cooperator->GetPerfCounters(),
+    COOP_PERF_INC(m_cooperator->GetPerfCounters(),
         perf::Counter::EpochUnpin);
 }
 
@@ -321,32 +494,18 @@ void Manager::Retire(RetireEntry* entry)
 Manager::PinSnapshot Manager::SnapshotPins()
 {
     PinSnapshot snap{};
-    snap.oldestTraversal = Epoch::Alive();
-    snap.oldestApplication = Epoch::Alive();
-
-    m_cooperator->VisitContexts([&](Context* ctx) -> bool
-    {
-        epoch::State& state = ctx->m_epochState;
-        if (!state.traversal.IsUnpinned())
-        {
-            snap.traversalPins++;
-            if (state.traversal < snap.oldestTraversal)
-                snap.oldestTraversal = state.traversal;
-        }
-        if (!state.application.IsUnpinned())
-        {
-            snap.applicationPins++;
-            if (state.application < snap.oldestApplication)
-                snap.oldestApplication = state.application;
-        }
-        return true;
-    });
+    snap.traversalPins = m_cooperator->m_activeTraversalPins;
+    snap.oldestTraversal = snap.traversalPins > 0 ? Epoch{1} : Epoch::Alive();
+    snap.applicationPins = m_cooperator->m_applicationPins.Count();
+    snap.oldestApplication = m_cooperator->m_applicationPins.MinEpoch();
 
     for (ManagedPin* pin = m_managedPinHead; pin; pin = pin->m_next)
     {
         snap.applicationPins++;
         if (pin->m_epoch < snap.oldestApplication)
+        {
             snap.oldestApplication = pin->m_epoch;
+        }
     }
 
     return snap;

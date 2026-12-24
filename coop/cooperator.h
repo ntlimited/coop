@@ -662,13 +662,22 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
 
     // The value of m_epochWatermark when it is known to equal the minimum over every pin this
     // cooperator's own Manager (m_epochMgr) can see, because the last writer of the watermark was
-    // that Manager's full scan (or an Exit that restored such a value); Unpinned() when it is not
-    // known (any other Manager scanned, a Manager was destroyed, or a context died holding an
-    // application pin). Written and read only by m_epochMgr, plus the clears in ~Manager,
+    // that Manager's evaluation (or an Exit that restored such a value); Unpinned() when it is not
+    // known (any other Manager published, a Manager was destroyed, or a context died holding a
+    // pin). Written and read only by m_epochMgr, plus the clears in ~Manager,
     // SetExternalWatermark and Context::~Context. Owner-thread only, on the watermark's line.
     // See coop/epoch/CLAUDE.md.
     //
     epoch::Epoch                        m_epochExact{epoch::Epoch::Alive()};
+
+    // Active context pins on this cooperator, shared across any Manager bound to it. Every live
+    // traversal pins Epoch{1}, so a counter suffices to hold the watermark at 1 while traversals
+    // overlap; application pins carry arbitrary snapshot epochs and link Context::m_epochState
+    // into m_applicationPins so watermark recomputation and SnapshotPins are O(1) in total
+    // parked contexts. Kept on the watermark cache line alongside m_epochExact.
+    //
+    size_t                              m_activeTraversalPins{0};
+    epoch::ApplicationPinHeap           m_applicationPins{};
 
     // Per-cooperator epoch manager. Constructed with this* so it can be a member even before
     // thread_cooperator is set. Declared after m_epochWatermark so its destructor (which resets
@@ -684,6 +693,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // super complex as it is right now.
     //
     friend struct TieredWakeTestAccess;
+    friend struct EpochWatermarkTestAccess;
     friend struct Context;
     friend class work::Grid;
     friend struct epoch::Manager;

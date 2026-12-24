@@ -86,6 +86,16 @@ model with the current `Connection::Sendfile` path in one process.
 Build the `bench_http_file` CMake/Bazel target, then run it from the certificate directory;
 its optional argument selects repetitions (default 7). Numbered reports record exact commands.
 
+### Epoch
+Filter: `--filter='BM_Epoch_'`
+
+| Benchmark | Measures |
+|-----------|----------|
+| `BM_Epoch_PinUnpin_Parked` | Application `Pin` + `Unpin` latency with 0–4096 parked contexts |
+| `BM_Epoch_Guard_Parked` | Sole `Guard` (`Enter` + `Exit`) latency with 0–4096 parked contexts |
+| `BM_Epoch_OverlappingGuard_Parked` | `Guard` (`Enter` + `Exit`) while a sibling holds a traversal pin, 0–4096 parked contexts |
+| `BM_Epoch_SnapshotPins_Parked` | `SnapshotPins()` query latency with 0–4096 parked contexts |
+
 ## Coding Standards
 
 ### Naming Convention

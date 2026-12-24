@@ -20,20 +20,33 @@ called by the writer to separate batches of retirements.
 
 ### Per-context pin state (`State`, `epoch.h`)
 
-Each context carries a `State` in its `ContextVar` slot (file-scope `s_state` in `epoch.cpp`).
-Two independent slots, each pinned at an epoch value or zero (unpinned):
+Each `Context` embeds an `epoch::State` (`Context::m_epochState`) with two independent pin slots,
+each holding an epoch value or zero (`Epoch::Unpinned()`):
 
 - `traversal` — short-lived, managed by `Manager::Enter`/`Exit` or `Guard`. Held for the
-  duration of a single data-structure traversal. Set to the domain floor (epoch 1) on entry,
+  duration of a single data-structure traversal. Set to the domain floor (`Epoch{1}`) on entry,
   cleared to zero on exit. This is intentionally a conservative quiescence marker because
   manager-local current counters are not a shared numeric epoch domain.
 
 - `application` — long-lived, managed explicitly by the application. Held for the duration
   of a transaction or snapshot. Set to an epoch supplied by the caller (`Pin`), cleared by
-  `Unpin`. Coop internals never touch this slot.
+  `Unpin`. Coop internals never touch this slot. Applications that need snapshot ownership
+  decoupled from any single `Context` lifetime use an intrusive `ManagedPin` registered on
+  `Manager` instead.
 
-`SafeEpoch` scans all contexts on the cooperator and returns the minimum non-zero value
-across both slots. If no context is pinned, it returns `UINT64_MAX` (everything reclaimable).
+A cooperator may host hundreds or thousands of parked contexts whose stack segments are cold in
+cache, while only active pins constrain reclamation. Active context pins are therefore tracked
+intrusively on `Cooperator` rather than discovered by walking `m_contexts`:
+
+- `Cooperator::m_activeTraversalPins` counts live context traversals. Because every traversal pins
+  `Epoch{1}`, a non-zero count immediately fixes the cooperator's minimum at `Epoch{1}`.
+- `Cooperator::m_applicationPins` (`ApplicationPinHeap`) is an intrusive pairing heap threaded
+  through `State` and keyed by `State::application`. `Insert` (`Pin`), `MinEpoch`
+  (`PublishWatermark`, `SnapshotPins`), and `Count` (`SnapshotPins`) are $O(1)$; `Remove`
+  (`Unpin`, or `~Context` of a context dying while pinned) is amortized $O(\log K)$ in the number
+  of actively pinned contexts $K$, never touching unpinned contexts and never allocating.
+- `Manager::m_managedPinHead` links only actively pinned `ManagedPin` instances owned by that
+  `Manager`.
 
 ### Retire queue (`RetireEntry`, `Manager`)
 
@@ -100,58 +113,69 @@ manager.Reclaim();                    // may now free node if retired
 
 ### Watermark publish protocol
 
-`PublishWatermark()` is called after every pin/unpin (`Pin`, `Unpin`, the managed variants and,
-unless it can restore the exact value described below, `Exit`). `Enter` publishes without scanning:
-the traversal pin is `Epoch{1}`, and no pin of any
-kind is lower (every pinned epoch is at least 1), so the minimum over any set containing it is
-exactly 1. Entry cost is therefore independent of how many contexts are parked on the cooperator.
+`PublishWatermark()` recomputes and publishes the local cooperator's minimum pinned epoch after
+every application pin change (`Pin`, `Unpin`, and the `ManagedPin` overloads) and on any `Exit`
+that cannot take a direct fast path:
 
-A full recomputation does the following:
+1. If `m_cooperator->m_activeTraversalPins > 0`, the minimum is `Epoch{1}`.
+2. Otherwise start from `m_cooperator->m_applicationPins.MinEpoch()` ($O(1)$ pairing-heap root,
+   or `Epoch::Alive()` when empty) and take the minimum across `m_managedPinHead`.
+3. Record `m_epochExact` (when publishing from the cooperator's own `Manager`; clear to
+   `Unpinned()` otherwise) and `release`-store the watermark into `Cooperator::m_epochWatermark`
+   (plus `m_externalWatermark` when attached).
+4. On reader entry (`Enter` and `Pin`), execute a `seq_cst` fence after publishing so the pin is
+   globally ordered before any subsequent structure-pointer load.
 
-1. Scan all contexts on the local cooperator — `State` fields are non-atomic (same thread).
-2. Compute `min(traversal, application)` across all contexts, defaulting to `Alive()`.
-3. `release`-store the result into `Cooperator::m_epochWatermark`.
-4. On reader entry, execute a `seq_cst` fence before the caller may load a structure pointer.
+`Enter` increments `m_activeTraversalPins`, publishes `Epoch{1}` directly without consulting the
+heap or managed pins, and executes the `seq_cst` entry fence. Every watermark update and
+`SnapshotPins()` query is therefore independent of the total number of contexts parked on the
+cooperator.
 
-### Exit restores the pre-traversal watermark when it provably still holds
+### Exit fast paths and `m_epochExact`
 
-A lookup's `Exit` would otherwise rescan every context to find a minimum that, in the common case,
-equals the one published before `Enter`. The published watermark is a property of the cooperator,
-but a full scan sees every context slot and only the scanning `Manager`'s managed pins, so only the cooperator's own `Manager` (the one it
-holds, `Cooperator::m_epochMgr`) sees every pin. The word that lets `Exit` skip the scan lives next
-to the watermark, in `Cooperator::m_epochExact`, is written and read only by that own `Manager`, and
-is cleared by every other writer through one rule:
+When an `Exit` decrements `m_activeTraversalPins` and other traversals are still open
+(`m_activeTraversalPins > 0`), the minimum remains `Epoch{1}` and `Exit` stores `Epoch{1}`
+immediately.
 
-> `m_epochExact` is either `Unpinned()` (0, "not known") or the exact minimum over the pins visible
-> to the cooperator's own `Manager`'s scan at the moment the last full scan ran, with no pin added
-> since except traversal pins.
+When the last open traversal exits (`m_activeTraversalPins == 0`), even an $O(1)$
+`PublishWatermark()` would dereference the pairing-heap root on a cold parked context's stack and
+check `m_managedPinHead`. For the common non-overlapping lookup on the cooperator's own `Manager`
+(`Cooperator::m_epochMgr`), `Cooperator::m_epochExact` caches the pre-traversal minimum on the
+same cache line as `m_epochWatermark` so `Exit` can restore it directly.
 
-- A full scan by the own `Manager` (`PublishWatermark`, reached from every `Pin`/`Unpin`, managed or
-  not, and from an `Exit` that cannot restore) stores its result in `m_epochExact` as well as
-  publishing it. While a traversal is open that result is 1, so an `Exit` after any scan inside a
-  traversal sees "1" and scans again. A scan by any other `Manager` stores `Unpinned()`: it cannot
-  see the own `Manager`'s managed pins, so its result is not known to be the minimum.
-- `Enter` leaves `m_epochExact` alone and publishes 1, except that when the published watermark
-  already is 1 (another traversal, a pin at 1, or a pin leaked by a dead context) it clears the word,
-  because the other traversal's `Exit` must not restore a value that would drop this one's pin.
-- `Exit` through the own `Manager` publishes `m_epochExact` when it is above 1; otherwise, and always
-  through any other `Manager`, it runs the full scan of its own view.
-- `~Manager` (which resets the watermark to `Alive()` whatever the pins are), `SetExternalWatermark`,
-  and `Context::~Context` of a context that dies holding an application pin (the watermark is left
-  low) clear it, so the next `Exit` scans and repairs the published value.
+Because a `PublishWatermark()` evaluation sees every context pin on the cooperator plus only the
+calling `Manager`'s `m_managedPinHead`, only `Cooperator::m_epochMgr` sees every pin on a
+single-manager cooperator. `m_epochExact` is written and read only by that own `Manager` and
+cleared by every other writer under one invariant:
 
-Why the own `Manager`'s `Exit` may publish it: from the scan that wrote `m_epochExact = E` until this
-`Exit`, the only pin added is the traversal being exited (anything else would have run a scan, which
-overwrote the word, or invalidated it); every other pin was present at that scan, so it is at or
-above E, and pins that vanished only raise the minimum. E is therefore at or below the minimum over
-the pins visible to the own `Manager` after the traversal leaves. Publishing a value at or below
-that minimum can only delay reclamation, never allow a premature one. The word is exact over the
-pins visible to the own `Manager`'s scan, and only that `Manager` writes or reads it, so a second
-`Manager` on the same cooperator never causes a value to be restored that omits a pin: its scans and
-`Exit`s behave as if the word did not exist, and its `Pin`, `Unpin` and destructor clear the word.
-Pins that only a second `Manager` can see (its own managed pins) are outside the word's claim; its
-scans publish its own view, as they always did. A new writer of pins, the watermark or the external
-target must run a scan or clear the word.
+> `m_epochExact` is either `Unpinned()` (0, "not known") or the exact minimum over the pins
+> visible to `Cooperator::m_epochMgr` when `PublishWatermark()` last ran on it, with no pin added
+> or invalidated since except a single open traversal.
+
+- `PublishWatermark()` on the own `Manager` stores its result in `m_epochExact` as well as
+  publishing it (while a traversal is open that result is `Epoch{1}`, so a subsequent final `Exit`
+  sees `1` and recomputes). `PublishWatermark()` on any other `Manager` stores `Unpinned()`,
+  because its evaluation omits the own `Manager`'s managed pins.
+- `Enter` leaves `m_epochExact` intact for a sole traversal and clears it to `Unpinned()` whenever
+  another traversal is already active (`++m_activeTraversalPins > 1`).
+- Once `m_activeTraversalPins` reaches zero, `Exit` through the own `Manager` restores
+  `m_epochExact` directly when it is above `Epoch{1}`; otherwise, and always through any other
+  `Manager`, it runs `PublishWatermark()`.
+- `~Manager` (which resets the watermark to `Alive()` regardless of remaining pins),
+  `SetExternalWatermark`, and `Context::~Context` of a context dying while holding a traversal or
+  application pin all clear `m_epochExact` to `Unpinned()`. `Context::~Context` also decrements
+  `m_activeTraversalPins` and unlinks `m_epochState` from `m_applicationPins` so no dangling
+  pointer or phantom traversal count outlives the stack segment, while leaving the published
+  watermark low until the next publication heals it.
+
+Why the own `Manager`'s `Exit` may publish `m_epochExact`: from the evaluation that wrote
+`m_epochExact = E` until this `Exit`, the only pin added was the traversal now exiting (any other
+pin change ran `PublishWatermark()` and overwrote the word with `1` or `Unpinned()`, and any
+overlapping `Enter`, `~Manager`, `SetExternalWatermark`, or pinned-context death cleared it).
+Every remaining pin visible to the own `Manager` was present when `E` was computed and is
+therefore $\ge E$. Publishing a value at or below the true minimum can only delay reclamation,
+never allow a premature free. A second `Manager` on the same cooperator never restores the word,
+and its pin mutations and destructor clear it.
 
 Whether more than one `Manager` may exist per cooperator is a design question this document does not
 decide: production code builds one, and tests build second ones.

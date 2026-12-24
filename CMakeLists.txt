@@ -470,6 +470,7 @@ add_executable(coop_benchmarks
     benchmarks/bench_ssl.cpp
     benchmarks/bench_http.cpp
     benchmarks/bench_perf.cpp
+    benchmarks/bench_epoch.cpp
 )
 target_link_libraries(coop_benchmarks PRIVATE coop benchmark::benchmark_main)
 

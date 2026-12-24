@@ -187,3 +187,35 @@ static void BM_Scheduler_SpawnYieldExit(benchmark::State& state)
     });
 }
 BENCHMARK(BM_Scheduler_SpawnYieldExit);
+
+// ---------------------------------------------------------------------------
+// BM_Scheduler_SpawnYieldExit_StackSize — lifecycle cost across stack budgets
+// ---------------------------------------------------------------------------
+//
+// Exercises the full spawn/yield/exit lifecycle across explicit stack sizes from 16KB up to
+// consumer-configured 256KB and 512KB budgets so pool hit behavior and cache footprint are
+// priced directly at each tier.
+//
+static void BM_Scheduler_SpawnYieldExit_StackSize(benchmark::State& state)
+{
+    size_t const stackSize = static_cast<size_t>(state.range(0));
+    coop::SpawnConfiguration const cfg = {.priority = 0, .stackSize = stackSize};
+
+    RunBenchmark(state, [cfg](coop::Context* ctx, benchmark::State& state)
+    {
+        auto* co = ctx->GetCooperator();
+
+        for (auto _ : state)
+        {
+            coop::Coordinator coord(ctx);
+            co->Spawn(cfg, [&](coop::Context* child)
+            {
+                child->Yield(true);
+                coord.Release(child, false);
+            });
+            coord.Acquire(ctx);
+        }
+    });
+}
+BENCHMARK(BM_Scheduler_SpawnYieldExit_StackSize)
+    ->Arg(16384)->Arg(65536)->Arg(262144)->Arg(524288);

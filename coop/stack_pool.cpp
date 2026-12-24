@@ -52,14 +52,17 @@ void* StackPool::Allocate(size_t stackSize)
         return RawAllocate(stackSize);
     }
 
-    int idx = BucketIndex(stackSize);
+    int const idx = BucketIndex(stackSize);
     auto& bucket = m_buckets[idx];
 
-    if (bucket.head)
+    if (bucket.count > 0)
     {
-        auto* node = bucket.head;
-        bucket.head = node->next;
+        // Pop the most recently freed segment (LIFO) so steady spawn/exit traffic keeps
+        // reusing the hottest stack in cache and TLB.
+        //
         bucket.count--;
+        uint32_t const top = (bucket.head + bucket.count) & RING_MASK;
+        void* ptr = bucket.slots[top];
         m_cachedBytes -= sizeof(Context) + stackSize;
         m_hits++;
 
@@ -67,8 +70,8 @@ void* StackPool::Allocate(size_t stackSize)
         // malloc'd memory arrives clean; memory that never went back to the allocator does not, and
         // the pool exists precisely so that it does not. Hand it over clean.
         //
-        COOP_ASAN_UNPOISON(node, sizeof(Context) + stackSize);
-        return node;
+        COOP_ASAN_UNPOISON(ptr, sizeof(Context) + stackSize);
+        return ptr;
     }
 
     m_misses++;
@@ -83,29 +86,24 @@ void StackPool::Free(void* ptr, size_t stackSize)
         return;
     }
 
-    int idx = BucketIndex(stackSize);
+    int const idx = BucketIndex(stackSize);
     auto& bucket = m_buckets[idx];
+    uint32_t const cap = BucketCap(idx);
 
-    if (bucket.count >= MAX_PER_BUCKET)
+    if (bucket.count >= cap)
     {
-        // Evict the oldest (head) to make room for the new entry
+        // Evict the oldest entry at head (FIFO) so warm recent stacks stay cached while
+        // cold excess segments return to the OS or heap.
         //
-        auto* evict = bucket.head;
-        bucket.head = evict->next;
+        void* evict = bucket.slots[bucket.head];
+        bucket.head = (bucket.head + 1) & RING_MASK;
         bucket.count--;
         m_cachedBytes -= sizeof(Context) + stackSize;
         RawFree(evict, stackSize);
     }
 
-    // Overlay a FreeNode at the start of the dead allocation. Unpoison first: a context torn down
-    // with frames still live leaves redzones behind, and one of them can sit exactly where the link
-    // pointer goes.
-    //
-    COOP_ASAN_UNPOISON(ptr, sizeof(Context) + stackSize);
-
-    auto* node = static_cast<FreeNode*>(ptr);
-    node->next = bucket.head;
-    bucket.head = node;
+    uint32_t const tail = (bucket.head + bucket.count) & RING_MASK;
+    bucket.slots[tail] = ptr;
     bucket.count++;
     m_cachedBytes += sizeof(Context) + stackSize;
 }
@@ -114,16 +112,15 @@ void StackPool::Drain()
 {
     for (int i = 0; i < NUM_BUCKETS; i++)
     {
-        size_t size = BucketSize(i);
-        auto* node = m_buckets[i].head;
-        while (node)
+        auto& bucket = m_buckets[i];
+        size_t const size = BucketSize(i);
+        for (uint32_t k = 0; k < bucket.count; k++)
         {
-            auto* next = node->next;
-            RawFree(node, size);
-            node = next;
+            uint32_t const slot = (bucket.head + k) & RING_MASK;
+            RawFree(bucket.slots[slot], size);
         }
-        m_buckets[i].head = nullptr;
-        m_buckets[i].count = 0;
+        bucket.head = 0;
+        bucket.count = 0;
     }
     m_cachedBytes = 0;
 }
@@ -142,6 +139,8 @@ int StackPool::BucketIndex(size_t stackSize)
 {
     // stackSize must be a power of 2 in [MIN_STACK_SIZE, MAX_POOLED_STACK]
     //
+    assert(stackSize >= MIN_STACK_SIZE && stackSize <= MAX_POOLED_STACK);
+    assert((stackSize & (stackSize - 1)) == 0);
     int bits = __builtin_ctzl(stackSize);
     int idx = bits - 12;  // 12 = log2(4096)
     assert(idx >= 0 && idx < NUM_BUCKETS);
@@ -151,6 +150,16 @@ int StackPool::BucketIndex(size_t stackSize)
 size_t StackPool::BucketSize(int index)
 {
     return MIN_STACK_SIZE << index;
+}
+
+uint32_t StackPool::BucketCap(int index)
+{
+    assert(index >= 0 && index < NUM_BUCKETS);
+
+    // Caps scale so no bucket holds more than 32 segments or 4MB of idle stack memory
+    // per cooperator: 32 for 4KB..128KB, 16 for 256KB, 8 for 512KB, and 4 for 1MB.
+    //
+    return index <= 5 ? MAX_PER_BUCKET : (MAX_PER_BUCKET >> (index - 5));
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +195,11 @@ void* StackPool::RawAllocate(size_t stackSize)
 
 void StackPool::RawFree(void* ptr, size_t stackSize)
 {
+    // Clear any leftover fiber shadow state before unmapping so the kernel can recycle the
+    // virtual address range cleanly under AddressSanitizer.
+    //
+    COOP_ASAN_UNPOISON(ptr, sizeof(Context) + stackSize);
+
     static const size_t kPageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 
     size_t usable = sizeof(Context) + stackSize;
@@ -209,8 +223,10 @@ void* StackPool::RawAllocate(size_t stackSize)
     return storage;
 }
 
-void StackPool::RawFree(void* ptr, size_t)
+void StackPool::RawFree(void* ptr, size_t stackSize)
 {
+    COOP_ASAN_UNPOISON(ptr, sizeof(Context) + stackSize);
+    (void)stackSize;
     free(ptr);
 }
 

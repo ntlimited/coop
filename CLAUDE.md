@@ -121,12 +121,13 @@ Launch<MyHandler>(args...);
 ```
 
 ### StackPool (`coop/stack_pool.h`)
-Size-class allocator for context stack segments, owned by `Cooperator`. 6 power-of-2 buckets
-(4KB-128KB), eliminates mmap/malloc syscalls on the spawn/exit hot path. Stack sizes in
-`SpawnConfiguration` are transparently rounded up. The default is 16KB, or 64KB when compiled with
-AddressSanitizer to allow for instrumented frames and intercepted library calls. Explicit stack
-sizes and the `COOP_DEFAULT_STACK_SIZE` build override take precedence. See `coop/CLAUDE.md` for
-internals.
+Size-class allocator for context stack segments, owned by `Cooperator`. 9 power-of-2 buckets
+(4KB–1MB) with tiered retention caps and per-bucket circular rings (LIFO hot reuse, FIFO oldest
+eviction), eliminating mmap/malloc syscalls on the spawn/exit hot path across both runtime default
+and larger consumer stack budgets. Stack sizes in `SpawnConfiguration` are transparently rounded
+up. The default is 16KB, or 64KB when compiled with AddressSanitizer to allow for instrumented
+frames and intercepted library calls. Explicit stack sizes and the `COOP_DEFAULT_STACK_SIZE` build
+override take precedence. See `coop/CLAUDE.md` for internals.
 
 ### Spawn vs Launch (`coop/cooperator.h`)
 Two ways to create contexts:

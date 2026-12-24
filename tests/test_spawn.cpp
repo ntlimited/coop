@@ -751,7 +751,11 @@ TEST(SpawnTest, LaunchWhoseConstructorSpawns)
 TEST(SpawnTest, ContextStorageAlignment)
 {
     coop::StackPool pool;
-    for (size_t size : {size_t(4096), size_t(16384), size_t(131072), size_t(262144)})
+    // Exercise min/default/large pooled buckets (up to 1MB) plus an unpooled 2MB bypass size.
+    //
+    for (size_t size :
+         {size_t(4096), size_t(16384), size_t(131072), size_t(262144), size_t(1048576),
+          size_t(2097152)})
     {
         for (int round = 0; round < 64; ++round)
         {
@@ -783,7 +787,9 @@ TEST(SpawnTest, EveryContextAlignedAcrossPoolReuse)
         [](coop::Context* ctx)
         {
             EXPECT_EQ(reinterpret_cast<uintptr_t>(ctx) % alignof(coop::Context), 0u);
-            for (size_t size : {size_t(4096), size_t(16384), size_t(131072), size_t(262144)})
+            for (size_t size :
+                 {size_t(4096), size_t(16384), size_t(131072), size_t(262144), size_t(1048576),
+                  size_t(2097152)})
             {
                 for (int round = 0; round < 64; ++round)
                 {

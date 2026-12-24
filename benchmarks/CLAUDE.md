@@ -49,6 +49,7 @@ Filter: `--filter='BM_Scheduler_|BM_Coop_|BM_Pthread_|BM_AcquireRelease|BM_Coord
 | `BM_Scheduler_Yield_Scaled` | Yield cost at 1–64 contexts |
 | `BM_Scheduler_Yield_Direct` | directYield fastpath off vs on, at 2–64 contexts (items/s ≈ switches/s) |
 | `BM_Scheduler_SpawnYieldExit` | Full context lifecycle |
+| `BM_Scheduler_SpawnYieldExit_StackSize` | Full context lifecycle at 16KB–512KB stack sizes |
 | `BM_AcquireRelease` | Uncontended coordinator fast path |
 | `BM_AcquireRelease_Contended` | Contended coordinator |
 

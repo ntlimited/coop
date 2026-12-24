@@ -8,14 +8,19 @@ fast paths. For API surface and usage patterns, see the top-level `CLAUDE.md`.
 Size-class allocator for context stack segments, owned by `Cooperator`. Eliminates
 `mmap`/`munmap` (debug) or `posix_memalign`/`free` (release) syscalls on the spawn/exit hot path.
 
-**Buckets**: 6 power-of-2 sizes from 4KB to 128KB. Requests are rounded up via
-`RoundUpStackSize()`. Allocations larger than 128KB bypass the pool. Each bucket caches up to
-32 freed segments via an intrusive `FreeNode*` overlay on dead memory.
+**Buckets**: 9 power-of-2 sizes from 4KB to 1MB, covering both runtime defaults (16KB / 64KB ASan)
+and larger consumer-configured default stacks (such as 256KB or 512KB). Requests round up via
+`RoundUpStackSize()`; allocations larger than 1MB bypass the pool. Retention caps scale so no
+bucket holds more than 32 segments or 4MB of idle stack memory per cooperator (32 for 4KB–128KB,
+16 for 256KB, 8 for 512KB, 4 for 1MB). Each bucket stores segment pointers in an inline circular
+ring rather than touching dead stack memory.
 
-**Allocation path**: `Spawn`/`Launch` call `m_stackPool.Allocate(roundedSize)` — checks the
-free list first, falls back to `RawAllocate` (mmap+guard pages in debug, posix_memalign in release).
-`HandleCooperatorResumption(EXITED)` calls `m_stackPool.Free(ptr, size)` — returns to the
-free list (evicting oldest on cap), or `RawFree` if the bucket is full.
+**Allocation path**: `Spawn`/`Launch` call `m_stackPool.Allocate(roundedSize)` — pops the newest
+entry from the ring (LIFO, reusing cache- and TLB-warm pages and unpoisoning once under ASan), or
+falls back to `RawAllocate` (mmap+guard pages in debug, posix_memalign in release).
+`HandleCooperatorResumption(EXITED)` calls `m_stackPool.Free(ptr, size)` — appends `ptr` to the
+ring without dereferencing or unpoisoning it, evicting the oldest entry at the ring head via
+`RawFree` when the bucket is at capacity.
 
 Stack sizes in `SpawnConfiguration` are transparently rounded up, so contexts may get slightly
 more stack than requested (strictly better).

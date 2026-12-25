@@ -310,6 +310,7 @@ add_executable(coop_tests
     tests/test_uring_lifecycle.cpp
     tests/test_uring_overflow.cpp
     tests/test_io.cpp
+    tests/test_io_batch.cpp
     tests/test_tls_receive.cpp
     tests/test_tls_send.cpp
     tests/completion_observer.cpp
@@ -465,6 +466,7 @@ add_executable(coop_benchmarks
     benchmarks/bench_fanout_pool.cpp
     benchmarks/bench_grid.cpp
     benchmarks/bench_io.cpp
+    benchmarks/bench_io_batch.cpp
     benchmarks/bench_pthread.cpp
     benchmarks/bench_io_baseline.cpp
     benchmarks/bench_scheduler.cpp
@@ -516,5 +518,8 @@ target_link_libraries(bench_wake PRIVATE coop)
 
 add_executable(bench_coalescer benchmarks/bench_coalescer.cpp)
 target_link_libraries(bench_coalescer PRIVATE coop benchmark::benchmark_main)
+
+add_executable(bench_io_batch benchmarks/bench_io_batch.cpp)
+target_link_libraries(bench_io_batch PRIVATE coop benchmark::benchmark_main)
 
 endif() # COOP_STANDALONE

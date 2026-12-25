@@ -7,6 +7,7 @@
 #include "handle.h"
 
 #include "armed_handle.h"
+#include "batch.h"
 #include "descriptor.h"
 #include "uring.h"
 
@@ -414,17 +415,23 @@ void Handle::Callback(struct io_uring_cqe* cqe)
         return;
     }
 
-    // Bit 2 marks the cooperator's single deadline timer (docs/timer_wheel_001.md). The expiry
-    // clears the armed flag so the scheduler re-arms for the next nearest deadline; an
-    // IORING_TIMEOUT_UPDATE acknowledgement (bit 0 also set) carries no information and is dropped.
-    // The sleeps themselves are serviced by the scheduler loop, not here.
+    // Bit 2 (0x4) with bit 1 clear partitions into two disjoint encodings:
+    //   - Small integer cookies (ptr == 0, i.e. 0x4 or 0x5): the cooperator's single deadline
+    //     timer (docs/timer_wheel_001.md). Expiry clears the armed flag so the scheduler re-arms
+    //     for the next nearest deadline; an IORING_TIMEOUT_UPDATE ack (bit 0 also set) is dropped.
+    //   - Non-null 8-byte-aligned pointer (ptr != 0): an io::BatchItem CQE (bit 0 = cancel ack).
     //
     if (data & coop::detail::kTimerTag)
     {
-        if (!(data & 0x1))
+        if ((data & ~uintptr_t(0x7)) == 0)
         {
-            Cooperator::thread_cooperator->OnTimerExpired();
+            if (!(data & 0x1))
+            {
+                Cooperator::thread_cooperator->OnTimerExpired();
+            }
+            return;
         }
+        detail::BatchDispatch(cqe, data);
         return;
     }
 

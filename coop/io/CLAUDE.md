@@ -294,6 +294,40 @@ released kernel; the socket read path is pbuf rings or caller-owned buffers. Mea
 (bench_disk_path): WRITE_FIXED beats the plain bounce 8-20% at 64K+, and splice beats
 both ~2x — splice remains the ReadBodyToFile engine.
 
+## Scatter I/O Batch (`batch.h`, `batch.cpp`)
+
+Issuing $K$ independent positional reads or writes from one context via $K$ separate `io::Handle`
+instances requires $K$ `Coordinator`s, $K$ intrusive `Descriptor::m_handles` splices, and $K$
+`Wait()` calls. `io::Batch` (backed by caller storage) and `io::StaticBatch<MaxOps>` (owning
+`MaxOps` inline 16-byte `BatchItem` slots on the stack) collapse all $K$ operations onto one
+`Coordinator` and one `Uring::Poll()` submission:
+
+- `AddRead`, `AddWrite`, `AddReadFixed`, `AddWriteFixed`, and `AddFsync` acquire SQEs directly
+  from the ring, apply `IOSQE_FIXED_FILE` automatically for registered descriptors, and tag each
+  SQE's userdata with `BatchItem* | 0x4` (bit 2 set, bit 1 clear; bit 0 distinguishes cancel
+  acknowledgments, and `(data & ~0x7) != 0` separates `BatchItem*` from the small `kTimerTag` /
+  `kTimerAckTag` integer cookies `0x4` / `0x5`).
+- `Wait()` flushes all $K$ SQEs in a single `Uring::Poll()` (`io_uring_enter()`), returns with
+  zero context switches when all $K$ complete inline, and otherwise parks once on the single
+  `Coordinator` until `m_pendingCqes == 0`. Returns the count of negative CQE results (`0` when
+  all slots succeeded); per-slot outcomes are inspected via `Result(i)`.
+- `WaitKill()` and `~Batch()` uphold the sacred teardown drain: if cancelled or destroyed while
+  CQEs remain in flight, `Cancel()` issues `IORING_OP_ASYNC_CANCEL` for every pending slot and
+  `Flash()` drains all primary and cancel-ack CQEs unconditionally so kernel DMA never outlives
+  the caller's buffers. `Reset()` prepares a drained batch for reuse across consecutive waves.
+
+## `RWF_DONTCACHE` (`rw_flags.h`, `rw_flags.cpp`, `read.{h,cpp}`, `write.{h,cpp}`)
+
+`io::kRwfDontCache` (`0x80`, Linux 6.14+ `RWF_DONTCACHE`) requests page-cache-coherent reads and
+writes whose newly instantiated clean pages drop upon completion without evicting already-resident
+hot pages. `io::DontCacheSupported()` probes kernel support once per process via a 1-byte EOF
+`preadv2` on a disk-backed temporary file (zero heap allocation, cached in an atomic tri-state),
+and `io::FilterSupportedRwFlags(desc, rwFlags)` additionally caches per-descriptor filesystem
+capability in `Descriptor::m_dontCacheState` so pre-6.14 kernels and memory/virtual filesystems
+without `FOP_DONTCACHE` (`tmpfs`, `ramfs`, `overlayfs`) strip the flag upfront without failing
+with `-EOPNOTSUPP`. `Read`, `Write`, `Pread`, `Pwrite`, `ReadFlags`, `WriteFlags`, and `Batch`
+all filter `rwFlags` automatically.
+
 ## Buffer ring + multishot recv (`buffer_ring.h`, `armed_handle.{h,cpp}`)
 
 Opt-in. Classic recv is caller-owned: every recv pins a userspace buffer at submit time, so an armed

@@ -57,6 +57,12 @@ struct Descriptor : EmbeddedListHookups<Descriptor>
     int             m_result;
     bool            m_owned;
 
+    // Cached per-descriptor support for RWF_DONTCACHE on kernels that understand the flag
+    // (0 = unprobed, 1 = supported, 2 = unsupported by the backing filesystem such as tmpfs).
+    // Lives in tail padding after m_owned so Descriptor size is unchanged.
+    //
+    uint8_t         m_dontCacheState{0};
+
     friend struct Handle;
     EmbeddedList<Handle> m_handles;
 };

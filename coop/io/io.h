@@ -1,19 +1,23 @@
 #pragma once
 
 #include "accept.h"
+#include "batch.h"
 #include "close.h"
 #include "connect.h"
+#include "fsync.h"
 #include "open.h"
 #include "poll.h"
 #include "read.h"
 #include "read_file.h"
 #include "recv.h"
 #include "resolve.h"
+#include "rw_flags.h"
 #include "send.h"
 #include "sendfile.h"
 #include "splice.h"
 #include "stream.h"
 #include "shutdown_on_kill.h"
+#include "write.h"
 #include "writev.h"
 
 // coop::io offers a very direct abstraction for blocking i/o and its user facing unit is the

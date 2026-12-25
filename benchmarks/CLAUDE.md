@@ -61,6 +61,7 @@ Filter: `--filter='BM_IO_'`
 | `BM_IO_Accept` / `BM_IO_Connect` | Connection establishment |
 | `BM_IO_Recv` / `BM_IO_Send` | Message throughput (async + blocking) |
 | `BM_IO_Read` / `BM_IO_ReadFile` | File I/O |
+| `BM_IO_SequentialReads_Pread` / `BM_IO_SequentialHandles_Pread` / `BM_IO_StaticBatch_Pread` | $K$-way scatter `pread` ($K=1,8,32$): serial `io::Read` vs $K$ `io::Handle`s vs `io::StaticBatch<32>` |
 ### Work-sharing / FanOut
 Filter: `--filter='BM_FanOut_'`
 

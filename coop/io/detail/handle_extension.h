@@ -35,6 +35,11 @@ struct HandleExtension
         return h.m_descriptor->m_fd;
     }
 
+    static Descriptor* Desc(Handle& h)
+    {
+        return h.m_descriptor;
+    }
+
     static struct __kernel_timespec* Timeout(Handle& h)
     {
         return &h.m_timeout;

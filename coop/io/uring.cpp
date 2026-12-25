@@ -34,7 +34,7 @@
 #endif
 
 #ifndef IORING_SQ_TASKRUN
-#define IORING_SQ_TASKRUN (1U << 0)
+#define IORING_SQ_TASKRUN (1U << 2)
 // liburing < 2.3 lacks io_uring_get_events(). Polyfill via raw syscall: zero-submit enter
 // with IORING_ENTER_GETEVENTS to flush deferred completions.
 //
@@ -228,19 +228,22 @@ void Uring::Init()
     {
         flags |= IORING_SETUP_IOPOLL;
     }
-    if (m_config.deferTaskrun)
+    if (!m_config.sqpoll)
     {
-        // DEFER_TASKRUN supersedes COOP_TASKRUN — completions are only processed when
-        // explicitly requested via GETEVENTS. Pairing IORING_SETUP_TASKRUN_FLAG publishes
-        // IORING_SQ_TASKRUN in sq.kflags when deferred task_work is queued so Poll() can gate
-        // kernel entry on actual pending work and fuse submit + GETEVENTS into one syscall.
-        // Requires SINGLE_ISSUER (always forced) and kernel 6.1+.
-        //
-        flags |= IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
-    }
-    else if (m_config.coopTaskrun)
-    {
-        flags |= IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+        if (m_config.deferTaskrun)
+        {
+            // DEFER_TASKRUN supersedes COOP_TASKRUN — completions are only processed when
+            // explicitly requested via GETEVENTS. Pairing IORING_SETUP_TASKRUN_FLAG publishes
+            // IORING_SQ_TASKRUN in sq.kflags when deferred task_work is queued so Poll() can gate
+            // kernel entry on actual pending work and fuse submit + GETEVENTS into one syscall.
+            // Requires SINGLE_ISSUER (always forced) and kernel 6.1+. Incompatible with SQPOLL.
+            //
+            flags |= IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+        }
+        else if (m_config.coopTaskrun)
+        {
+            flags |= IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+        }
     }
 
     auto initWithFlags = [&](unsigned f, struct io_uring_params& p) -> int
@@ -281,14 +284,12 @@ void Uring::Init()
     }
     if (ret < 0 && (flags & IORING_SETUP_SINGLE_ISSUER))
     {
-        // Retry without SINGLE_ISSUER but keep user-requested taskrun/defer flags.
+        // Retry without SINGLE_ISSUER while preserving sqpollIdleMs / attachSqFd params.
         //
         flags &= ~IORING_SETUP_SINGLE_ISSUER;
         spdlog::warn("uring init: SINGLE_ISSUER path failed ret={}, retrying with flags {:#x}",
             ret, flags);
-        memset(&params, 0, sizeof(params));
-        params.flags = flags;
-        ret = io_uring_queue_init_params(m_config.entries, &m_ring, &params);
+        ret = initWithFlags(flags, params);
     }
     if (ret < 0 && flags != 0)
     {
@@ -469,7 +470,7 @@ int Uring::Submit()
 
     if (submitted >= 0)
     {
-        m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
+        m_pendingSqes = 0;
         UringLedgerResetSubmitWindow(this);
         if (submitted > 0)
         {
@@ -519,7 +520,7 @@ void Uring::FlushFullSq()
                       submitted);
     if (submitted >= 0)
     {
-        m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
+        m_pendingSqes = 0;
         UringLedgerResetSubmitWindow(this);
         if (submitted > 0)
         {
@@ -802,7 +803,7 @@ int Uring::Poll()
 
         if (submitted >= 0)
         {
-            m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
+            m_pendingSqes = 0;
             UringLedgerResetSubmitWindow(this);
             if (submitted > 0)
             {
@@ -941,7 +942,7 @@ int Uring::WaitAndPoll()
 
     if (ret >= 0)
     {
-        m_pendingSqes = (ret >= m_pendingSqes) ? 0 : (m_pendingSqes - ret);
+        m_pendingSqes = 0;
         UringLedgerResetSubmitWindow(this);
         if (ret > 0)
         {
@@ -961,10 +962,10 @@ int Uring::WaitAndPoll()
     }
 
     // Process all CQEs materialized by io_uring_submit_and_wait() without a redundant kernel
-    // entry unless unsubmitted SQEs or CQ overflow still require Poll().
+    // entry unless unsubmitted SQEs, pending task_work, or CQ overflow still require Poll().
     //
     if (m_pendingSqes > 0 ||
-        (IO_URING_READ_ONCE(*m_ring.sq.kflags) & IORING_SQ_CQ_OVERFLOW))
+        (IO_URING_READ_ONCE(*m_ring.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)))
     {
         return Poll();
     }

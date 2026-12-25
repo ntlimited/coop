@@ -259,8 +259,12 @@ template<typename Derived, typename Entry>
 int ArmedHandleImpl<Derived, Entry>::NextSlotTimed(
     Entry* out, time::Interval timeout, bool killAware)
 {
-    bool haveDeadlinePoint = false;
-    std::chrono::steady_clock::time_point endPoint{};
+    Cooperator* const co = m_context->GetCooperator();
+    int64_t const timeoutUs = timeout.count() > 0 ? timeout.count() : 0;
+    int64_t const startUs = co->NowUs();
+    int64_t const deadlineUs =
+        (timeoutUs > INT64_MAX - startUs) ? INT64_MAX : (startUs + timeoutUs);
+    bool firstWait = true;
 
     while (m_qCount == 0)
     {
@@ -273,17 +277,18 @@ int ArmedHandleImpl<Derived, Entry>::NextSlotTimed(
             }
         }
 
-        time::Interval waitBudget = timeout;
-        if (haveDeadlinePoint)
+        time::Interval waitBudget{timeoutUs};
+        if (!firstWait)
         {
-            auto now = std::chrono::steady_clock::now();
-            if (now >= endPoint)
+            int64_t const nowUs = co->NowUs();
+            if (nowUs >= deadlineUs)
             {
                 *out = Entry{};
                 return -ETIMEDOUT;
             }
-            waitBudget = std::chrono::duration_cast<time::Interval>(endPoint - now);
+            waitBudget = time::Interval(deadlineUs - nowUs);
         }
+        firstWait = false;
 
         m_consumerParked = true;
         if (killAware)
@@ -359,12 +364,6 @@ int ArmedHandleImpl<Derived, Entry>::NextSlotTimed(
                 *out = Entry{};
                 return -EAGAIN;
             }
-        }
-
-        if (m_qCount == 0 && !haveDeadlinePoint)
-        {
-            endPoint = std::chrono::steady_clock::now() + timeout;
-            haveDeadlinePoint = true;
         }
     }
 

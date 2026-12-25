@@ -286,6 +286,14 @@ namespace io
             return;
         }
 
+#ifndef NDEBUG
+        for (size_t b = 0; b < m_slots.size(); ++b)
+        {
+            assert(m_slots[b].refs == 0 &&
+                   "BufferRing destroyed while outstanding BufLease still references storage");
+        }
+#endif
+
         int ret = 0;
 #if defined(COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK) &&                                         \
     COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK

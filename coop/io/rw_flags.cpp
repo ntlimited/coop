@@ -22,15 +22,21 @@ namespace io
 namespace
 {
 
-// Linux superblock magic constants for memory/virtual filesystems that lack FOP_DONTCACHE
-// even on kernels >= 6.14 because they have no backing block store from which dropped pages
-// could be re-read.
+// Linux superblock magic constants for memory, virtual, and network/FUSE filesystems that lack
+// FOP_DONTCACHE even on kernels >= 6.14 because they have no local block store supporting
+// IOCB_DONTCACHE page eviction.
 //
 constexpr uint64_t kTmpfsMagic     = 0x01021994ULL;
 constexpr uint64_t kRamfsMagic     = 0x858458f6ULL;
 constexpr uint64_t kOverlayfsMagic = 0x794c7630ULL;
 constexpr uint64_t kPipefsMagic    = 0x50495045ULL;
 constexpr uint64_t kSockfsMagic    = 0x534f434bULL;
+constexpr uint64_t kNfsMagic       = 0x00006969ULL;
+constexpr uint64_t kFuseMagic      = 0x65735546ULL;
+constexpr uint64_t kFuseCtlMagic   = 0x65735543ULL;
+constexpr uint64_t kCifsMagic      = 0xff534d42ULL;
+constexpr uint64_t kSmb2Magic      = 0xfe534d42ULL;
+constexpr uint64_t k9pMagic        = 0x01021997ULL;
 
 bool IsNonCachingCapableFsType(uint64_t fsType) noexcept
 {
@@ -42,7 +48,13 @@ bool IsNonCachingCapableFsType(uint64_t fsType) noexcept
            magic != static_cast<uint32_t>(kRamfsMagic) &&
            magic != static_cast<uint32_t>(kOverlayfsMagic) &&
            magic != static_cast<uint32_t>(kPipefsMagic) &&
-           magic != static_cast<uint32_t>(kSockfsMagic);
+           magic != static_cast<uint32_t>(kSockfsMagic) &&
+           magic != static_cast<uint32_t>(kNfsMagic) &&
+           magic != static_cast<uint32_t>(kFuseMagic) &&
+           magic != static_cast<uint32_t>(kFuseCtlMagic) &&
+           magic != static_cast<uint32_t>(kCifsMagic) &&
+           magic != static_cast<uint32_t>(kSmb2Magic) &&
+           magic != static_cast<uint32_t>(k9pMagic);
 }
 
 int OpenProbeTempFile(char const* dir, char const* mkstempPrefix) noexcept
@@ -105,9 +117,6 @@ bool ProbeDontCacheKernel() noexcept
         char dummy = 0;
         struct iovec iov{ &dummy, 1 };
         ssize_t const ret = ::preadv2(fd, &iov, 1, 0, kRwfDontCache);
-
-        struct statfs sfs{};
-        bool const haveStatfs = (::fstatfs(fd, &sfs) == 0);
         ::close(fd);
 
         if (ret >= 0)
@@ -115,13 +124,9 @@ bool ProbeDontCacheKernel() noexcept
             return true;
         }
 
-        // If a real disk-backed filesystem rejected RWF_DONTCACHE, the running kernel itself
-        // predates 6.14 — no need to probe remaining directories.
+        // Continue probing remaining candidates when a particular mount rejects RWF_DONTCACHE
+        // (for example NFS, FUSE, exfat, or tmpfs on /var/tmp while `.` sits on ext4/XFS).
         //
-        if (haveStatfs && IsNonCachingCapableFsType(static_cast<uint64_t>(sfs.f_type)))
-        {
-            return false;
-        }
     }
 
     return false;

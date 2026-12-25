@@ -233,6 +233,7 @@ struct BufferRing
         assert(bid < m_entries);
         if (bid < m_slots.size())
         {
+            assert(m_slots[bid].refs == 0 && "BufferRing::Return called while BufLease holds slot");
             m_slots[bid].offset = 0;
             m_slots[bid].kernelDone = false;
         }

@@ -174,6 +174,7 @@ cc_library(
         "tests/test_epoch.cpp",
         "tests/test_burst_rcu.cpp",
         "tests/test_coop_var.cpp",
+        "tests/test_watch_singleflight.cpp",
     ],
     copts = COOP_COPTS,
     linkopts = ["-rdynamic"] + ["-Wl,--wrap=" + symbol for symbol in [
@@ -362,6 +363,7 @@ cc_binary(
         "benchmarks/bench_perf.cpp",
         "benchmarks/bench_epoch.cpp",
         "benchmarks/bench_burst_rcu.cpp",
+        "benchmarks/bench_watch_singleflight.cpp",
     ],
     copts = COOP_COPTS,
     deps = [":coop", "@google_benchmark//:benchmark_main"],
@@ -370,6 +372,13 @@ cc_binary(
 cc_binary(
     name = "bench_burst_rcu",
     srcs = ["benchmarks/bench_burst_rcu.cpp"],
+    copts = COOP_COPTS,
+    deps = [":coop", "@google_benchmark//:benchmark_main"],
+)
+
+cc_binary(
+    name = "bench_watch_singleflight",
+    srcs = ["benchmarks/bench_watch_singleflight.cpp"],
     copts = COOP_COPTS,
     deps = [":coop", "@google_benchmark//:benchmark_main"],
 )

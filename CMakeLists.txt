@@ -330,6 +330,7 @@ add_executable(coop_tests
     tests/test_epoch.cpp
     tests/test_burst_rcu.cpp
     tests/test_coop_var.cpp
+    tests/test_watch_singleflight.cpp
     tests/send_test_helpers.cpp
     tests/test_ws.cpp
 )
@@ -482,11 +483,15 @@ add_executable(coop_benchmarks
     benchmarks/bench_perf.cpp
     benchmarks/bench_epoch.cpp
     benchmarks/bench_burst_rcu.cpp
+    benchmarks/bench_watch_singleflight.cpp
 )
 target_link_libraries(coop_benchmarks PRIVATE coop benchmark::benchmark_main)
 
 add_executable(bench_burst_rcu benchmarks/bench_burst_rcu.cpp)
 target_link_libraries(bench_burst_rcu PRIVATE coop benchmark::benchmark_main)
+
+add_executable(bench_watch_singleflight benchmarks/bench_watch_singleflight.cpp)
+target_link_libraries(bench_watch_singleflight PRIVATE coop benchmark::benchmark_main)
 
 add_executable(bench_buffer_ring_throughput benchmarks/bench_buffer_ring_throughput.cpp)
 target_link_libraries(bench_buffer_ring_throughput PRIVATE coop)

@@ -416,7 +416,8 @@ void Uring::Init()
             entries <<= 1;
         }
         auto ring = std::make_unique<BufferRing>(
-            m_config.bufferRingGroup, entries, m_config.bufferRingBufSize);
+            m_config.bufferRingGroup, entries, m_config.bufferRingBufSize,
+            m_config.bufferRingIncremental);
         int err = ring->Register(*this);
         if (err < 0)
         {
@@ -424,8 +425,10 @@ void Uring::Init()
         }
         else
         {
-            spdlog::info("uring buffer-ring registered group={} entries={} bufSize={}",
-                m_config.bufferRingGroup, entries, m_config.bufferRingBufSize);
+            spdlog::info(
+                "uring buffer-ring registered group={} entries={} bufSize={} incremental={}",
+                m_config.bufferRingGroup, entries, m_config.bufferRingBufSize,
+                ring->IsIncremental());
             m_bufferRing = std::move(ring);
         }
     }

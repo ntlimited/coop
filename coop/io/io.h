@@ -2,6 +2,7 @@
 
 #include "accept.h"
 #include "batch.h"
+#include "buf_lease.h"
 #include "close.h"
 #include "connect.h"
 #include "fsync.h"

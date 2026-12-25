@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "coop/io/buf_lease.h"
 #include "coop/io/buffer_ring.h"
 #include "coop/self.h"
 #include "test_helpers.h"
@@ -44,6 +45,7 @@ struct BufferRingKernel
     }
 
     bool inverted = true;
+    bool supportsIncremental = false;
     const char* release = "6.8.0-149-generic";
     const char* version = "#149-Ubuntu SMP PREEMPT_DYNAMIC";
     bool unameFails = false;
@@ -192,10 +194,11 @@ extern "C" int __wrap_io_uring_register_buf_ring(io_uring* ring, io_uring_buf_re
         while (arrivals->load(std::memory_order_acquire) != kConcurrentRegistrations)
             std::this_thread::yield();
     }
+    reg->flags |= static_cast<uint16_t>(flags);
     kernel->registrations.push_back(*reg);
     kernel->mapping = reinterpret_cast<void*>(reg->ring_addr);
-    EXPECT_EQ(flags, 0u);
-    EXPECT_EQ(reg->flags, 0u);
+    EXPECT_EQ(flags & ~unsigned(IOU_PBUF_RING_INC), 0u);
+    EXPECT_EQ(reg->flags & ~uint16_t(IOU_PBUF_RING_INC), 0u);
     EXPECT_EQ(reg->resv[1], 0u);
     EXPECT_EQ(reg->resv[2], 0u);
     EXPECT_LE(reg->resv[0], 1u);
@@ -204,6 +207,8 @@ extern "C" int __wrap_io_uring_register_buf_ring(io_uring* ring, io_uring_buf_re
     if (reg->resv[0] == 0 && kernel->normalError)
         return kernel->normalError;
     if ((reg->resv[0] != 0) != kernel->inverted)
+        return -EINVAL;
+    if ((reg->flags & IOU_PBUF_RING_INC) != 0 && !kernel->supportsIncremental)
         return -EINVAL;
     if (!reg->ring_addr || reg->ring_addr % 4096 != 0 || reg->ring_entries == 0 ||
         reg->ring_entries > 32768 || (reg->ring_entries & (reg->ring_entries - 1)) != 0)
@@ -894,5 +899,209 @@ TEST(BufferRingTest, InvalidGeometryAndDuplicateGroupsRemainErrors)
             ASSERT_EQ(owner.Register(uring), 0);
             coop::io::BufferRing duplicate(91, 16, 256);
             EXPECT_EQ(duplicate.Register(uring), -EEXIST);
+        });
+}
+
+TEST(BufferRingContractTest, IncrementalRegistrationSucceedsWhenKernelSupportsInc)
+{
+    InFreshProcess(
+        []
+        {
+            BufferRingKernel fake;
+            fake.inverted = false;
+            fake.supportsIncremental = true;
+            coop::io::Uring uring;
+            uring.Ring()->ring_fd = 123;
+            {
+                coop::io::BufferRing ring(11, 4, 4096, /*incremental=*/true);
+                ASSERT_EQ(ring.Register(uring), 0);
+                EXPECT_TRUE(ring.IncrementalRequested());
+                EXPECT_TRUE(ring.IsIncremental());
+                EXPECT_EQ(ring.BufSize(), 4096u);
+                ASSERT_EQ(fake.registrations.size(), 1u);
+                EXPECT_EQ(fake.registrations.back().flags, uint16_t(IOU_PBUF_RING_INC));
+            }
+            ExpectUnmapped(fake.mapping);
+            EXPECT_EQ(fake.normalUnregisters, 1);
+        });
+}
+
+TEST(BufferRingContractTest, IncrementalRegistrationFallsBackToClassicOnEinval)
+{
+    for (bool inverted : {false, true})
+    {
+        InFreshProcess(
+            [inverted]
+            {
+                BufferRingKernel fake;
+                fake.inverted = inverted;
+                fake.supportsIncremental = false;
+                coop::io::Uring uring;
+                uring.Ring()->ring_fd = 123;
+                {
+                    coop::io::BufferRing ring(11, 4, 4096, /*incremental=*/true);
+                    ASSERT_EQ(ring.Register(uring), inverted && !kWorkaroundEnabled ? -EINVAL : 0);
+                    EXPECT_TRUE(ring.IncrementalRequested());
+                    EXPECT_FALSE(ring.IsIncremental());
+                    ASSERT_GE(fake.registrations.size(), 2u);
+                    EXPECT_EQ(fake.registrations.front().flags, uint16_t(IOU_PBUF_RING_INC));
+                    if (!inverted || kWorkaroundEnabled)
+                    {
+                        EXPECT_EQ(fake.registrations.back().flags, 0u);
+                    }
+                }
+                if (!inverted)
+                {
+                    fake.normalError = -ENOMEM;
+                    size_t const before = fake.registrations.size();
+                    coop::io::BufferRing failing(12, 4, 4096, /*incremental=*/true);
+                    EXPECT_EQ(failing.Register(uring), -ENOMEM);
+                    EXPECT_EQ(fake.registrations.size(), before + 1);
+                }
+            });
+    }
+}
+
+TEST(BufferRingContractTest, IncrementalSliceLifecycleRequiresBothUserspaceAndKernelCompletion)
+{
+    InFreshProcess(
+        []
+        {
+            BufferRingKernel fake;
+            fake.inverted = false;
+            fake.supportsIncremental = true;
+            coop::io::Uring uring;
+            uring.Ring()->ring_fd = 123;
+
+            coop::io::BufferRing ring(15, 4, 4096, /*incremental=*/true);
+            ASSERT_EQ(ring.Register(uring), 0);
+            ASSERT_TRUE(ring.IsIncremental());
+
+            auto* mapped = static_cast<io_uring_buf_ring*>(fake.mapping);
+            ASSERT_NE(mapped, nullptr);
+            EXPECT_EQ(mapped->tail, 4);
+
+            // Pack 64 x 64B slices into slot 0. Release the first 63 slices immediately while
+            // F_BUF_MORE remains set; slot 0 MUST NOT return to the ring until the 64th slice
+            // retires it with bufMore == false.
+            //
+            for (uint32_t i = 0; i < 63; ++i)
+            {
+                char* slice = ring.AcquireSlice(0, 64, /*bufMore=*/true);
+                EXPECT_EQ(slice, ring.Buffer(0) + i * 64);
+                EXPECT_EQ(ring.SlotOffset(0), (i + 1) * 64);
+                EXPECT_FALSE(ring.SlotKernelDone(0));
+                ring.ReleaseSliceAndPublish(0);
+                EXPECT_EQ(ring.SlotRefs(0), 0u);
+                EXPECT_EQ(mapped->tail, 4) << "premature return on slice " << i;
+            }
+
+            {
+                char* finalSlice = ring.AcquireSlice(0, 64, /*bufMore=*/false);
+                EXPECT_EQ(finalSlice, ring.Buffer(0) + 63 * 64);
+                EXPECT_TRUE(ring.SlotKernelDone(0));
+                coop::io::BufLease lease(&ring, finalSlice, 64, 0);
+                EXPECT_EQ(mapped->tail, 4) << "returned while BufLease still alive";
+            }
+            EXPECT_EQ(mapped->tail, 5);
+            EXPECT_EQ(mapped->bufs[4 & 3].bid, 0);
+            EXPECT_EQ(ring.SlotOffset(0), 0u);
+
+            // Reverse order on slot 1: retain an early slice in a BufLease while the kernel
+            // finishes the remainder of slot 1 and that tail slice is released first.
+            //
+            coop::io::BufLease earlyLease(&ring, ring.AcquireSlice(1, 100, /*bufMore=*/true), 100, 1);
+            char* tailSlice = ring.AcquireSlice(1, 3996, /*bufMore=*/false);
+            EXPECT_EQ(tailSlice, ring.Buffer(1) + 100);
+            EXPECT_TRUE(ring.SlotKernelDone(1));
+            EXPECT_EQ(ring.SlotRefs(1), 2u);
+
+            ring.ReleaseSliceAndPublish(1);
+            EXPECT_EQ(ring.SlotRefs(1), 1u);
+            EXPECT_EQ(mapped->tail, 5) << "returned while early BufLease still alive";
+
+            earlyLease.Reset();
+            EXPECT_EQ(ring.SlotRefs(1), 0u);
+            EXPECT_EQ(mapped->tail, 6);
+            EXPECT_EQ(mapped->bufs[5 & 3].bid, 1);
+        });
+}
+
+TEST(BufferRingContractTest, RingOrderReconstructsBundleSequenceAfterOutOfOrderLeaseDrops)
+{
+    InFreshProcess(
+        []
+        {
+            BufferRingKernel fake;
+            fake.inverted = false;
+            coop::io::Uring uring;
+            uring.Ring()->ring_fd = 123;
+
+            coop::io::BufferRing ring(19, 4, 4096);
+            ASSERT_EQ(ring.Register(uring), 0);
+            auto* mapped = static_cast<io_uring_buf_ring*>(fake.mapping);
+            ASSERT_NE(mapped, nullptr);
+            EXPECT_EQ(mapped->tail, 4);
+
+            // Check out all 4 slots into leases, then batch-release in scrambled order [2, 0, 3, 1].
+            //
+            coop::io::BufLease leases[4];
+            for (uint32_t b = 0; b < 4; ++b)
+            {
+                leases[b] = coop::io::BufLease(&ring, ring.AcquireSlice(b, 4096), 4096, int32_t(b));
+            }
+            EXPECT_TRUE(leases[2].ReleaseBatch());
+            EXPECT_TRUE(leases[0].ReleaseBatch());
+            EXPECT_TRUE(leases[3].ReleaseBatch());
+            EXPECT_TRUE(leases[1].ReleaseBatch());
+            EXPECT_EQ(mapped->tail, 4);
+            ring.Publish();
+            EXPECT_EQ(mapped->tail, 8);
+
+            // Simulate a 3-slot bundle CQE starting at firstBid = 2: ring order must yield 2, 0, 3.
+            //
+            ring.SyncKernelHead(2);
+            uint32_t expected[3] = {2, 0, 3};
+            coop::io::BufLease bundleLeases[3];
+            for (int i = 0; i < 3; ++i)
+            {
+                uint32_t bid = 99;
+                char* data = nullptr;
+                EXPECT_EQ(ring.AcquireNextBundleSlot(&bid, &data), 4096u);
+                EXPECT_EQ(bid, expected[i]);
+                EXPECT_EQ(data, ring.Buffer(expected[i]));
+                bundleLeases[i] = coop::io::BufLease(&ring, data, 4096, int32_t(bid));
+            }
+
+            // Return [3, 2, 0] and consume a 4-slot wraparound bundle starting at the untouched slot 1.
+            //
+            bundleLeases[2].Reset(); // returns 3
+            bundleLeases[0].Reset(); // returns 2
+            bundleLeases[1].Reset(); // returns 0
+            EXPECT_EQ(mapped->tail, 11);
+
+            ring.SyncKernelHead(1);
+            uint32_t wrappedExpected[4] = {1, 3, 2, 0};
+            for (int i = 0; i < 4; ++i)
+            {
+                uint32_t bid = 99;
+                char* data = nullptr;
+                ring.AcquireNextBundleSlot(&bid, &data);
+                EXPECT_EQ(bid, wrappedExpected[i]);
+                ring.ReleaseSliceAndPublish(bid);
+            }
+            EXPECT_EQ(mapped->tail, 15);
+        });
+}
+
+TEST(BufferRingTest, IncrementalProbeRegistersCleanlyOnHostKernel)
+{
+    test::RunInCooperator(
+        [](coop::Context*)
+        {
+            coop::io::BufferRing ring(61, 8, 4096, /*incremental=*/true);
+            ASSERT_EQ(ring.Register(*coop::GetUring()), 0);
+            EXPECT_TRUE(ring.IncrementalRequested());
+            EXPECT_EQ(ring.BufSize(), 4096u);
         });
 }

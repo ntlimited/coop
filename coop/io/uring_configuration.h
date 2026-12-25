@@ -71,6 +71,7 @@ struct UringConfiguration
     uint32_t bufferRingEntries = 0;
     uint32_t bufferRingBufSize = 4096;
     uint16_t bufferRingGroup = 0;
+    bool bufferRingIncremental = false;
 
     // IORING_REGISTER_IOWQ_MAX_WORKERS caps for this ring's kernel worker pools
     // ([bounded, unbounded]; 0 = keep the kernel default). The bounded pool (regular

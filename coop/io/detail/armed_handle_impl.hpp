@@ -6,6 +6,7 @@
 
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <liburing.h>
 
 #include "coop/io/armed_handle.h"
@@ -57,14 +58,16 @@ template<typename Derived, typename Entry>
 void ArmedHandleImpl<Derived, Entry>::TeardownDrain()
 {
     m_tearingDown = true;
+    m_consumerParked = false;
 
     if (m_armed || m_cancelPending)
     {
-        // A multishot (or its cancel) is still live in the kernel. Cancel and
-        // cooperatively block until the acknowledgment and the terminal CQE drain; the
-        // drain path releases the coordinator, which wakes this Flash. Mirrors
-        // io::Handle's destructor contract.
+        // A multishot (or its cancel) is still live in the kernel. Ensure m_coord is
+        // held before issuing Cancel + Flash so Flash cooperatively blocks until both
+        // the cancel acknowledgment and the terminal CQE drain. Mirrors io::Handle's
+        // destructor contract.
         //
+        m_coord->TryAcquire(m_context);
         Cancel();
         m_coord->Flash(m_context);
     }
@@ -155,12 +158,28 @@ void ArmedHandleImpl<Derived, Entry>::EnqueueSlot(Entry entry, int32_t res)
 {
     if (m_queue.empty())
     {
-        // First slot: size the queue to the species' hard bound (for recv, the buffer
-        // pool size — a checked-out buffer is one not yet recycled; for accept, the
-        // configured pending bound), plus headroom for a terminal marker.
+        // First slot: size the queue to the species' bound (for classic recv, the buffer
+        // pool size; for accept, the configured pending bound), plus headroom for a
+        // terminal marker.
         //
         m_queue.resize(static_cast<const Derived*>(this)->QueueBound() + 4);
     }
+    else if (m_qCount == m_queue.size())
+    {
+        // Under IOU_PBUF_RING_INC, many small CQE slices can pack into a single buffer
+        // slot, producing more queued entries than BufferRing::Entries(). Grow the
+        // circular buffer while preserving FIFO order.
+        //
+        std::vector<Slot> grown(m_queue.size() * 2);
+        for (uint32_t i = 0; i < m_qCount; ++i)
+        {
+            grown[i] = m_queue[(m_qHead + i) % m_queue.size()];
+        }
+        m_queue.swap(grown);
+        m_qHead = 0;
+        m_qTail = m_qCount;
+    }
+
     assert(m_qCount < m_queue.size());
     m_queue[m_qTail] = Slot{entry, res};
     m_qTail = (m_qTail + 1) % m_queue.size();
@@ -180,6 +199,12 @@ typename ArmedHandleImpl<Derived, Entry>::Slot ArmedHandleImpl<Derived, Entry>::
 template<typename Derived, typename Entry>
 int ArmedHandleImpl<Derived, Entry>::NextSlot(Entry* out)
 {
+    return NextSlot(out, static_cast<Derived*>(this)->ParkKillAware());
+}
+
+template<typename Derived, typename Entry>
+int ArmedHandleImpl<Derived, Entry>::NextSlot(Entry* out, bool killAware)
+{
     while (m_qCount == 0)
     {
         if (!m_armed)
@@ -198,15 +223,18 @@ int ArmedHandleImpl<Derived, Entry>::NextSlot(Entry* out)
         }
 
         m_consumerParked = true;
-        if (static_cast<Derived*>(this)->ParkKillAware())
+        if (killAware)
         {
-            // Kill-aware park: a kill wakes the consumer even when the kernel never
-            // terminates the armed op (a listener shutdown does not reliably complete a
-            // multishot accept). The coordinator stays held either way — the teardown
-            // drain (Cancel + Flash) runs from exactly this state.
+            // Kill-aware park: if BOTH the kill signal and WakeConsumer() fire in the
+            // same Poll/turn before m_context resumes, MultiCoordinator's leftmost-wins
+            // cleanup releases m_coord. Re-acquiring m_coord with TryAcquire() restores
+            // the stream-holds-m_coord invariant so subsequent waits and TeardownDrain()
+            // always see m_coord held while leaving any concurrently queued slot intact.
             //
             auto r = CoordinateWithKill(m_context, m_coord);
             m_consumerParked = false;
+            m_coord->TryAcquire(m_context);
+            assert(m_coord->IsHeld());
             if (r.Killed())
             {
                 *out = Entry{};
@@ -217,6 +245,126 @@ int ArmedHandleImpl<Derived, Entry>::NextSlot(Entry* out)
         {
             CoordinateWith(m_context, m_coord);
             m_consumerParked = false;
+            m_coord->TryAcquire(m_context);
+            assert(m_coord->IsHeld());
+        }
+    }
+
+    Slot s = DequeueSlot();
+    *out = s.entry;
+    return s.res;
+}
+
+template<typename Derived, typename Entry>
+int ArmedHandleImpl<Derived, Entry>::NextSlotTimed(
+    Entry* out, time::Interval timeout, bool killAware)
+{
+    bool haveDeadlinePoint = false;
+    std::chrono::steady_clock::time_point endPoint{};
+
+    while (m_qCount == 0)
+    {
+        if (!m_armed)
+        {
+            if (!static_cast<Derived*>(this)->ResumeOnEmpty())
+            {
+                *out = Entry{};
+                return m_finalResult;
+            }
+        }
+
+        time::Interval waitBudget = timeout;
+        if (haveDeadlinePoint)
+        {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= endPoint)
+            {
+                *out = Entry{};
+                return -ETIMEDOUT;
+            }
+            waitBudget = std::chrono::duration_cast<time::Interval>(endPoint - now);
+        }
+
+        m_consumerParked = true;
+        if (killAware)
+        {
+            if (coop::detail::KillAwareWaitCancelled(m_context))
+            {
+                m_consumerParked = false;
+                m_coord->TryAcquire(m_context);
+                *out = Entry{};
+                return -ECANCELED;
+            }
+
+            bool deadlineClamped = false;
+            time::Interval effectiveBudget = waitBudget;
+            if (m_context->DeadlineUs() != 0) [[unlikely]]
+            {
+                int64_t const remUs = m_context->RemainingUs();
+                if (remUs == 0)
+                {
+                    m_consumerParked = false;
+                    m_coord->TryAcquire(m_context);
+                    m_context->KillSelf(KillCause::Deadline);
+                    *out = Entry{};
+                    return -ECANCELED;
+                }
+                if (time::Interval(remUs) < effectiveBudget)
+                {
+                    effectiveBudget = time::Interval(remUs);
+                    deadlineClamped = true;
+                }
+            }
+
+            auto r = CoordinateWithKill(m_context, m_coord, effectiveBudget);
+            m_consumerParked = false;
+            m_coord->TryAcquire(m_context);
+            assert(m_coord->IsHeld());
+            if (r.Killed())
+            {
+                *out = Entry{};
+                return -ECANCELED;
+            }
+            if (r.TimedOut())
+            {
+                if (deadlineClamped ||
+                    (m_context->DeadlineUs() != 0 && m_context->RemainingUs() == 0))
+                {
+                    m_context->KillSelf(KillCause::Deadline);
+                    *out = Entry{};
+                    return -ECANCELED;
+                }
+                *out = Entry{};
+                return -ETIMEDOUT;
+            }
+            if (r.Error())
+            {
+                *out = Entry{};
+                return -EAGAIN;
+            }
+        }
+        else
+        {
+            auto r = CoordinateWith(m_context, m_coord, waitBudget);
+            m_consumerParked = false;
+            m_coord->TryAcquire(m_context);
+            assert(m_coord->IsHeld());
+            if (r.TimedOut())
+            {
+                *out = Entry{};
+                return -ETIMEDOUT;
+            }
+            if (r.Error())
+            {
+                *out = Entry{};
+                return -EAGAIN;
+            }
+        }
+
+        if (m_qCount == 0 && !haveDeadlinePoint)
+        {
+            endPoint = std::chrono::steady_clock::now() + timeout;
+            haveDeadlinePoint = true;
         }
     }
 

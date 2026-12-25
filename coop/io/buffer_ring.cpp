@@ -1,4 +1,5 @@
 #include "buffer_ring.h"
+#include "buf_lease.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -18,6 +19,63 @@ namespace coop
 
 namespace io
 {
+
+    namespace
+    {
+
+        // Set up a provided-buffer ring passing registration `flags` (e.g. IOU_PBUF_RING_INC).
+        // liburing < 2.8 ignored the `flags` argument in io_uring_register_buf_ring() and only
+        // forwarded `reg.flags`, so populate `reg.flags` explicitly when building against older
+        // system liburing headers while delegating directly to io_uring_setup_buf_ring() on 2.8+.
+        //
+        io_uring_buf_ring* SetupBufRingWithFlags(
+            io_uring* ring, uint32_t entries, uint16_t group, unsigned flags, int* err)
+        {
+            *err = 0;
+            if (flags == 0)
+            {
+                return io_uring_setup_buf_ring(ring, entries, group, 0, err);
+            }
+#if defined(IO_URING_VERSION_MAJOR) &&                                                             \
+    (IO_URING_VERSION_MAJOR > 2 || (IO_URING_VERSION_MAJOR == 2 && IO_URING_VERSION_MINOR >= 8))
+            return io_uring_setup_buf_ring(ring, entries, group, flags, err);
+#else
+            if (entries == 0 || entries > 32768 || (entries & (entries - 1)) != 0)
+            {
+                *err = -EINVAL;
+                return nullptr;
+            }
+            size_t const ringSize = size_t(entries) * sizeof(io_uring_buf);
+            void* mapping =
+                mmap(nullptr, ringSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mapping == MAP_FAILED)
+            {
+                *err = -errno;
+                return nullptr;
+            }
+            io_uring_buf_reg reg{};
+            reg.ring_addr = reinterpret_cast<uintptr_t>(mapping);
+            reg.ring_entries = entries;
+            reg.bgid = group;
+            reg.flags = static_cast<uint16_t>(flags);
+            int ret = io_uring_register_buf_ring(ring, &reg, flags);
+            if (ret != 0)
+            {
+                if (munmap(mapping, ringSize) != 0)
+                {
+                    spdlog::critical("buffer-ring failed registration cleanup: errno={}", errno);
+                    std::abort();
+                }
+                *err = ret;
+                return nullptr;
+            }
+            auto* br = static_cast<io_uring_buf_ring*>(mapping);
+            io_uring_buf_ring_init(br);
+            return br;
+#endif
+        }
+
+    } // namespace
 
 #if defined(COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK) &&                                         \
     COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK
@@ -55,19 +113,49 @@ namespace io
     int BufferRing::Register(Uring& uring)
     {
         int err = 0;
-#if defined(COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK) &&                                         \
-    COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK
-        RegistrationMode const mode = registrationMode.load(std::memory_order_acquire);
+        m_incrementalActive = false;
+        m_pending = 0;
+        m_kernelHead = 0;
+
         bool const validRequest = m_entries != 0 && m_entries <= 32768 &&
                                   (m_entries & (m_entries - 1)) == 0 && m_bufSize != 0 &&
                                   m_storage.size() == size_t(m_entries) * m_bufSize &&
                                   uring.m_ring.ring_fd >= 0;
 
+#if defined(COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK) &&                                         \
+    COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK
+        RegistrationMode const mode = registrationMode.load(std::memory_order_acquire);
+
+        if (m_incrementalRequested && validRequest && mode != RegistrationMode::NonzeroReserved)
+        {
+            m_ring = SetupBufRingWithFlags(
+                &uring.m_ring, m_entries, m_group, IOU_PBUF_RING_INC, &err);
+            if (m_ring)
+            {
+                m_incrementalActive = true;
+                if (mode == RegistrationMode::Unknown)
+                {
+                    registrationMode.store(RegistrationMode::Standard, std::memory_order_release);
+                }
+            }
+            else if (err != -EINVAL)
+            {
+                return err;
+            }
+            else
+            {
+                // Kernel predates Linux 6.12 IOU_PBUF_RING_INC (or requires Ubuntu 6.8 fallback);
+                // retry below with standard flags = 0.
+                //
+                err = 0;
+            }
+        }
+
         // Keep ordinary liburing setup on healthy kernels. Once the nonzero encoding succeeds,
         // later valid registrations go directly to it, without a doomed registration or uname.
         // Invalid requests still use the ordinary path and cannot establish the alternate mode.
         //
-        if (mode != RegistrationMode::NonzeroReserved || !validRequest)
+        if (!m_ring && (mode != RegistrationMode::NonzeroReserved || !validRequest))
         {
             m_ring = io_uring_setup_buf_ring(&uring.m_ring, m_entries, m_group, 0, &err);
             if (m_ring && mode == RegistrationMode::Unknown)
@@ -113,7 +201,23 @@ namespace io
                 {
                     return ret < 0 ? ret : -EIO;
                 }
-                m_ring = io_uring_setup_buf_ring(&uring.m_ring, m_entries, m_group, 0, &err);
+                if (m_incrementalRequested)
+                {
+                    m_ring = SetupBufRingWithFlags(
+                        &uring.m_ring, m_entries, m_group, IOU_PBUF_RING_INC, &err);
+                    if (m_ring)
+                    {
+                        m_incrementalActive = true;
+                    }
+                    else if (err != -EINVAL)
+                    {
+                        return err;
+                    }
+                }
+                if (!m_ring)
+                {
+                    m_ring = io_uring_setup_buf_ring(&uring.m_ring, m_entries, m_group, 0, &err);
+                }
                 if (!m_ring)
                 {
                     return err;
@@ -135,7 +239,27 @@ namespace io
             }
         }
 #else
-        m_ring = io_uring_setup_buf_ring(&uring.m_ring, m_entries, m_group, 0, &err);
+        if (m_incrementalRequested && validRequest)
+        {
+            m_ring = SetupBufRingWithFlags(
+                &uring.m_ring, m_entries, m_group, IOU_PBUF_RING_INC, &err);
+            if (m_ring)
+            {
+                m_incrementalActive = true;
+            }
+            else if (err != -EINVAL)
+            {
+                return err;
+            }
+            else
+            {
+                err = 0;
+            }
+        }
+        if (!m_ring)
+        {
+            m_ring = io_uring_setup_buf_ring(&uring.m_ring, m_entries, m_group, 0, &err);
+        }
 #endif
 
         if (!m_ring)
@@ -143,9 +267,13 @@ namespace io
             return err;
         }
         m_uring = &uring;
+        m_slots.assign(m_entries, SlotState{});
+        m_ringOrder.resize(m_entries);
         for (uint32_t b = 0; b < m_entries; b++)
         {
-            io_uring_buf_ring_add(m_ring, Slot(b), m_bufSize, b, m_mask, b);
+            m_ringOrder[b] = static_cast<uint16_t>(b);
+            io_uring_buf_ring_add(
+                m_ring, Slot(b), m_bufSize, static_cast<uint16_t>(b), m_mask, b);
         }
         io_uring_buf_ring_advance(m_ring, m_entries);
         return 0;
@@ -189,6 +317,22 @@ namespace io
             spdlog::critical("buffer-ring unregister/cleanup failed group={} ret={}", m_group, ret);
             std::abort();
         }
+    }
+
+    void BufLease::ResetSlow() noexcept
+    {
+        BufferRing* ring = m_ring;
+        uint32_t const bid = static_cast<uint32_t>(m_bid);
+        Disarm();
+        ring->ReleaseSliceAndPublish(bid);
+    }
+
+    bool BufLease::ReleaseWithoutPublishSlow() noexcept
+    {
+        BufferRing* ring = m_ring;
+        uint32_t const bid = static_cast<uint32_t>(m_bid);
+        Disarm();
+        return ring->ReleaseSlice(bid);
     }
 
 } // namespace io

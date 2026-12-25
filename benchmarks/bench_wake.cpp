@@ -239,12 +239,149 @@ void DispatchPanel(std::string const& mode, int n, bool warm, int samples)
     std::fflush(stdout);
     workers.clear();
 }
+
+void ContendPanel(std::string const& mode, int producers, bool warm, int samples)
+{
+    auto config = coop::s_defaultCooperatorConfiguration;
+    config.tieredWake = mode != "eventfd";
+    config.wakeDiagnostics = true;
+    config.wakeHotUs = mode == "hot" ? 100 : 0;
+    config.wakeSemiColdUs = mode == "semi" ? 100 : 0;
+
+    Worker target(config);
+    std::atomic<bool> stopWarm{false};
+    if (warm)
+    {
+        target.co.Submit([&](coop::Context* ctx)
+        {
+            while (!stopWarm.load(std::memory_order_relaxed) && !ctx->IsKilled())
+            {
+                ctx->Yield(true);
+            }
+        });
+    }
+
+    struct NoteSlot : coop::SubmissionEntry
+    {
+        std::atomic<int>* completed{nullptr};
+        void Init(std::atomic<int>* c) noexcept
+        {
+            completed = c;
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                static_cast<NoteSlot*>(e)->completed->fetch_add(1, std::memory_order_release);
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    int const perProducer = std::max(1, samples / producers);
+    int const totalItems = perProducer * producers;
+    std::vector<NoteSlot> notes(totalItems);
+    std::atomic<int> notesCompleted{0};
+    for (auto& note : notes)
+    {
+        note.Init(&notesCompleted);
+    }
+
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> threads;
+    threads.reserve(producers);
+    for (int p = 0; p < producers; ++p)
+    {
+        threads.emplace_back([&, p]
+        {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire))
+            {
+                coop::detail::WakePause();
+            }
+            int const base = p * perProducer;
+            for (int i = 0; i < perProducer; ++i)
+            {
+                if (!target.co.PostNotification(&notes[base + i]))
+                {
+                    std::abort();
+                }
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != producers)
+    {
+        coop::detail::WakePause();
+    }
+    auto noteStart = Clock::now();
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads)
+    {
+        t.join();
+    }
+    while (notesCompleted.load(std::memory_order_acquire) != totalItems)
+    {
+        coop::detail::WakePause();
+    }
+    double const noteSeconds = std::chrono::duration<double>(Clock::now() - noteStart).count();
+
+    threads.clear();
+    ready.store(0, std::memory_order_relaxed);
+    go.store(false, std::memory_order_relaxed);
+    uint64_t dispatchAcc = 0;
+    for (int p = 0; p < producers; ++p)
+    {
+        threads.emplace_back([&]
+        {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire))
+            {
+                coop::detail::WakePause();
+            }
+            for (int i = 0; i < perProducer; ++i)
+            {
+                if (!coop::Dispatch(&target.co, [&]() noexcept { ++dispatchAcc; }))
+                {
+                    std::abort();
+                }
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != producers)
+    {
+        coop::detail::WakePause();
+    }
+    auto dispatchStart = Clock::now();
+    go.store(true, std::memory_order_release);
+    for (auto& t : threads)
+    {
+        t.join();
+    }
+    double const dispatchSeconds =
+        std::chrono::duration<double>(Clock::now() - dispatchStart).count();
+    getrusage(RUSAGE_SELF, &after);
+    stopWarm.store(true, std::memory_order_release);
+
+    std::printf(
+        "{\"primitive\":\"mpsc_contend\",\"mode\":\"%s\",\"producers\":%d,\"warm\":%s,"
+        "\"items\":%d,\"notifications_per_s\":%.1f,\"dispatches_per_s\":%.1f,"
+        "\"eventfd_writes\":%llu,\"user_us\":%ld,\"system_us\":%ld}\n",
+        mode.c_str(), producers, warm ? "true" : "false", totalItems,
+        totalItems / noteSeconds, totalItems / dispatchSeconds,
+        static_cast<unsigned long long>(target.co.EventfdWakeWrites()),
+        Micros(after.ru_utime) - Micros(before.ru_utime),
+        Micros(after.ru_stime) - Micros(before.ru_stime));
+    std::fflush(stdout);
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
     std::string onlyMode;
     bool runDispatch = false;
+    bool runContend = false;
     int onlyN = 0, samples = 1000;
     for (int i = 1; i < argc; ++i)
     {
@@ -253,10 +390,17 @@ int main(int argc, char** argv)
             onlyMode = argv[++i];
         else if (arg == "--cooperators" && i + 1 < argc)
             onlyN = std::atoi(argv[++i]);
+        else if (arg == "--producers" && i + 1 < argc)
+        {
+            onlyN = std::atoi(argv[++i]);
+            runContend = true;
+        }
         else if (arg == "--samples" && i + 1 < argc)
             samples = std::atoi(argv[++i]);
         else if (arg == "--dispatch")
             runDispatch = true;
+        else if (arg == "--contend")
+            runContend = true;
         else
             return 2;
     }
@@ -272,7 +416,9 @@ int main(int argc, char** argv)
                 continue;
             for (bool warm : {false, true})
             {
-                if (runDispatch)
+                if (runContend)
+                    ContendPanel(mode, n, warm, samples);
+                else if (runDispatch)
                     DispatchPanel(mode, n, warm, samples);
                 else
                     Panel(mode, n, warm, samples);

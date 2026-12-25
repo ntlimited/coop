@@ -372,6 +372,10 @@ struct TieredWakeTestAccess
     {
         co.m_eventfdParked.store(parked, std::memory_order_seq_cst);
     }
+    static SubmissionEntry* SubmissionStackHead(Cooperator const& co)
+    {
+        return co.m_submissionStack.load(std::memory_order_acquire);
+    }
 };
 } // namespace coop
 
@@ -455,6 +459,7 @@ TEST(TieredWakeTest, UnsupportedMsgRingUsesEventfdForColdSubmitCancelAndShutdown
         int count = 0;
         EXPECT_TRUE(co.Submit([&](coop::Context*) { ++count; }));
         {
+            coop::Context::Handle handles[2];
             coop::Thread thread(&co);
             for (int i = 0; i < 128; ++i)
             {
@@ -463,9 +468,10 @@ TEST(TieredWakeTest, UnsupportedMsgRingUsesEventfdForColdSubmitCancelAndShutdown
                 EXPECT_TRUE(co.SubmitSync([&](coop::Context*) { ++count; }));
                 EXPECT_GT(co.WakeCount(coop::detail::WakeTier::Cold), cold);
             }
-            for (bool shutdown : {false, true})
+            for (int pass = 0; pass < 2; ++pass)
             {
-                coop::Context::Handle handle;
+                bool const shutdown = pass == 1;
+                auto& handle = handles[pass];
                 std::atomic<int> result{0};
                 EXPECT_TRUE(co.SubmitSync(
                     [&](coop::Context*)
@@ -1237,5 +1243,576 @@ TEST(EventfdParkWakeTest, MultiProducerParkUnparkStressHasNoLostWakes)
     }
     EXPECT_EQ(completed.load(std::memory_order_relaxed), kProducers * kPerProducer);
     co.Shutdown();
+    alarm(0);
+}
+
+#include <array>
+#include <memory>
+#include <semaphore>
+#include "coop/cooperate_submission.h"
+#include "coop/dispatch.h"
+
+TEST(LockFreeSubmissionTest, SingleProducerPreservesExactFifoOrderAcrossPreLaunchAndLiveBatches)
+{
+    alarm(15);
+    coop::Cooperator co;
+    std::vector<int> observed;
+    observed.reserve(256);
+
+    struct OrderedNote : coop::SubmissionEntry
+    {
+        std::vector<int>* log{nullptr};
+        int seq{-1};
+        void Init(std::vector<int>* targetLog, int s)
+        {
+            log = targetLog;
+            seq = s;
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                auto* self = static_cast<OrderedNote*>(e);
+                self->log->push_back(self->seq);
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    constexpr int kHalf = 64;
+    std::array<OrderedNote, kHalf> preNotes;
+    for (int i = 0; i < kHalf; ++i)
+    {
+        int const noteSeq = 2 * i;
+        int const submitSeq = 2 * i + 1;
+        preNotes[i].Init(&observed, noteSeq);
+        ASSERT_TRUE(co.PostNotification(&preNotes[i]));
+        ASSERT_TRUE(co.Submit([&observed, submitSeq](coop::Context*)
+        {
+            observed.push_back(submitSeq);
+        }));
+    }
+
+    std::binary_semaphore holdGateEntered(0);
+    std::binary_semaphore releaseHoldGate(0);
+    std::binary_semaphore liveBatchDone(0);
+    std::array<OrderedNote, kHalf> liveNotes;
+
+    {
+        coop::Thread thread(&co);
+        ASSERT_TRUE(co.Submit([&](coop::Context*)
+        {
+            holdGateEntered.release();
+            releaseHoldGate.acquire();
+        }));
+        holdGateEntered.acquire();
+
+        for (int i = 0; i < kHalf; ++i)
+        {
+            int const base = 2 * kHalf;
+            int const noteSeq = base + 2 * i;
+            int const submitSeq = base + 2 * i + 1;
+            liveNotes[i].Init(&observed, noteSeq);
+            ASSERT_TRUE(co.PostNotification(&liveNotes[i]));
+            ASSERT_TRUE(co.Submit([&observed, submitSeq, &liveBatchDone](coop::Context*)
+            {
+                observed.push_back(submitSeq);
+                if (submitSeq == 255)
+                {
+                    liveBatchDone.release();
+                }
+            }));
+        }
+
+        releaseHoldGate.release();
+        liveBatchDone.acquire();
+        co.Shutdown();
+    }
+
+    ASSERT_EQ(observed.size(), 256u);
+    for (int i = 0; i < 256; ++i)
+    {
+        EXPECT_EQ(observed[i], i) << "FIFO mismatch at index " << i;
+    }
+    alarm(0);
+}
+
+TEST(LockFreeSubmissionTest, MultiProducerContentionPreservesPerProducerFifoAndDeliversAll)
+{
+    alarm(25);
+    for (bool tiered : {false, true})
+    {
+        auto config = coop::s_defaultCooperatorConfiguration;
+        config.tieredWake = tiered;
+        config.wakeHotUs = 10;
+        config.wakeSemiColdUs = 20;
+
+        coop::Cooperator co(config);
+        coop::Thread thread(&co);
+
+        constexpr int kProducers = 8;
+        constexpr int kPerProducer = 512;
+        constexpr int kTotal = kProducers * kPerProducer;
+
+        struct ProducerNote : coop::SubmissionEntry
+        {
+            int producer{0};
+            int seq{0};
+            std::array<int, kProducers>* nextExpected{nullptr};
+            std::atomic<int>* delivered{nullptr};
+            std::atomic<int>* orderViolations{nullptr};
+
+            void Init(int p,
+                      int s,
+                      std::array<int, kProducers>* expected,
+                      std::atomic<int>* count,
+                      std::atomic<int>* violations)
+            {
+                producer = p;
+                seq = s;
+                nextExpected = expected;
+                delivered = count;
+                orderViolations = violations;
+                m_inline = true;
+                m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+                {
+                    auto* self = static_cast<ProducerNote*>(e);
+                    int& exp = (*self->nextExpected)[self->producer];
+                    if (self->seq != exp)
+                    {
+                        self->orderViolations->fetch_add(1, std::memory_order_relaxed);
+                    }
+                    exp = self->seq + 1;
+                    self->delivered->fetch_add(1, std::memory_order_release);
+                };
+                m_destroy = [](coop::SubmissionEntry*) {};
+            }
+        };
+
+        std::vector<ProducerNote> notes(kTotal);
+        std::array<int, kProducers> nextExpected{};
+        nextExpected.fill(0);
+        std::atomic<int> delivered{0};
+        std::atomic<int> orderViolations{0};
+
+        for (int p = 0; p < kProducers; ++p)
+        {
+            for (int i = 0; i < kPerProducer; ++i)
+            {
+                notes[p * kPerProducer + i].Init(
+                    p, i, &nextExpected, &delivered, &orderViolations);
+            }
+        }
+
+        std::atomic<int> readyProducers{0};
+        std::atomic<bool> startGun{false};
+        std::vector<std::thread> producers;
+        producers.reserve(kProducers);
+        for (int p = 0; p < kProducers; ++p)
+        {
+            producers.emplace_back([&, p]
+            {
+                readyProducers.fetch_add(1, std::memory_order_acq_rel);
+                while (!startGun.load(std::memory_order_acquire))
+                {
+                    coop::detail::WakePause();
+                }
+                for (int i = 0; i < kPerProducer; ++i)
+                {
+                    ASSERT_TRUE(co.PostNotification(&notes[p * kPerProducer + i]));
+                }
+            });
+        }
+
+        while (readyProducers.load(std::memory_order_acquire) != kProducers)
+        {
+            std::this_thread::yield();
+        }
+        startGun.store(true, std::memory_order_release);
+
+        for (auto& producer : producers)
+        {
+            producer.join();
+        }
+        while (delivered.load(std::memory_order_acquire) != kTotal)
+        {
+            std::this_thread::yield();
+        }
+
+        co.Shutdown();
+        EXPECT_EQ(delivered.load(), kTotal);
+        EXPECT_EQ(orderViolations.load(), 0);
+        for (int p = 0; p < kProducers; ++p)
+        {
+            EXPECT_EQ(nextExpected[p], kPerProducer);
+        }
+    }
+    alarm(0);
+}
+
+TEST(LockFreeSubmissionTest, InlineNotificationUnblockingImmediateCooperatorDestructionIsSafe)
+{
+    alarm(25);
+    struct OneShotWake : coop::SubmissionEntry
+    {
+        std::binary_semaphore* trigger;
+        explicit OneShotWake(std::binary_semaphore* sem) : trigger(sem)
+        {
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                static_cast<OneShotWake*>(e)->trigger->release();
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    for (bool tiered : {false, true})
+    {
+        for (int round = 0; round < 64; ++round)
+        {
+            auto config = coop::s_defaultCooperatorConfiguration;
+            config.tieredWake = tiered;
+            config.wakeHotUs = 0;
+            config.wakeSemiColdUs = 0;
+
+            auto* co = new coop::Cooperator(config);
+            auto* thread = new coop::Thread(co);
+
+            ASSERT_TRUE(co->SubmitSync([](coop::Context*) {}));
+            if (tiered && (round & 1) == 0)
+            {
+                EXPECT_TRUE(AwaitCold(*co));
+            }
+
+            std::binary_semaphore consumed(0);
+            OneShotWake note(&consumed);
+            std::thread producer([co, &note]
+            {
+                EXPECT_TRUE(co->PostNotification(&note));
+            });
+
+            // Destroy the heap-allocated Cooperator immediately upon consumption, racing the
+            // producer's post-CAS wake tail to verify m_inFlightPushes prevents use-after-free.
+            //
+            consumed.acquire();
+            co->Shutdown();
+            delete thread;
+            delete co;
+            producer.join();
+        }
+    }
+    alarm(0);
+}
+
+TEST(LockFreeSubmissionTest, UnlaunchedTeardownDrainsInlineAndRefusesWorkInFifoOrder)
+{
+    alarm(10);
+    std::vector<int> teardownOrder;
+    std::atomic<int> bodiesExecuted{0};
+
+    struct InlineOrderNote : coop::SubmissionEntry
+    {
+        std::vector<int>* order;
+        int id;
+        InlineOrderNote(std::vector<int>* o, int i) : order(o), id(i)
+        {
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                auto* self = static_cast<InlineOrderNote*>(e);
+                self->order->push_back(self->id);
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    struct RefusalTracker
+    {
+        std::vector<int>* order{nullptr};
+        int id{-1};
+        RefusalTracker(std::vector<int>* o, int i) : order(o), id(i) {}
+        RefusalTracker(RefusalTracker&& other) noexcept
+        : order(std::exchange(other.order, nullptr))
+        , id(other.id)
+        {
+        }
+        ~RefusalTracker()
+        {
+            if (order)
+            {
+                order->push_back(id);
+            }
+        }
+    };
+
+    struct OwnedState
+    {
+        std::vector<int>* order;
+        std::atomic<int>* bodies;
+        coop::CooperateSubmission::Status observedStatus{coop::CooperateSubmission::Status::Idle};
+    } ownedState{&teardownOrder, &bodiesExecuted};
+
+    coop::CooperateSubmission ownedSub(
+        [](coop::Context*, void* s)
+        {
+            static_cast<OwnedState*>(s)->bodies->fetch_add(1, std::memory_order_relaxed);
+        },
+        &ownedState,
+        [](void* s, coop::CooperateSubmission::Status status)
+        {
+            auto* st = static_cast<OwnedState*>(s);
+            st->observedStatus = status;
+            st->order->push_back(3);
+        });
+
+    InlineOrderNote note0(&teardownOrder, 0);
+    InlineOrderNote note2(&teardownOrder, 2);
+    InlineOrderNote note5(&teardownOrder, 5);
+    bool syncResult = true;
+    std::thread syncCaller;
+
+    {
+        coop::Cooperator unlaunched;
+        ASSERT_TRUE(unlaunched.PostNotification(&note0));
+        ASSERT_TRUE(unlaunched.Submit(
+            [tracker = RefusalTracker(&teardownOrder, 1), &bodiesExecuted](coop::Context*)
+            {
+                (void)tracker;
+                bodiesExecuted.fetch_add(1, std::memory_order_relaxed);
+            }));
+        ASSERT_TRUE(unlaunched.PostNotification(&note2));
+        ASSERT_TRUE(unlaunched.Cooperate(ownedSub));
+
+        auto* const headBeforeSync = coop::TieredWakeTestAccess::SubmissionStackHead(unlaunched);
+        syncCaller = std::thread([&]
+        {
+            syncResult = unlaunched.SubmitSync(
+                [tracker = RefusalTracker(&teardownOrder, 4), &bodiesExecuted](coop::Context*)
+                {
+                    (void)tracker;
+                    bodiesExecuted.fetch_add(1, std::memory_order_relaxed);
+                });
+        });
+
+        while (coop::TieredWakeTestAccess::SubmissionStackHead(unlaunched) == headBeforeSync)
+        {
+            std::this_thread::yield();
+        }
+        ASSERT_TRUE(unlaunched.PostNotification(&note5));
+    }
+
+    syncCaller.join();
+    EXPECT_FALSE(syncResult);
+    EXPECT_EQ(bodiesExecuted.load(), 0);
+    EXPECT_EQ(ownedState.observedStatus, coop::CooperateSubmission::Status::Refused);
+    EXPECT_TRUE(ownedSub.IsRetired());
+    ASSERT_EQ(teardownOrder.size(), 6u);
+    for (int i = 0; i < 6; ++i)
+    {
+        EXPECT_EQ(teardownOrder[i], i);
+    }
+    alarm(0);
+}
+
+TEST(LockFreeSubmissionTest, MultiProducerMixedSubmissionsAndDispatchRaceShutdownCleanly)
+{
+    alarm(25);
+    struct HeapNote : coop::SubmissionEntry
+    {
+        std::atomic<int>* invoked;
+        explicit HeapNote(std::atomic<int>* counter) : invoked(counter)
+        {
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                static_cast<HeapNote*>(e)->invoked->fetch_add(1, std::memory_order_relaxed);
+            };
+            m_destroy = [](coop::SubmissionEntry* e)
+            {
+                delete static_cast<HeapNote*>(e);
+            };
+        }
+    };
+
+    for (bool tiered : {false, true})
+    {
+        for (int round = 0; round < 16; ++round)
+        {
+            auto config = coop::s_defaultCooperatorConfiguration;
+            config.tieredWake = tiered;
+            config.wakeHotUs = 0;
+            config.wakeSemiColdUs = 0;
+
+            coop::Cooperator co(config);
+            coop::Thread thread(&co);
+
+            std::atomic<int> acceptedNotes{0};
+            std::atomic<int> invokedNotes{0};
+            std::atomic<int> startedProducers{0};
+
+            constexpr int kProducers = 6;
+            std::vector<std::thread> producers;
+            producers.reserve(kProducers);
+            for (int p = 0; p < kProducers; ++p)
+            {
+                producers.emplace_back([&, p]
+                {
+                    startedProducers.fetch_add(1, std::memory_order_release);
+                    for (int i = 0; i < 128; ++i)
+                    {
+                        int const kind = (i + p) % 4;
+                        if (kind == 0)
+                        {
+                            auto* note = new HeapNote(&invokedNotes);
+                            if (co.PostNotification(note))
+                            {
+                                acceptedNotes.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            else
+                            {
+                                delete note;
+                                break;
+                            }
+                        }
+                        else if (kind == 1)
+                        {
+                            bool observedOnTarget = false;
+                            bool ok = coop::Dispatch(&co, [&]() noexcept
+                            {
+                                observedOnTarget = (coop::GetCooperator() == &co);
+                            });
+                            if (ok)
+                            {
+                                EXPECT_TRUE(observedOnTarget);
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+                        else if (kind == 2)
+                        {
+                            if (!co.SubmitSync([](coop::Context* ctx)
+                                {
+                                    if (!ctx->IsKilled())
+                                    {
+                                        ctx->Yield(true);
+                                    }
+                                }))
+                            {
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            if (!co.Submit([](coop::Context* ctx)
+                                {
+                                    if (!ctx->IsKilled())
+                                    {
+                                        ctx->Yield(true);
+                                    }
+                                }))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+
+            while (startedProducers.load(std::memory_order_acquire) < kProducers)
+            {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(150));
+            co.Shutdown();
+
+            for (auto& producer : producers)
+            {
+                producer.join();
+            }
+
+            HeapNote lateNote(&invokedNotes);
+            EXPECT_FALSE(co.PostNotification(&lateNote));
+            EXPECT_FALSE(co.Submit([](coop::Context*) {}));
+            EXPECT_FALSE(co.SubmitSync([](coop::Context*) {}));
+            EXPECT_FALSE(coop::Dispatch(&co, []() noexcept {}));
+            EXPECT_EQ(invokedNotes.load(std::memory_order_relaxed),
+                      acceptedNotes.load(std::memory_order_relaxed));
+        }
+    }
+    alarm(0);
+}
+
+TEST(LockFreeSubmissionTest, HighContentionParkedBurstCoalescesToSingleEventfdWrite)
+{
+    alarm(15);
+    coop::Cooperator co;
+    coop::TieredWakeTestAccess::SetEventfdParkedForTesting(co, true);
+
+    struct ContendedNote : coop::SubmissionEntry
+    {
+        std::atomic<int>* count{nullptr};
+        void Init(std::atomic<int>* c)
+        {
+            count = c;
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                static_cast<ContendedNote*>(e)->count->fetch_add(1, std::memory_order_release);
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    constexpr int kProducers = 8;
+    constexpr int kPerProducer = 16;
+    constexpr int kTotal = kProducers * kPerProducer;
+    std::array<ContendedNote, kTotal> notes;
+    std::atomic<int> executed{0};
+    for (auto& note : notes)
+    {
+        note.Init(&executed);
+    }
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::vector<std::thread> producers;
+    for (int p = 0; p < kProducers; ++p)
+    {
+        producers.emplace_back([&, p]
+        {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (!go.load(std::memory_order_acquire))
+            {
+                coop::detail::WakePause();
+            }
+            for (int i = 0; i < kPerProducer; ++i)
+            {
+                EXPECT_TRUE(co.PostNotification(&notes[p * kPerProducer + i]));
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != kProducers)
+    {
+        std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto& t : producers)
+    {
+        t.join();
+    }
+
+    EXPECT_EQ(coop::TieredWakeTestAccess::EventfdWakeWrites(co), 1u);
+    coop::TieredWakeTestAccess::SetEventfdParkedForTesting(co, false);
+
+    {
+        coop::Thread thread(&co);
+        while (executed.load(std::memory_order_acquire) != kTotal)
+        {
+            std::this_thread::yield();
+        }
+        co.Shutdown();
+    }
+    EXPECT_EQ(executed.load(), kTotal);
     alarm(0);
 }

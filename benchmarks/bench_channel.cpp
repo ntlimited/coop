@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <functional>
+#include <semaphore>
 #include <thread>
+#include <vector>
 
 #include "coop/chan/channel.h"
 #include "coop/chan/passage.h"
@@ -774,3 +776,208 @@ static void BM_DispatchAll_Fanout_Warm(benchmark::State& state)
     peers.clear();
 }
 BENCHMARK(BM_DispatchAll_Fanout_Warm)->Arg(2)->Arg(4)->Arg(8);
+
+// ---------------------------------------------------------------------------
+// Multi-producer cross-thread lock-free MPSC submission & Dispatch contention
+// ---------------------------------------------------------------------------
+
+static void BM_PostNotification_MpscContention(benchmark::State& state)
+{
+    int const nProducers = static_cast<int>(state.range(0));
+    constexpr int kBatchPerProducer = 256;
+
+    coop::Cooperator target;
+    coop::Thread targetThread(&target);
+    std::atomic<bool> stopWarm{false};
+    target.Submit([&](coop::Context* wCtx)
+    {
+        while (!stopWarm.load(std::memory_order_relaxed) && !wCtx->IsKilled())
+        {
+            wCtx->Yield(true);
+        }
+    });
+
+    struct Slot : coop::SubmissionEntry
+    {
+        std::atomic<int>* remaining{nullptr};
+        std::binary_semaphore* batchDone{nullptr};
+
+        void Init(std::atomic<int>* rem, std::binary_semaphore* sem) noexcept
+        {
+            remaining = rem;
+            batchDone = sem;
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                auto* s = static_cast<Slot*>(e);
+                if (s->remaining->fetch_sub(1, std::memory_order_acq_rel) == 1)
+                {
+                    s->batchDone->release();
+                }
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    int const totalPerRound = nProducers * kBatchPerProducer;
+    std::vector<Slot> slots(totalPerRound);
+    std::atomic<int> remaining{0};
+    std::binary_semaphore batchDone(0);
+    for (auto& slot : slots)
+    {
+        slot.Init(&remaining, &batchDone);
+    }
+
+    std::atomic<uint64_t> roundEpoch{0};
+    std::atomic<int> producersReady{0};
+    std::atomic<bool> stopProducers{false};
+    std::vector<std::thread> producers;
+    producers.reserve(nProducers);
+    for (int p = 0; p < nProducers; ++p)
+    {
+        producers.emplace_back([&, p]
+        {
+            uint64_t seen = 0;
+            producersReady.fetch_add(1, std::memory_order_acq_rel);
+            for (;;)
+            {
+                uint64_t cur = roundEpoch.load(std::memory_order_acquire);
+                while (cur == seen)
+                {
+                    if (stopProducers.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    coop::detail::WakePause();
+                    cur = roundEpoch.load(std::memory_order_acquire);
+                }
+                seen = cur;
+                if (stopProducers.load(std::memory_order_acquire))
+                {
+                    return;
+                }
+                int const base = p * kBatchPerProducer;
+                for (int i = 0; i < kBatchPerProducer; ++i)
+                {
+                    target.PostNotification(&slots[base + i]);
+                }
+            }
+        });
+    }
+
+    while (producersReady.load(std::memory_order_acquire) != nProducers)
+    {
+        std::this_thread::yield();
+    }
+
+    int64_t totalNotifications = 0;
+    for (auto _ : state)
+    {
+        remaining.store(totalPerRound, std::memory_order_relaxed);
+        roundEpoch.fetch_add(1, std::memory_order_release);
+        batchDone.acquire();
+        totalNotifications += totalPerRound;
+    }
+
+    stopProducers.store(true, std::memory_order_release);
+    roundEpoch.fetch_add(1, std::memory_order_release);
+    for (auto& producer : producers)
+    {
+        producer.join();
+    }
+    stopWarm.store(true, std::memory_order_release);
+    target.Shutdown();
+    state.SetItemsProcessed(totalNotifications);
+}
+BENCHMARK(BM_PostNotification_MpscContention)->Arg(1)->Arg(2)->Arg(4)->Arg(8)->UseRealTime();
+
+static void BM_Dispatch_MpscContention(benchmark::State& state)
+{
+    int const nProducers = static_cast<int>(state.range(0));
+    constexpr int kDispatchesPerProducer = 64;
+
+    coop::Cooperator target;
+    coop::Thread targetThread(&target);
+    std::atomic<bool> stopWarm{false};
+    target.Submit([&](coop::Context* wCtx)
+    {
+        while (!stopWarm.load(std::memory_order_relaxed) && !wCtx->IsKilled())
+        {
+            wCtx->Yield(true);
+        }
+    });
+
+    std::atomic<uint64_t> roundEpoch{0};
+    std::atomic<int> producersReady{0};
+    std::atomic<int> producersFinishedRound{0};
+    std::binary_semaphore roundDone(0);
+    std::atomic<bool> stopProducers{false};
+    uint64_t targetCounter = 0;
+
+    std::vector<std::thread> producers;
+    producers.reserve(nProducers);
+    for (int p = 0; p < nProducers; ++p)
+    {
+        producers.emplace_back([&]
+        {
+            uint64_t seen = 0;
+            producersReady.fetch_add(1, std::memory_order_acq_rel);
+            for (;;)
+            {
+                uint64_t cur = roundEpoch.load(std::memory_order_acquire);
+                while (cur == seen)
+                {
+                    if (stopProducers.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    coop::detail::WakePause();
+                    cur = roundEpoch.load(std::memory_order_acquire);
+                }
+                seen = cur;
+                if (stopProducers.load(std::memory_order_acquire))
+                {
+                    return;
+                }
+                for (int i = 0; i < kDispatchesPerProducer; ++i)
+                {
+                    auto res = coop::Dispatch(&target, [&]() noexcept
+                    {
+                        return ++targetCounter;
+                    });
+                    benchmark::DoNotOptimize(res);
+                }
+                if (producersFinishedRound.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                {
+                    roundDone.release();
+                }
+            }
+        });
+    }
+
+    while (producersReady.load(std::memory_order_acquire) != nProducers)
+    {
+        std::this_thread::yield();
+    }
+
+    int const totalPerRound = nProducers * kDispatchesPerProducer;
+    int64_t totalDispatches = 0;
+    for (auto _ : state)
+    {
+        producersFinishedRound.store(nProducers, std::memory_order_relaxed);
+        roundEpoch.fetch_add(1, std::memory_order_release);
+        roundDone.acquire();
+        totalDispatches += totalPerRound;
+    }
+
+    stopProducers.store(true, std::memory_order_release);
+    roundEpoch.fetch_add(1, std::memory_order_release);
+    for (auto& producer : producers)
+    {
+        producer.join();
+    }
+    stopWarm.store(true, std::memory_order_release);
+    target.Shutdown();
+    state.SetItemsProcessed(totalDispatches);
+}
+BENCHMARK(BM_Dispatch_MpscContention)->Arg(1)->Arg(2)->Arg(4)->Arg(8)->UseRealTime();

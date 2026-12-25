@@ -76,6 +76,25 @@ Cooperator::RegistryList Cooperator::s_registry;
 namespace
 {
 
+struct InFlightPushGuard
+{
+    std::atomic<uint32_t>& m_counter;
+
+    explicit InFlightPushGuard(std::atomic<uint32_t>& counter) noexcept
+    : m_counter(counter)
+    {
+        m_counter.fetch_add(1, std::memory_order_seq_cst);
+    }
+
+    ~InFlightPushGuard()
+    {
+        m_counter.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    InFlightPushGuard(InFlightPushGuard const&) = delete;
+    InFlightPushGuard& operator=(InFlightPushGuard const&) = delete;
+};
+
 // Spawn destroys its stored callable after the entry body and its exception handler return.
 // Keep the guard there so joining children neither holds a body frame nor suspends an exception.
 struct SubmittedBodyCleanup
@@ -321,11 +340,13 @@ Cooperator::Cooperator(CooperatorConfiguration const& config)
 
 Cooperator::~Cooperator()
 {
-    // A cooperator may own queued work without ever having entered Launch. Close admission and
-    // return those submissions while its completion and local-storage infrastructure is live.
+    // A cooperator may own queued work without ever having entered Launch. Seal admission,
+    // return those submissions while completion and local-storage infrastructure is live, and
+    // wait for any concurrent producers finishing WakeCooperator before closing descriptors.
     //
-    m_shutdown.store(true, detail::kStoreFlag);
-    DrainRemainingSubmissions();
+    m_shutdown.store(true, std::memory_order_seq_cst);
+    CloseAndDrainRemainingSubmissions();
+    WaitForInFlightPushes();
 
     // Destruct cooperator-vars before cooperator's own members. This ensures var destructors
     // can safely reference cooperator infrastructure (epoch manager, uring, etc.).
@@ -362,7 +383,12 @@ Cooperator::~Cooperator()
 
 void Cooperator::Shutdown()
 {
+    InFlightPushGuard inFlight(m_inFlightPushes);
     m_shutdown.store(true, std::memory_order_seq_cst);
+    if (m_submissionStack.load(std::memory_order_seq_cst) == ClosedSubmissions())
+    {
+        return;
+    }
     WakeCooperator("Cooperator::Shutdown");
 }
 
@@ -400,82 +426,111 @@ bool Cooperator::Submit(
 bool Cooperator::PostNotification(SubmissionEntry* entry)
 {
     assert(entry && entry->m_inline && entry->m_invoke && entry->m_destroy);
-    if (m_shutdown.load(detail::kLoadFlag))
-    {
-        return false;
-    }
     return PushSubmission(entry, false);
+}
+
+Cooperator::SubmissionEntry* Cooperator::PopAllSubmissions() noexcept
+{
+    SubmissionEntry* head = m_submissionStack.load(std::memory_order_seq_cst);
+    while (head != nullptr && head != ClosedSubmissions())
+    {
+        if (m_submissionStack.compare_exchange_weak(
+                head, nullptr, std::memory_order_seq_cst, std::memory_order_seq_cst))
+        {
+            return head;
+        }
+    }
+    return nullptr;
+}
+
+Cooperator::SubmissionEntry* Cooperator::ReverseSubmissions(SubmissionEntry* lifo) noexcept
+{
+    if (lifo == nullptr || lifo->m_next == nullptr)
+    {
+        return lifo;
+    }
+    SubmissionEntry* fifo = nullptr;
+    while (lifo != nullptr)
+    {
+        SubmissionEntry* const next = lifo->m_next;
+        lifo->m_next = fifo;
+        fifo = lifo;
+        lifo = next;
+    }
+    return fifo;
 }
 
 bool Cooperator::PushSubmission(SubmissionEntry* entry, bool completionNotification)
 {
-    // Callable construction can overlap the entire shutdown. Recheck under the same lock as
-    // the final drain, so a late producer cannot enqueue work after the consumer has exited.
-    //
-    bool shouldWake = true;
-    bool preCountedEventfd = false;
+    if (!completionNotification && m_shutdown.load(std::memory_order_acquire))
     {
-        std::lock_guard<std::mutex> lock(m_submissionLock);
-        if (!completionNotification && m_shutdown.load(detail::kLoadFlag))
+        return false;
+    }
+
+    InFlightPushGuard inFlight(m_inFlightPushes);
+
+    // Cache entry metadata before publishing onto m_submissionStack: the instant the CAS succeeds,
+    // the consumer thread may pop, invoke, and destroy entry (and even initiate Cooperator
+    // shutdown/destruction, kept safe here by InFlightPushGuard). Never dereference entry after
+    // the CAS succeeds.
+    //
+    bool const isInline = entry->m_inline;
+    SubmissionEntry* head = m_submissionStack.load(std::memory_order_relaxed);
+    for (;;)
+    {
+        if (head == ClosedSubmissions())
         {
             return false;
         }
-        entry->m_next = nullptr;
-        if (m_submissionTail)
+        if (!completionNotification && m_shutdown.load(std::memory_order_acquire))
         {
-            m_submissionTail->m_next = entry;
+            return false;
         }
-        else
+        entry->m_next = head;
+        if (m_submissionStack.compare_exchange_weak(
+                head, entry, std::memory_order_seq_cst, std::memory_order_relaxed))
         {
-            m_submissionHead = entry;
+            break;
         }
-        m_submissionTail = entry;
+    }
 
-        if (m_config.tieredWake)
-        {
-            m_hasSubmissions.store(true, std::memory_order_release);
-        }
-        else
-        {
-            // Dekker store-buffer handshake with the idle WaitAndPoll boundary in Launch():
-            // publish m_hasSubmissions with seq_cst before reading m_eventfdParked with seq_cst
-            // so an active cooperator cannot enter WaitAndPoll without draining this entry, while
-            // an unparked cooperator pays zero eventfd write syscalls. When parked,
-            // m_eventfdNotified coalesces concurrent wakes of the same undrained batch down to a
-            // single eventfd write.
-            //
-            m_hasSubmissions.store(true, std::memory_order_seq_cst);
-            bool const shuttingDown = m_shutdown.load(detail::kLoadFlag);
-            if (!shuttingDown && !m_eventfdParked.load(std::memory_order_seq_cst))
-            {
-                shouldWake = false;
-            }
-            else if (!shuttingDown && m_eventfdNotified)
-            {
-                shouldWake = false;
-            }
-            else
-            {
-                m_eventfdNotified = true;
-                m_eventfdWakeWrites.fetch_add(1, std::memory_order_release);
-                preCountedEventfd = true;
-            }
-        }
-
-        // Finish the wake before consumption can retire an inline notification or its owner.
+    bool shouldWake = true;
+    bool preCountedEventfd = false;
+    if (!m_config.tieredWake)
+    {
+        // Dekker store-buffer handshake with the idle WaitAndPoll boundary in Launch():
+        // entry was published onto m_submissionStack with seq_cst before reading m_eventfdParked
+        // with seq_cst so an active cooperator cannot enter WaitAndPoll without draining entry,
+        // while an unparked cooperator pays zero eventfd write syscalls. When parked,
+        // m_eventfdNotified coalesces concurrent wakes of the same undrained batch down to a
+        // single eventfd write.
         //
-        if ((completionNotification || entry->m_inline) && shouldWake)
+        bool const shuttingDown = m_shutdown.load(std::memory_order_acquire);
+        if (!shuttingDown && !m_eventfdParked.load(std::memory_order_seq_cst))
         {
-            WakeCooperator(completionNotification ? "Cooperator::PushSubmission.completion"
-                                                  : "Cooperator::PushSubmission.inline",
-                           preCountedEventfd);
             shouldWake = false;
+        }
+        else if (!shuttingDown && m_eventfdNotified.exchange(true, std::memory_order_seq_cst))
+        {
+            shouldWake = false;
+        }
+        else
+        {
+            if (shuttingDown)
+            {
+                m_eventfdNotified.store(true, std::memory_order_seq_cst);
+            }
+            m_eventfdWakeWrites.fetch_add(1, std::memory_order_release);
+            preCountedEventfd = true;
         }
     }
 
     if (shouldWake)
     {
-        WakeCooperator("Cooperator::PushSubmission", preCountedEventfd);
+        char const* const site = completionNotification
+            ? "Cooperator::PushSubmission.completion"
+            : (isInline ? "Cooperator::PushSubmission.inline" : "Cooperator::PushSubmission");
+        WakeCooperator(site, preCountedEventfd);
     }
     return true;
 }
@@ -532,7 +587,7 @@ bool Cooperator::RetireSubmissionDrainer(bool shutdownKillDone, Context::Handle&
 void Cooperator::CheckShutdownInvariant(bool shutdownKillDone, Context::Handle const& drainer)
 {
     if (!shutdownKillDone || !m_yielded.IsEmpty() || !m_pendingContinuations.IsEmpty() ||
-        m_hasSubmissions.load(std::memory_order_acquire) || m_completionWaits != 0 ||
+        HasSubmissions(std::memory_order_acquire) || m_completionWaits != 0 ||
         !m_timers.Empty())
         return;
 
@@ -617,7 +672,7 @@ void Cooperator::WaitTiered(bool shutdownKillDone, Context::Handle& submissionDr
         return (shutdownKillDone && m_blockedCount == 0 && m_completionWaits == 0 &&
                 m_uring.PendingOps() == 0) ||
                (m_shutdown.load(detail::kLoadFlag) && !shutdownKillDone) ||
-               m_hasSubmissions.load(std::memory_order_acquire) || !m_yielded.IsEmpty() ||
+               HasSubmissions(std::memory_order_seq_cst) || !m_yielded.IsEmpty() ||
                !m_pendingContinuations.IsEmpty();
     };
     auto waitUntil = [&](uint32_t budgetUs, WakeTier tier)
@@ -677,20 +732,20 @@ void Cooperator::InvokeNotification(SubmissionEntry* entry)
 
 void Cooperator::DrainSubmissions()
 {
-    if (!m_hasSubmissions.load(std::memory_order_acquire))
+    if (!HasSubmissions(std::memory_order_acquire) &&
+        !m_eventfdNotified.load(std::memory_order_acquire))
     {
         return;
     }
 
-    SubmissionEntry* head;
-    {
-        std::lock_guard<std::mutex> lock(m_submissionLock);
-        head = m_submissionHead;
-        m_submissionHead = nullptr;
-        m_submissionTail = nullptr;
-        m_hasSubmissions.store(false, std::memory_order_relaxed);
-        m_eventfdNotified = false;
-    }
+    // Clear m_eventfdNotified with seq_cst strictly before the seq_cst pop of m_submissionStack:
+    // any parked producer pushing after PopAllSubmissions() observes m_eventfdNotified == false
+    // and issues a fresh eventfd write, while any producer that coalesced onto an earlier true
+    // either pushed before PopAllSubmissions() (and is drained right here) or relies on an
+    // in-flight eventfd write that has not yet been consumed.
+    //
+    m_eventfdNotified.store(false, std::memory_order_seq_cst);
+    SubmissionEntry* head = ReverseSubmissions(PopAllSubmissions());
 
     while (head)
     {
@@ -705,9 +760,54 @@ void Cooperator::DrainSubmissions()
     }
 }
 
+void Cooperator::RefuseSubmission(SubmissionEntry* entry)
+{
+    assert(!entry->m_inline);
+
+    if (entry->m_callerOwned)
+    {
+        static_cast<CooperateSubmission*>(entry)->Finish(CooperateSubmission::Status::Refused);
+        return;
+    }
+
+    bool const isCooperate = (reinterpret_cast<uintptr_t>(entry->m_completion) & 1) != 0;
+    if (isCooperate)
+    {
+        auto* handle = reinterpret_cast<CooperateHandle*>(
+            reinterpret_cast<uintptr_t>(entry->m_completion) & ~uintptr_t(1));
+
+        entry->m_destroy(entry);
+        if (handle)
+        {
+            handle->m_spawnOk = false;
+            handle->m_completion.Arrive();
+        }
+        return;
+    }
+
+    // The caller may release its borrowed state as soon as completion is published.
+    // Cache the reply pointers and retire callable storage before allowing that handoff.
+    auto* completion = entry->m_completion;
+    auto* completionOk = entry->m_completionOk;
+    entry->m_destroy(entry);
+    if (completionOk)
+    {
+        *completionOk = false;
+    }
+    if (completion)
+    {
+        completion->release();
+    }
+}
 
 void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
 {
+    if (m_shutdownKillDone)
+    {
+        RefuseSubmission(entry);
+        return;
+    }
+
     if (entry->m_callerOwned)
     {
         auto* submission = static_cast<CooperateSubmission*>(entry);
@@ -781,15 +881,8 @@ void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
 
 void Cooperator::DrainRemainingSubmissions()
 {
-    SubmissionEntry* head;
-    {
-        std::lock_guard<std::mutex> lock(m_submissionLock);
-        head = m_submissionHead;
-        m_submissionHead = nullptr;
-        m_submissionTail = nullptr;
-        m_hasSubmissions.store(false, std::memory_order_relaxed);
-        m_eventfdNotified = false;
-    }
+    m_eventfdNotified.store(false, std::memory_order_seq_cst);
+    SubmissionEntry* head = ReverseSubmissions(PopAllSubmissions());
     while (head)
     {
         auto* entry = head;
@@ -801,41 +894,36 @@ void Cooperator::DrainRemainingSubmissions()
             continue;
         }
 
-        if (entry->m_callerOwned)
-        {
-            static_cast<CooperateSubmission*>(entry)->Finish(CooperateSubmission::Status::Refused);
-            continue;
-        }
+        RefuseSubmission(entry);
+    }
+}
 
-        bool isCooperate = (reinterpret_cast<uintptr_t>(entry->m_completion) & 1) != 0;
-        if (isCooperate)
+void Cooperator::CloseAndDrainRemainingSubmissions()
+{
+    for (;;)
+    {
+        DrainRemainingSubmissions();
+        SubmissionEntry* expected = nullptr;
+        if (m_submissionStack.compare_exchange_strong(
+                expected,
+                ClosedSubmissions(),
+                std::memory_order_seq_cst,
+                std::memory_order_acquire))
         {
-            auto* handle = reinterpret_cast<CooperateHandle*>(
-                reinterpret_cast<uintptr_t>(entry->m_completion) & ~uintptr_t(1));
-
-            entry->m_destroy(entry);
-            if (handle)
-            {
-                handle->m_spawnOk = false;
-                handle->m_completion.Arrive();
-            }
-
-            continue;
+            return;
         }
-
-        // The caller may release its borrowed state as soon as completion is published.
-        // Cache the reply pointers and retire callable storage before allowing that handoff.
-        auto* completion = entry->m_completion;
-        auto* completionOk = entry->m_completionOk;
-        entry->m_destroy(entry);
-        if (completionOk)
+        if (expected == ClosedSubmissions())
         {
-            *completionOk = false;
+            return;
         }
-        if (completion)
-        {
-            completion->release();
-        }
+    }
+}
+
+void Cooperator::WaitForInFlightPushes() noexcept
+{
+    while (m_inFlightPushes.load(std::memory_order_seq_cst) != 0)
+    {
+        detail::WakePause();
     }
 }
 
@@ -929,7 +1017,8 @@ void Cooperator::Launch()
         // Work can be admitted before the run thread registers. Refusal still owes completion
         // and destruction, outside the registry lock so callable cleanup can inspect the registry.
         //
-        DrainRemainingSubmissions();
+        CloseAndDrainRemainingSubmissions();
+        WaitForInFlightPushes();
         return;
     }
 
@@ -1061,6 +1150,7 @@ void Cooperator::Launch()
     (void)envChecked;
 
     bool shutdownKillDone = false;
+    m_shutdownKillDone = false;
 
     while (wakeReady &&
            (!m_yielded.IsEmpty() || m_blockedCount > 0 || !m_shutdown.load(detail::kLoadFlag)
@@ -1071,7 +1161,7 @@ void Cooperator::Launch()
     {
         ++m_loops;   // scheduler heartbeat (Cooperator::Loops)
 
-        if (m_hasSubmissions.load(std::memory_order_acquire))
+        if (HasSubmissions(std::memory_order_acquire))
         {
             DrainSubmissions();
             m_uring.ReapOnly();
@@ -1088,8 +1178,9 @@ void Cooperator::Launch()
         //
         if (m_shutdown.load(detail::kLoadFlag) && !shutdownKillDone)
         {
-            shutdownKillDone = true;
             DrainSubmissions();
+            shutdownKillDone = true;
+            m_shutdownKillDone = true;
             // Kill hooks cannot block, and unscheduled kill delivery only queues
             // waiters. Run on the owner thread without allocating a helper stack.
             m_contexts.Visit(
@@ -1120,7 +1211,7 @@ void Cooperator::Launch()
             //
             ServiceExpiredTimers();
 
-            if (m_hasSubmissions.load(std::memory_order_acquire))
+            if (HasSubmissions(std::memory_order_acquire))
             {
                 DrainSubmissions();
                 if (!m_pendingContinuations.IsEmpty())
@@ -1206,7 +1297,7 @@ void Cooperator::Launch()
                     // elide eventfd writes without risking a lost wake.
                     //
                     m_eventfdParked.store(true, std::memory_order_seq_cst);
-                    if (m_hasSubmissions.load(std::memory_order_seq_cst) ||
+                    if (HasSubmissions(std::memory_order_seq_cst) ||
                         !m_yielded.IsEmpty() ||
                         !m_pendingContinuations.IsEmpty() ||
                         (m_shutdown.load(std::memory_order_seq_cst) && !shutdownKillDone))
@@ -1268,7 +1359,7 @@ void Cooperator::Launch()
             //
             m_uring.ReapIfReady(m_perf);
 
-            if (m_hasSubmissions.load(std::memory_order_acquire))
+            if (HasSubmissions(std::memory_order_acquire))
             {
                 DrainSubmissions();
                 if (!m_pendingContinuations.IsEmpty())
@@ -1319,9 +1410,11 @@ void Cooperator::Launch()
     RcuUnregister();
     epoch::SetManager(nullptr);
 
-    // Signal any SubmitSync callers that arrived after the loop exited
+    // Seal submission admission, signal any SubmitSync callers that raced loop exit, and wait for
+    // any in-flight producers to finish WakeCooperator before UringTeardownGuard closes m_wakeRing.
     //
-    DrainRemainingSubmissions();
+    CloseAndDrainRemainingSubmissions();
+    WaitForInFlightPushes();
 
     if (m_epochWatermarkSlotIdx != UINT32_MAX)
     {
@@ -1366,7 +1459,7 @@ void Cooperator::YieldFrom(Context* ctx)
         // Submissions are urgent and cheap to detect: an unsubmitted SQE is work that has not STARTED,
         // strictly worse than a completion merely waiting, and HasPendingSubmissions is a field read,
         // so check it EVERY yield. Completions (and cross-thread submissions handed in via
-        // m_hasSubmissions, acquire-ordered to match the loop) are lazier -- the work already
+        // m_submissionStack, acquire-ordered to match the loop) are lazier -- the work already
         // happened, and the submit-enter harvests task_work anyway -- so only SAMPLE those reads once
         // every kStride yields (a power of two, so the gate is a bitmask). After entering, clamp the
         // budget to ioPresentLimit so a steady completion stream keeps polling promptly.
@@ -1378,7 +1471,7 @@ void Cooperator::YieldFrom(Context* ctx)
             const bool sample = (m_directYieldsRemaining & (kStride - 1)) == 0;
             if (m_uring.HasPendingSubmissions() ||
                 (sample && (m_uring.HasPendingCompletions() ||
-                            m_hasSubmissions.load(std::memory_order_acquire))))
+                            HasSubmissions(std::memory_order_acquire))))
             {
                 m_uring.Poll();
 

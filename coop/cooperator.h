@@ -703,11 +703,12 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // Cache-line partitioning of the Cooperator's hottest fields. m_sp and the runnable/blocked
     // scheduler lists sit together on the owner-hot cache-line group so context switches, blocks,
     // and wakes stay localized within the first ~1.5 KiB of Cooperator rather than straddling past
-    // large inline pools. The submission quartet below is dirtied by external producer threads on
-    // every cross-thread Submit, and m_epochWatermark is read cross-thread by peers computing the
-    // reclamation horizon. The alignas(64) markers isolate the three distinct access groups onto
-    // their own lines: owner-hot (m_sp + runnable state), cross-thread-inbound (the submission
-    // quartet), and cross-thread-published (m_epochWatermark).
+    // large inline pools. The inbound submission line below is dirtied by external producer threads
+    // on cross-thread submissions, and m_epochWatermark is read cross-thread by peers computing the
+    // reclamation horizon. The alignas(64) markers isolate the distinct access groups onto their
+    // own lines: owner-hot (m_sp + runnable state), cross-thread-inbound (lock-free submission
+    // stack + eventfd wake state), producer-only lifetime guard (m_inFlightPushes), and
+    // cross-thread-published (m_epochWatermark).
     //
     alignas(64) void*           m_sp{nullptr};
 
@@ -740,13 +741,28 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     void EndCompletionWait();
     size_t m_completionWaits{0};
     Context* m_wakeContext{nullptr};
+    bool m_shutdownKillDone{false};
+    static SubmissionEntry* ClosedSubmissions() noexcept
+    {
+        return reinterpret_cast<SubmissionEntry*>(uintptr_t{1});
+    }
+    bool HasSubmissions(std::memory_order order = std::memory_order_acquire) const noexcept
+    {
+        SubmissionEntry* const head = m_submissionStack.load(order);
+        return head != nullptr && head != ClosedSubmissions();
+    }
+    SubmissionEntry* PopAllSubmissions() noexcept;
+    static SubmissionEntry* ReverseSubmissions(SubmissionEntry* lifo) noexcept;
     bool PushSubmission(SubmissionEntry* entry, bool completionNotification = false);
     void WakeCooperator(char const* site = "Cooperator::WakeCooperator",
                         bool preCountedEventfd = false);
     void DrainSubmissions();
     void InvokeNotification(SubmissionEntry* entry);
+    void RefuseSubmission(SubmissionEntry* entry);
     void SpawnFromSubmission(SubmissionEntry* entry);
     void DrainRemainingSubmissions();
+    void CloseAndDrainRemainingSubmissions();
+    void WaitForInFlightPushes() noexcept;
 
     ShutdownInvariantHandler m_shutdownInvariantHandler{nullptr};
     void CheckShutdownInvariant(bool shutdownKillDone, Context::Handle const& drainer);
@@ -760,13 +776,18 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     std::atomic<uint64_t> m_wakeCounts[3]{};
     std::atomic<uint64_t> m_eventfdWakeWrites{0};
 
-    alignas(64) int         m_submitFd;
-    std::mutex              m_submissionLock;
-    SubmissionEntry*        m_submissionHead{nullptr};
-    SubmissionEntry*        m_submissionTail{nullptr};
-    std::atomic<bool>       m_hasSubmissions{false};
-    std::atomic<bool>       m_eventfdParked{false};
-    bool                    m_eventfdNotified{false};
+    alignas(64) int                     m_submitFd;
+    std::atomic<SubmissionEntry*>       m_submissionStack{nullptr};
+    std::atomic<bool>                   m_eventfdParked{false};
+    std::atomic<bool>                   m_eventfdNotified{false};
+
+    // Tracks producers currently executing PushSubmission / Shutdown wake delivery so Launch()
+    // teardown and ~Cooperator() never close m_wakeRing, m_uring, or m_submitFd underneath an
+    // in-flight wake after the consumer pops and retires an entry. Isolated onto its own cache
+    // line (never read by the consumer in steady state) so a producer's post-push scope exit
+    // never invalidates m_submissionStack in the consumer's L1 cache.
+    //
+    alignas(64) std::atomic<uint32_t>   m_inFlightPushes{0};
 
     // Minimum pinned epoch across all contexts on this cooperator. Written by the cooperator
     // thread (via epoch::Manager::PublishWatermark) after each pin/unpin. Read cross-thread by

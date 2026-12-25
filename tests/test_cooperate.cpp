@@ -175,7 +175,7 @@ struct CooperateSubmissionTestAccess
     { return submission.m_waiting.load(std::memory_order_acquire); }
     static void DrainRemaining(Cooperator& target) { target.DrainRemainingSubmissions(); }
     static bool HasSubmissions(Cooperator& target)
-    { return target.m_hasSubmissions.load(std::memory_order_acquire); }
+    { return target.HasSubmissions(std::memory_order_acquire); }
     struct CompletionProbe : SubmissionEntry
     {
         CooperateSubmission* submission;

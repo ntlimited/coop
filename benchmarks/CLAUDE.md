@@ -101,6 +101,16 @@ Filter: `--filter='BM_Epoch_'`
 | `BM_Epoch_Reclaim_Blocked` | `Reclaim()` witness-slot short-circuit while a remote pin blocks reclamation |
 | `BM_Epoch_SafeEpoch_MultiCoop` | Lock-free contiguous `SafeEpoch()` scan across 1–32 live cooperators |
 
+### Burst / Register Leases / RCU
+Filter: `--filter='BM_Rcu_|BM_Epoch_Guard_Baseline|BM_PreserveNone_|BM_SysV_|BM_BurstScratch_|BM_StackAlign64_|BM_HeapAlign64_|BM_FpModeLease_'`
+
+| Benchmark | Measures |
+|-----------|----------|
+| `BM_Rcu_ReadGuard` / `BM_Epoch_Guard_Baseline` | Zero-instruction `rcu::Guard` + `rcu::Load` vs `epoch::Guard` pin/fence baseline |
+| `BM_PreserveNone_StepPipeline` / `BM_SysV_StepPipeline_Baseline` | 4-stage indirect step pipeline under 12-accumulator register pressure |
+| `BM_BurstScratch_64B` / `BM_StackAlign64_DRAP_Baseline` / `BM_HeapAlign64_Baseline` | 64B-aligned L1 `BurstScratchLease` vs stack DRAP realignment and heap `posix_memalign` |
+| `BM_FpModeLease_FTZ` | Subnormal floating-point decay burst with vs without `FpMode::FlushDenormals` |
+
 ## Coding Standards
 
 ### Naming Convention

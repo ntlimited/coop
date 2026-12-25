@@ -20,7 +20,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include "burst.h"
 #include "cooperator.h"
+#include "rcu.h"
 #include "cooperate.h"
 #include "cooperate_submission.h"
 #include "context_var.h"
@@ -330,6 +332,9 @@ Cooperator::~Cooperator()
     //
     detail::CooperatorVarRegistry::Instance().DestructAll(m_localStorage);
 
+    RcuTeardown();
+    FreeBurstScratch();
+
     if (m_submitFd >= 0)
     {
         close(m_submitFd);
@@ -540,8 +545,10 @@ void Cooperator::CheckShutdownInvariant(bool shutdownKillDone, Context::Handle c
 void Cooperator::WaitTiered(bool shutdownKillDone, Context::Handle& submissionDrainer)
 {
     using detail::WakeTier;
+    ScrubDirtyXState();
     auto ready = [this, shutdownKillDone, &submissionDrainer]
     {
+        RcuQuiesce();
         m_uring.Poll();
         ServiceExpiredTimers();
         if (RetireSubmissionDrainer(shutdownKillDone, submissionDrainer))
@@ -582,7 +589,10 @@ void Cooperator::WaitTiered(bool shutdownKillDone, Context::Handle& submissionDr
         return;
     if (!m_doorbell.Enter(expected, WakeTier::Cold))
         return;
+    ScrubDirtyXState();
+    RcuOffline();
     m_uring.WaitAndPoll();
+    RcuOnline();
     m_doorbell.Hot();
 }
 void Cooperator::BeginCompletionWait()
@@ -826,6 +836,9 @@ void Cooperator::HandleCooperatorResumption(const SchedulerJumpResult res)
         }
     }
     m_scheduled = nullptr;
+    detail::AssertYieldAllowed(this, "HandleCooperatorResumption");
+    assert(m_burstScratchOffset == 0 && "context returned to scheduler with live BurstScratchLease");
+    RcuQuiesce();
     StallLeave();
 }
 
@@ -867,6 +880,7 @@ void Cooperator::Launch()
     Cooperator::thread_cooperator = this;
     m_tid.store(static_cast<int>(syscall(SYS_gettid)), std::memory_order_release);
     epoch::SetManager(&m_epochMgr);
+    RcuRegister();
 
 #if COOP_HAVE_ASAN
     m_asanThreadStack = detail::CurrentThreadStack();
@@ -1029,6 +1043,7 @@ void Cooperator::Launch()
 
         if (m_yielded.IsEmpty())
         {
+            RcuQuiesce();
             m_uring.Poll();
 
             // Release any sleeps whose deadline has passed (the timer CQE, if it fired, was just
@@ -1110,7 +1125,12 @@ void Cooperator::Launch()
                 if (m_config.tieredWake)
                     WaitTiered(shutdownKillDone, submissionDrainer);
                 else
+                {
+                    ScrubDirtyXState();
+                    RcuOffline();
                     m_uring.WaitAndPoll();
+                    RcuOnline();
+                }
                 continue;
             }
 
@@ -1198,6 +1218,7 @@ void Cooperator::Launch()
         }
     }
 
+    RcuUnregister();
     epoch::SetManager(nullptr);
 
     // Signal any SubmitSync callers that arrived after the loop exited
@@ -1224,6 +1245,9 @@ void Cooperator::Launch()
 
 void Cooperator::YieldFrom(Context* ctx)
 {
+    detail::AssertYieldAllowed(this, "Yield");
+    assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+
     // Direct-yield fastpath: when another context is already runnable, switch straight into it
     // instead of trampolining back through the cooperator loop (which would cost a second switch
     // plus HandleCooperatorResumption). The yielding context takes the place the loop would have
@@ -1288,6 +1312,8 @@ void Cooperator::YieldFrom(Context* ctx)
 
         ctx->m_state = SchedulerState::YIELDED;
         m_yielded.Push(ctx);
+
+        RcuQuiesce();
 
         next->m_state = SchedulerState::RUNNING;
         m_scheduled = next;
@@ -1364,6 +1390,7 @@ void Cooperator::Resume(Context* ctx)
     //
     assert(!m_scheduled);
     assert(ctx->m_state == SchedulerState::YIELDED);
+    assert(m_burstScratchOffset == 0 && "context resume with live BurstScratchLease");
 
     ctx->m_state = SchedulerState::RUNNING;
     m_scheduled = ctx;
@@ -1396,6 +1423,9 @@ void Cooperator::Block(Context* ctx)
         return;
     }
 
+    detail::AssertYieldAllowed(this, "Block");
+    assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+
     // The currently running context is placing itself into a blocked state. Direct-switch fastpath:
     // mark it blocked and switch straight into the next runnable, skipping the loop trampoline
     // (a second switch + HandleCooperatorResumption). The block/wake path is the bulk of a
@@ -1416,6 +1446,8 @@ void Cooperator::Block(Context* ctx)
 
         ctx->m_state = SchedulerState::BLOCKED;
         m_blockedCount++;
+
+        RcuQuiesce();
 
         Context* next = NextRunnable();
 
@@ -1488,6 +1520,9 @@ void Cooperator::Unblock(Context* ctx, const bool schedule)
     //
 
     auto* prev = m_scheduled;
+    detail::AssertYieldAllowed(this, "Unblock");
+    assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+    RcuQuiesce();
 
     if (m_config.trackContextCycles)
     {
@@ -1772,6 +1807,9 @@ void Cooperator::EnterContext(Context* ctx)
 
     if (lastCtx)
     {
+        detail::AssertYieldAllowed(this, "Spawn");
+        assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+        RcuQuiesce();
         if (m_config.trackContextCycles)
         {
             lastCtx->m_statistics.ticks += now - lastCtx->m_lastRdtsc;

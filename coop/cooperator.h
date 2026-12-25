@@ -44,10 +44,32 @@ enum class SchedulerJumpResult
 
 struct Launchable;
 struct CooperateHandle;
+struct BurstScratchLease;
 class CountdownLatch;
 class CooperateSubmission;
 
 namespace work { class Grid; struct Participation; }
+namespace detail
+{
+    void EnterNoYield(char const* site) noexcept;
+    void ExitNoYield() noexcept;
+    [[noreturn]] void FailNoYieldViolation(Cooperator const* co, char const* action) noexcept;
+}
+namespace rcu
+{
+    struct RetireEntry;
+    void Retire(RetireEntry* entry) noexcept;
+    void RetireBatch(RetireEntry* head, RetireEntry* tail, size_t count) noexcept;
+    size_t PollReclaim() noexcept;
+    namespace detail
+    {
+        alignas(64) extern std::atomic<uint64_t> g_rcuGlobalEpoch;
+        inline uint64_t GlobalEpochRelaxed() noexcept
+        {
+            return g_rcuGlobalEpoch.load(std::memory_order_relaxed);
+        }
+    }
+}
 
 static constexpr int COOPERATOR_LIST_REGISTRY = 0;
 
@@ -451,6 +473,59 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
             std::memory_order_acquire);
     }
 
+    bool IsAdversarial() const noexcept { return m_schedAdversarial; }
+
+    // Non-yielding burst depth and outermost lexical site (active in debug or when
+    // COOP_ENABLE_BURST_CHECKS is defined).
+    //
+    uint32_t NoYieldDepth() const noexcept { return m_noYieldDepth; }
+    char const* NoYieldSite() const noexcept { return m_noYieldSite; }
+
+    // Exotic XSTATE dirtiness tracking (coop::reg). ScrubDirtyXState() executes right before
+    // the OS thread parks in io_uring so dirty upper ZMM/opmask or AMX tile state never pays a
+    // kernel XSAVES/XRSTORS tax across context switches.
+    //
+    void MarkDirtyXState(uint8_t flags) noexcept { m_dirtyXState |= flags; }
+    uint8_t DirtyXState() const noexcept { return m_dirtyXState; }
+    uint64_t ActiveTileCfgHash() const noexcept { return m_activeTileCfgHash; }
+    void SetActiveTileCfgHash(uint64_t hash) noexcept { m_activeTileCfgHash = hash; }
+    void ScrubDirtyXState() noexcept
+    {
+        if (m_dirtyXState != 0) [[unlikely]]
+        {
+            ScrubDirtyXStateSlow();
+        }
+    }
+
+    // Lazily-allocated per-cooperator 64B-aligned L1 burst scratchpad (coop::BurstScratchLease).
+    //
+    uint8_t* EnsureBurstScratch() noexcept
+    {
+        if (m_burstScratchBase != nullptr) [[likely]]
+        {
+            return m_burstScratchBase;
+        }
+        return AllocateBurstScratchSlow();
+    }
+    uint8_t* BurstScratchBase() const noexcept { return m_burstScratchBase; }
+    size_t BurstScratchCapacity() const noexcept { return m_burstScratchCapacity; }
+    size_t BurstScratchOffset() const noexcept { return m_burstScratchOffset; }
+
+    // Userspace QSBR / zero-instruction read-side RCU quiescent-state reporting (coop::rcu).
+    // Steady-state cost when no writer has bumped g_rcuGlobalEpoch is one L1-shared load and a
+    // predicted-not-taken branch (~0.25 ns, zero stores, zero fences).
+    //
+    void RcuQuiesce() noexcept
+    {
+        uint64_t const global = rcu::detail::GlobalEpochRelaxed();
+        if (global != m_rcuLocalEpoch) [[unlikely]]
+        {
+            RcuQuiesceSlow(global);
+        }
+    }
+    size_t RcuPendingCount() const noexcept { return m_rcuRetireCount; }
+    int RcuSlotIndex() const noexcept { return m_rcuSlot; }
+
     const char* GetName() const { return m_name; }
 
     // Visit all registered cooperators under the registry lock. The callback receives each
@@ -717,6 +792,41 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     epoch::Manager                      m_epochMgr;
 
+    // Burst execution, exotic register hygiene, L1 scratchpad, and RCU quiescent-state state.
+    // All members below are strictly owner-thread-local; cross-thread RCU scans read the global
+    // cache-line-isolated RCU slot table rather than touching Cooperator memory.
+    //
+    void ScrubDirtyXStateSlow() noexcept;
+    uint8_t* AllocateBurstScratchSlow() noexcept;
+    void FreeBurstScratch() noexcept;
+    void RcuRegister() noexcept;
+    void RcuUnregister() noexcept;
+    void RcuQuiesceSlow(uint64_t observedHint) noexcept;
+    void RcuOffline() noexcept;
+    void RcuOnline() noexcept;
+    void RcuTeardown() noexcept;
+
+    uint8_t                             m_dirtyXState{0};
+    uint32_t                            m_noYieldDepth{0};
+    char const*                         m_noYieldSite{nullptr};
+    uint64_t                            m_activeTileCfgHash{0};
+    uint8_t*                            m_burstScratchBase{nullptr};
+    size_t                              m_burstScratchCapacity{0};
+    size_t                              m_burstScratchOffset{0};
+    uint64_t                            m_rcuLocalEpoch{0};
+    int                                 m_rcuSlot{-1};
+    rcu::RetireEntry*                   m_rcuRetireHead{nullptr};
+    rcu::RetireEntry*                   m_rcuRetireTail{nullptr};
+    size_t                              m_rcuRetireCount{0};
+
+    friend struct BurstScratchLease;
+    friend void detail::EnterNoYield(char const* site) noexcept;
+    friend void detail::ExitNoYield() noexcept;
+    friend void rcu::Retire(rcu::RetireEntry* entry) noexcept;
+    friend void rcu::RetireBatch(
+        rcu::RetireEntry* head, rcu::RetireEntry* tail, size_t count) noexcept;
+    friend size_t rcu::PollReclaim() noexcept;
+
     // TODO this is a super dirty thing where the context removes itself from the
     // contexts list when it destructs.
     //
@@ -758,6 +868,12 @@ inline Context* Self()
 
 inline bool Yield()
 {
+#if !defined(NDEBUG) || defined(COOP_ENABLE_BURST_CHECKS)
+    if (Cooperator::thread_cooperator->NoYieldDepth() != 0) [[unlikely]]
+    {
+        detail::FailNoYieldViolation(Cooperator::thread_cooperator, "Yield");
+    }
+#endif
     return Self()->Yield();
 }
 

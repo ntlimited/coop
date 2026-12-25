@@ -116,6 +116,11 @@ inline void AsanFinishSwitch(void* fakeStackSave)
     __sanitizer_finish_switch_fiber(fakeStackSave, nullptr, nullptr);
 }
 
+inline void AsanPoison(void* addr, size_t size)
+{
+    __asan_poison_memory_region(addr, size);
+}
+
 inline void AsanUnpoison(void* addr, size_t size)
 {
     __asan_unpoison_memory_region(addr, size);
@@ -173,6 +178,7 @@ inline void AsanUnpoison(void* addr, size_t size)
 // switch annotations address, arriving by a different route, and it produces the same kind of
 // report: an error against an innocent function, in a test that only fails sometimes.
 //
+#define COOP_ASAN_POISON(addr, size)   ::coop::detail::AsanPoison((addr), (size))
 #define COOP_ASAN_UNPOISON(addr, size) ::coop::detail::AsanUnpoison((addr), (size))
 
 #else
@@ -181,6 +187,7 @@ inline void AsanUnpoison(void* addr, size_t size)
 #define COOP_ASAN_SWITCH_END()               ((void)0)
 #define COOP_ASAN_SWITCH_BEGIN_FINAL(region) ((void)0)
 #define COOP_ASAN_SWITCH_FIRST_ENTRY()       ((void)0)
+#define COOP_ASAN_POISON(addr, size)         ((void)0)
 #define COOP_ASAN_UNPOISON(addr, size)       ((void)0)
 
 #endif

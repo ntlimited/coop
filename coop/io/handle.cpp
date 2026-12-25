@@ -16,6 +16,7 @@
 #include "coop/coordinator.h"
 #include "coop/detail/timer_tag.h"
 #include "coop/perf/probe.h"
+#include "coop/burst.h"
 #include "coop/cooperator.h"
 #include "coop/self.h"
 #include "coop/thunk.h"
@@ -294,6 +295,7 @@ int Handle::WaitWithoutYield()
     // cooperator may drive its native ring. An already completed submitted operation is valid.
     coop::detail::AssertNotInThunk();
     assert(Cooperator::thread_cooperator != nullptr);
+    coop::detail::AssertYieldAllowed(Cooperator::thread_cooperator, "Handle::WaitWithoutYield");
     auto* current = Self();
     assert(current != nullptr);
     assert(m_context != nullptr);

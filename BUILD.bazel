@@ -171,6 +171,7 @@ cc_library(
         "tests/test_stack_pool.cpp",
         "tests/test_topology.cpp",
         "tests/test_epoch.cpp",
+        "tests/test_burst_rcu.cpp",
         "tests/test_coop_var.cpp",
     ],
     copts = COOP_COPTS,
@@ -359,7 +360,15 @@ cc_binary(
         "benchmarks/bench_http.cpp",
         "benchmarks/bench_perf.cpp",
         "benchmarks/bench_epoch.cpp",
+        "benchmarks/bench_burst_rcu.cpp",
     ],
+    copts = COOP_COPTS,
+    deps = [":coop", "@google_benchmark//:benchmark_main"],
+)
+
+cc_binary(
+    name = "bench_burst_rcu",
+    srcs = ["benchmarks/bench_burst_rcu.cpp"],
     copts = COOP_COPTS,
     deps = [":coop", "@google_benchmark//:benchmark_main"],
 )

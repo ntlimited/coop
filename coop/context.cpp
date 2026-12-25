@@ -1,3 +1,4 @@
+#include "burst.h"
 #include "context.h"
 #include "time/now.h"
 #include "thunk.h"
@@ -102,6 +103,8 @@ Context::~Context()
 
 bool Context::Yield(const bool force /* = false */)
 {
+    detail::AssertYieldAllowed(m_cooperator, "Yield");
+
     if (!force && !--m_currentPriority)
     {
         return false;

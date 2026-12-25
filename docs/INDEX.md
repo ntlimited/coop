@@ -44,6 +44,11 @@
   between a release and its waiter) become systematically explored, with the negative covenants
   that the default path is untouched, that no seed goes unreported, and that the policy never
   becomes a production dependency
+- `ikwiad_burst_and_rcu_01.md`: zero-cost non-yielding lexical bursts (`NoYieldScope`,
+  `BurstToken`, `COOP_PRESERVE_NONE`, cold slow-path boundaries), scoped exotic register leases
+  (`FpModeLease`, `Avx512BurstLease`, `AmxTileLease`) with pre-park hardware `XINUSE` scrubbing,
+  per-cooperator 64B-aligned L1 `BurstScratchLease`, and zero-instruction read-side RCU /
+  userspace QSBR (`coop::rcu`) driven by scheduler quiescent states and offline idle parking
 - `timer_slack_01.md`: opt-in deadline quantization on the `Sleep` path — collapses
   per-timer kernel wakeups for a fan-out of concurrent sleeps, with the negative
   covenant that correctness deadlines stay exact

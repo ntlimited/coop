@@ -194,6 +194,12 @@ struct CooperatorConfiguration
     // Context stack segment pooling, 2 MiB hugepage slab backing, and optional guard pages.
     //
     StackPoolConfiguration stackPool = {};
+
+    // Capacity in bytes of the lazily-allocated per-cooperator 64B-aligned L1 burst scratchpad
+    // (BurstScratchLease). Allocated on first use only, so cooperators that never acquire a
+    // BurstScratchLease pay zero memory overhead. Set to 0 to disable scratch allocation.
+    //
+    size_t burstScratchBytes = 65536;
 };
 
 static const CooperatorConfiguration s_defaultCooperatorConfiguration = {
@@ -209,6 +215,7 @@ static const CooperatorConfiguration s_defaultCooperatorConfiguration = {
     .yieldPolicy = YieldPolicy::Fifo,
     .schedulingSeed = 0,
     .stackPool = {},
+    .burstScratchBytes = 65536,
 };
 
 } // end namespace coop

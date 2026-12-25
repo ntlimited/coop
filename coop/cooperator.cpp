@@ -546,6 +546,11 @@ void Cooperator::WakeCooperator(char const* site, bool preCountedEventfd)
             return;
         if (m_wakeUsesMsgRing)
         {
+            Cooperator* const sender = Cooperator::thread_cooperator;
+            if (sender != nullptr && sender != this && m_wakeRing.TrySendFrom(sender->m_uring))
+            {
+                return;
+            }
             m_wakeRing.Send();
             return;
         }

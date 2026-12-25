@@ -1,12 +1,18 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <liburing.h>
 #include <mutex>
 
 namespace coop::io
 {
-// Separate from the target's SINGLE_ISSUER ring. No registered-fd thread affinity,
-// and the mutex serializes external senders against both each other and teardown.
+struct Uring;
+
+// Separate from the target's SINGLE_ISSUER ring. Running cooperator senders bypass m_lock and
+// m_sender via TrySendFrom() on their own native Uring while the target's m_inFlightPushes holds
+// m_target live. External non-cooperator threads share the 32-entry non-SINGLE_ISSUER m_sender
+// ring under m_lock using 1-syscall IOSQE_CQE_SKIP_SUCCESS submissions.
 class WakeRing
 {
 public:
@@ -15,12 +21,18 @@ public:
     bool Prepare();
     void Init(int target);
     void Close();
+    int TargetFd() const noexcept { return m_target.load(std::memory_order_acquire); }
+    bool TrySendFrom(Uring& senderRing);
     void Send();
+    uint64_t AuxiliarySendCount() const noexcept;
 
 private:
-    std::mutex m_lock;
+    void DrainCompletionsLocked();
+
+    mutable std::mutex m_lock;
     io_uring m_sender{};
-    int m_target{-1};
+    std::atomic<int> m_target{-1};
+    uint64_t m_auxiliarySends{0};
     bool m_initialized{false};
 };
 } // namespace coop::io

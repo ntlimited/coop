@@ -56,6 +56,7 @@ struct Uring
 
     int PendingOps() const { return m_pendingOps; }
     int RingFd() const { return m_ring.ring_fd; }
+    bool IsInitialized() const noexcept { return m_initialized; }
     struct io_uring* Ring() { return &m_ring; }
 
     // The default provided buffer ring registered by Init when UringConfiguration::bufferRingEntries

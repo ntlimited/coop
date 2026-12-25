@@ -376,6 +376,10 @@ struct TieredWakeTestAccess
     {
         return co.m_submissionStack.load(std::memory_order_acquire);
     }
+    static uint64_t WakeRingAuxiliarySends(Cooperator const& co)
+    {
+        return co.m_wakeRing.AuxiliarySendCount();
+    }
 };
 } // namespace coop
 
@@ -1249,6 +1253,7 @@ TEST(EventfdParkWakeTest, MultiProducerParkUnparkStressHasNoLostWakes)
 #include <array>
 #include <memory>
 #include <semaphore>
+#include "coop/chan/passage.h"
 #include "coop/cooperate_submission.h"
 #include "coop/dispatch.h"
 
@@ -1814,5 +1819,356 @@ TEST(LockFreeSubmissionTest, HighContentionParkedBurstCoalescesToSingleEventfdWr
         co.Shutdown();
     }
     EXPECT_EQ(executed.load(), kTotal);
+    alarm(0);
+}
+
+TEST(TieredWakeTest, CooperatorToCooperatorColdWakeUsesSenderUringAcrossPrimitives)
+{
+    alarm(25);
+    auto config = RunningTiered::Config(0, 0);
+    config.wakeDiagnostics = true;
+
+    coop::Cooperator target(config);
+    coop::Cooperator sender(config);
+    coop::Thread targetThread(&target);
+    coop::Thread senderThread(&sender);
+
+    // 1. Cross-cooperator Dispatch into a Cold target (and Cold reply back to sender).
+    constexpr int kDispatchRounds = 96;
+    std::atomic<int> dispatchExecuted{0};
+    ASSERT_TRUE(sender.SubmitSync([&](coop::Context* ctx)
+    {
+        uint64_t const targetAuxBefore = coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target);
+        uint64_t const senderAuxBefore = coop::TieredWakeTestAccess::WakeRingAuxiliarySends(sender);
+        for (int i = 0; i < kDispatchRounds; ++i)
+        {
+            EXPECT_TRUE(AwaitCold(target));
+            uint64_t const beforeCold = target.WakeCount(coop::detail::WakeTier::Cold);
+            auto res = coop::Dispatch(ctx, &target, [&]() noexcept
+            {
+                return dispatchExecuted.fetch_add(1, std::memory_order_relaxed) + 1;
+            });
+            ASSERT_TRUE(res.Ok());
+            EXPECT_EQ(res.Value(), i + 1);
+            EXPECT_GT(target.WakeCount(coop::detail::WakeTier::Cold), beforeCold);
+        }
+        if (target.WakeUsesMsgRing() && sender.WakeUsesMsgRing())
+        {
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target), targetAuxBefore);
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(sender), senderAuxBefore);
+        }
+    }));
+    EXPECT_EQ(dispatchExecuted.load(std::memory_order_relaxed), kDispatchRounds);
+
+    // 2. Cross-cooperator Submit + CountdownLatch reply across Cold cooperators.
+    constexpr int kSubmitRounds = 48;
+    std::atomic<int> submitExecuted{0};
+    ASSERT_TRUE(sender.SubmitSync([&](coop::Context* ctx)
+    {
+        uint64_t const targetAuxBefore = coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target);
+        uint64_t const senderAuxBefore = coop::TieredWakeTestAccess::WakeRingAuxiliarySends(sender);
+        for (int i = 0; i < kSubmitRounds; ++i)
+        {
+            EXPECT_TRUE(AwaitCold(target));
+            uint64_t const beforeCold = target.WakeCount(coop::detail::WakeTier::Cold);
+            coop::CountdownLatch done(1);
+            ASSERT_TRUE(target.Submit([&](coop::Context*)
+            {
+                submitExecuted.fetch_add(1, std::memory_order_relaxed);
+                done.Arrive();
+            }));
+            done.Wait(ctx);
+            EXPECT_GT(target.WakeCount(coop::detail::WakeTier::Cold), beforeCold);
+        }
+        if (target.WakeUsesMsgRing() && sender.WakeUsesMsgRing())
+        {
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target), targetAuxBefore);
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(sender), senderAuxBefore);
+        }
+    }));
+    EXPECT_EQ(submitExecuted.load(std::memory_order_relaxed), kSubmitRounds);
+
+    // 3. Cross-cooperator Passage::Send waking a Cold receiver context on target.
+    constexpr int kPassageItems = 64;
+    using TestPassage = coop::chan::Passage<int, 32>;
+    std::optional<TestPassage> passage;
+    TestPassage::RecvTuning parkImmediatelyTuning{
+        .yieldThreshold = 0,
+        .timeoutInitialUs = 1000000,
+        .timeoutMaxUs = 1000000,
+        .timeoutBackoff = 2,
+    };
+
+    std::binary_semaphore receiverReady(0);
+    std::binary_semaphore itemConsumed(0);
+    std::binary_semaphore receiverDone(0);
+    std::vector<int> received;
+    received.reserve(kPassageItems);
+
+    ASSERT_TRUE(target.Submit([&](coop::Context* ctx)
+    {
+        passage.emplace(ctx, &target, parkImmediatelyTuning);
+        receiverReady.release();
+        int value = -1;
+        while (passage->Recv(value))
+        {
+            received.push_back(value);
+            itemConsumed.release();
+        }
+        receiverDone.release();
+    }));
+    receiverReady.acquire();
+
+    ASSERT_TRUE(sender.SubmitSync([&](coop::Context*)
+    {
+        uint64_t const targetAuxBefore = coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target);
+        uint64_t const senderAuxBefore = coop::TieredWakeTestAccess::WakeRingAuxiliarySends(sender);
+        for (int i = 0; i < kPassageItems; ++i)
+        {
+            EXPECT_TRUE(AwaitCold(target));
+            uint64_t const beforeCold = target.WakeCount(coop::detail::WakeTier::Cold);
+            ASSERT_TRUE(passage->Send(i));
+            itemConsumed.acquire();
+            EXPECT_GT(target.WakeCount(coop::detail::WakeTier::Cold), beforeCold);
+        }
+        EXPECT_TRUE(AwaitCold(target));
+        passage->Shutdown();
+        if (target.WakeUsesMsgRing() && sender.WakeUsesMsgRing())
+        {
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target), targetAuxBefore);
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(sender), senderAuxBefore);
+        }
+    }));
+    receiverDone.acquire();
+
+    ASSERT_EQ(received.size(), static_cast<size_t>(kPassageItems));
+    for (int i = 0; i < kPassageItems; ++i)
+    {
+        EXPECT_EQ(received[i], i);
+    }
+
+    passage.reset();
+    sender.Shutdown();
+    target.Shutdown();
+    alarm(0);
+}
+
+TEST(TieredWakeTest, ConcurrentCooperatorSendersWakeColdTargetAndRaceShutdown)
+{
+    alarm(30);
+    constexpr int kRounds = 12;
+    constexpr int kSenders = 4;
+
+    for (int round = 0; round < kRounds; ++round)
+    {
+        auto config = RunningTiered::Config(0, 0);
+        config.wakeDiagnostics = true;
+
+        coop::Cooperator target(config);
+        coop::Thread targetThread(&target);
+
+        std::vector<std::unique_ptr<RunningTiered>> senders;
+        senders.reserve(kSenders);
+        for (int s = 0; s < kSenders; ++s)
+        {
+            senders.push_back(std::make_unique<RunningTiered>(0, 0));
+        }
+
+        // First phase: all N sender cooperators wake a parked Cold target cleanly.
+        for (int wave = 0; wave < 12; ++wave)
+        {
+            EXPECT_TRUE(AwaitCold(target));
+            uint64_t const beforeCold = target.WakeCount(coop::detail::WakeTier::Cold);
+            std::atomic<int> waveDone{0};
+            std::binary_semaphore waveComplete(0);
+            for (int s = 0; s < kSenders; ++s)
+            {
+                ASSERT_TRUE(senders[s]->co.Submit([&, s](coop::Context* ctx)
+                {
+                    bool ok = coop::Dispatch(ctx, &target, [&]() noexcept
+                    {
+                        EXPECT_EQ(coop::GetCooperator(), &target);
+                    });
+                    EXPECT_TRUE(ok);
+                    (void)s;
+                    if (waveDone.fetch_add(1, std::memory_order_acq_rel) + 1 == kSenders)
+                    {
+                        waveComplete.release();
+                    }
+                }));
+            }
+            waveComplete.acquire();
+            EXPECT_GT(target.WakeCount(coop::detail::WakeTier::Cold), beforeCold);
+        }
+
+        if (target.WakeUsesMsgRing())
+        {
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target), 0u);
+        }
+
+        // Second phase: N cooperator senders hammer target while target.Shutdown() races them.
+        std::atomic<int> activeSenders{0};
+        std::atomic<int> finishedSenders{0};
+        std::binary_semaphore allSendersJoined(0);
+        for (int s = 0; s < kSenders; ++s)
+        {
+            ASSERT_TRUE(senders[s]->co.Submit([&, s](coop::Context* ctx)
+            {
+                activeSenders.fetch_add(1, std::memory_order_release);
+                for (int i = 0; i < 160; ++i)
+                {
+                    if ((i + s) % 9 == 0)
+                    {
+                        std::this_thread::sleep_for(std::chrono::microseconds(10));
+                    }
+                    if ((i & 1) == 0)
+                    {
+                        if (!coop::Dispatch(ctx, &target, []() noexcept {}))
+                        {
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        if (!target.Submit([](coop::Context*) {}))
+                        {
+                            break;
+                        }
+                    }
+                }
+                if (finishedSenders.fetch_add(1, std::memory_order_acq_rel) + 1 == kSenders)
+                {
+                    allSendersJoined.release();
+                }
+            }));
+        }
+
+        while (activeSenders.load(std::memory_order_acquire) < kSenders)
+        {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        target.Shutdown();
+        allSendersJoined.acquire();
+
+        if (target.WakeUsesMsgRing())
+        {
+            // Every Dispatch/Submit wake came from a running sender cooperator; only the
+            // external-thread target.Shutdown() call could use the auxiliary m_sender ring.
+            EXPECT_LE(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(target), 1u);
+        }
+
+        senders.clear();
+    }
+    alarm(0);
+}
+
+TEST(TieredWakeTest, ExternalMultiThreadColdWakeStorm)
+{
+    alarm(30);
+    auto config = RunningTiered::Config(0, 0);
+    config.wakeDiagnostics = true;
+
+    constexpr int kTargets = 2;
+    constexpr int kThreads = 8;
+    std::array<std::unique_ptr<coop::Cooperator>, kTargets> targets;
+    std::array<std::unique_ptr<coop::Thread>, kTargets> targetThreads;
+    for (int t = 0; t < kTargets; ++t)
+    {
+        targets[t] = std::make_unique<coop::Cooperator>(config);
+        targetThreads[t] = std::make_unique<coop::Thread>(targets[t].get());
+    }
+
+    // Phase 1: Repeatedly park both targets in Cold and unleash 8 external OS threads at once
+    // across 96 waves (far exceeding the 32-entry auxiliary m_sender ring capacity) to verify
+    // 1-syscall IOSQE_CQE_SKIP_SUCCESS sends never overflow or stall m_sender.
+    constexpr int kColdWaves = 96;
+    std::atomic<int> phase1Completed{0};
+    for (int wave = 0; wave < kColdWaves; ++wave)
+    {
+        auto& target = *targets[wave % kTargets];
+        EXPECT_TRUE(AwaitCold(target));
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int p = 0; p < kThreads; ++p)
+        {
+            workers.emplace_back([&]
+            {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire))
+                {
+                    coop::detail::WakePause();
+                }
+                EXPECT_TRUE(coop::Dispatch(&target, [&]() noexcept
+                {
+                    phase1Completed.fetch_add(1, std::memory_order_relaxed);
+                }));
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != kThreads)
+        {
+            coop::detail::WakePause();
+        }
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers)
+        {
+            w.join();
+        }
+    }
+    EXPECT_EQ(phase1Completed.load(std::memory_order_relaxed), kColdWaves * kThreads);
+
+    // Phase 2: Sustained 8-thread external storm mixing Dispatch, SubmitSync, and paused Cold dips.
+    constexpr int kItersPerThread = 200;
+    std::atomic<int> phase2Completed{0};
+    std::vector<std::thread> storm;
+    storm.reserve(kThreads);
+    for (int p = 0; p < kThreads; ++p)
+    {
+        storm.emplace_back([&, p]
+        {
+            for (int i = 0; i < kItersPerThread; ++i)
+            {
+                auto& target = *targets[(p + i) % kTargets];
+                if ((i + p) % 11 == 0)
+                {
+                    std::this_thread::sleep_for(std::chrono::microseconds(25));
+                }
+                if ((i & 1) == 0)
+                {
+                    ASSERT_TRUE(coop::Dispatch(&target, [&]() noexcept
+                    {
+                        phase2Completed.fetch_add(1, std::memory_order_relaxed);
+                    }));
+                }
+                else
+                {
+                    ASSERT_TRUE(target.SubmitSync([&](coop::Context*)
+                    {
+                        phase2Completed.fetch_add(1, std::memory_order_relaxed);
+                    }));
+                }
+            }
+        });
+    }
+    for (auto& w : storm)
+    {
+        w.join();
+    }
+    EXPECT_EQ(phase2Completed.load(std::memory_order_relaxed), kThreads * kItersPerThread);
+
+    for (int t = 0; t < kTargets; ++t)
+    {
+        uint64_t const coldWakes = targets[t]->WakeCount(coop::detail::WakeTier::Cold);
+        EXPECT_GT(coldWakes, 40u);
+        if (targets[t]->WakeUsesMsgRing())
+        {
+            EXPECT_EQ(coop::TieredWakeTestAccess::WakeRingAuxiliarySends(*targets[t]), coldWakes);
+        }
+        targets[t]->Shutdown();
+        targetThreads[t].reset();
+    }
     alarm(0);
 }

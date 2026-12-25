@@ -201,6 +201,7 @@ void Uring::Teardown()
         return;
     }
 
+    m_initialized = false;
     m_bufferRing.reset();
     if (m_filesRegistered)
     {
@@ -208,7 +209,6 @@ void Uring::Teardown()
         m_filesRegistered = false;
     }
     io_uring_queue_exit(&m_ring);
-    m_initialized = false;
 }
 
 void Uring::Init()

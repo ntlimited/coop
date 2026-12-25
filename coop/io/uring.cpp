@@ -214,6 +214,11 @@ void Uring::Teardown()
 void Uring::Init()
 {
     unsigned flags = IORING_SETUP_SINGLE_ISSUER;
+#ifdef IORING_SETUP_NO_SQARRAY
+    // Omit the sq_array indirection table on Linux 6.6+ — coop always submits SQEs in ring order.
+    //
+    flags |= IORING_SETUP_NO_SQARRAY;
+#endif
     if (m_config.sqpoll)
     {
         flags |= IORING_SETUP_SQPOLL;
@@ -225,41 +230,53 @@ void Uring::Init()
     if (m_config.deferTaskrun)
     {
         // DEFER_TASKRUN supersedes COOP_TASKRUN — completions are only processed when
-        // explicitly requested via io_uring_get_events(). Requires SINGLE_ISSUER (always
-        // forced) and kernel 6.1+.
+        // explicitly requested via GETEVENTS. Pairing IORING_SETUP_TASKRUN_FLAG publishes
+        // IORING_SQ_TASKRUN in sq.kflags when deferred task_work is queued so Poll() can gate
+        // kernel entry on actual pending work and fuse submit + GETEVENTS into one syscall.
+        // Requires SINGLE_ISSUER (always forced) and kernel 6.1+.
         //
-        flags |= IORING_SETUP_DEFER_TASKRUN;
+        flags |= IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
     }
     else if (m_config.coopTaskrun)
     {
         flags |= IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
     }
 
-    struct io_uring_params params;
-    memset(&params, 0, sizeof(params));
-    params.flags = flags;
-    if (m_config.sqpoll && m_config.sqpollIdleMs > 0)
+    auto initWithFlags = [&](unsigned f, struct io_uring_params& p) -> int
     {
-        params.sq_thread_idle = m_config.sqpollIdleMs;
-    }
-    if (m_config.attachSqFd >= 0)
-    {
-        flags |= IORING_SETUP_ATTACH_WQ;
-        params.flags = flags;
-        params.wq_fd = m_config.attachSqFd;
-    }
+        memset(&p, 0, sizeof(p));
+        p.flags = f;
+        if (m_config.sqpoll && m_config.sqpollIdleMs > 0)
+        {
+            p.sq_thread_idle = m_config.sqpollIdleMs;
+        }
+        if (m_config.attachSqFd >= 0)
+        {
+            p.flags |= IORING_SETUP_ATTACH_WQ;
+            p.wq_fd = m_config.attachSqFd;
+        }
+        return io_uring_queue_init_params(m_config.entries, &m_ring, &p);
+    };
 
-    int ret = io_uring_queue_init_params(m_config.entries, &m_ring, &params);
+    struct io_uring_params params;
+    int ret = initWithFlags(flags, params);
+#ifdef IORING_SETUP_NO_SQARRAY
+    if (ret < 0 && (flags & IORING_SETUP_NO_SQARRAY))
+    {
+        // NO_SQARRAY requires kernel 6.6+; retry without it while preserving all other flags.
+        //
+        flags &= ~IORING_SETUP_NO_SQARRAY;
+        ret = initWithFlags(flags, params);
+    }
+#endif
     if (ret < 0 && (flags & IORING_SETUP_DEFER_TASKRUN))
     {
         // DEFER_TASKRUN requires kernel 6.1+. Fall back to COOP_TASKRUN.
         //
-        flags &= ~IORING_SETUP_DEFER_TASKRUN;
+        flags &= ~(IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG);
         flags |= IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
         spdlog::warn("uring init: DEFER_TASKRUN failed ret={}, falling back to COOP_TASKRUN", ret);
-        memset(&params, 0, sizeof(params));
-        params.flags = flags;
-        ret = io_uring_queue_init_params(m_config.entries, &m_ring, &params);
+        ret = initWithFlags(flags, params);
     }
     if (ret < 0 && (flags & IORING_SETUP_SINGLE_ISSUER))
     {
@@ -729,9 +746,14 @@ int Uring::Poll()
     //      for either SQ flag, including with SQPOLL and no pending SQEs. Testing both bits
     //      uses the same flag read and branch as TASKRUN alone; a quiet ring adds no syscall.
     //
-    // For DEFER_TASKRUN: absent the SQ flags above, io_uring_submit() need not enter with
-    // GETEVENTS. io_uring_get_events() is required separately to service deferred task_work.
+    // For DEFER_TASKRUN + TASKRUN_FLAG: io_uring_submit_and_get_events() fuses SQE submission and
+    // deferred task_work harvesting into a single IORING_ENTER_GETEVENTS syscall whenever SQEs,
+    // TASKRUN, or CQ_OVERFLOW are pending, and makes zero syscalls when the ring is quiet. Only a
+    // ring initialized with DEFER_TASKRUN without TASKRUN_FLAG needs a separate get_events() call.
     //
+    bool const deferTaskrun = (m_ring.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
+    bool const deferFused = deferTaskrun && (m_ring.flags & IORING_SETUP_TASKRUN_FLAG) != 0;
+
     if (m_pendingSqes > 0 ||
         (IO_URING_READ_ONCE(*m_ring.sq.kflags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)))
     {
@@ -748,10 +770,12 @@ int Uring::Poll()
         }
         else
         {
-            submitted = io_uring_submit(&m_ring);
+            submitted = deferFused ? io_uring_submit_and_get_events(&m_ring)
+                                   : io_uring_submit(&m_ring);
         }
 #else
-        int submitted = io_uring_submit(&m_ring);
+        int submitted = deferFused ? io_uring_submit_and_get_events(&m_ring)
+                                   : io_uring_submit(&m_ring);
 #endif
         UringLedgerSubmit("Uring::Poll",
                           this,
@@ -775,7 +799,7 @@ int Uring::Poll()
         }
     }
 
-    if (m_ring.flags & IORING_SETUP_DEFER_TASKRUN)
+    if (deferTaskrun && !deferFused)
     {
         io_uring_get_events(&m_ring);
     }
@@ -902,9 +926,15 @@ int Uring::WaitAndPoll()
         HandleFatalEnterError("Uring::WaitAndPoll", ret);
     }
 
-    // Process all available CQEs the enter delivered (it may have reaped several).
+    // Process all CQEs materialized by io_uring_submit_and_wait() without a redundant kernel
+    // entry unless unsubmitted SQEs or CQ overflow still require Poll().
     //
-    return Poll();
+    if (m_pendingSqes > 0 ||
+        (IO_URING_READ_ONCE(*m_ring.sq.kflags) & IORING_SQ_CQ_OVERFLOW))
+    {
+        return Poll();
+    }
+    return ReapOnly();
 }
 
 

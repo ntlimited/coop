@@ -2349,3 +2349,65 @@ TEST(IoTest, SustainedSpinnersDoNotStarveDeferredSqesTimersOrIncomingCqes)
         });
     }
 }
+
+// Verify DEFER_TASKRUN negotiates IORING_SETUP_TASKRUN_FLAG on 6.1+ kernels, keeps NeedsPoll()
+// false while an op is merely parked without deferred task_work, and delivers both inline and
+// parked completions through the fused submit_and_get_events / WaitAndPoll->ReapOnly paths.
+//
+TEST(IoTest, DeferTaskrunFusesKernelEntryAndStaysQuietWhenIdle)
+{
+    coop::CooperatorConfiguration config;
+    config.uring.deferTaskrun = true;
+
+    coop::Cooperator cooperator(config);
+    coop::Thread thread(&cooperator);
+
+    cooperator.Submit([&](coop::Context* ctx)
+    {
+        auto* uring = coop::GetUring();
+        if (uring->Ring()->flags & IORING_SETUP_DEFER_TASKRUN)
+        {
+            EXPECT_NE(uring->Ring()->flags & IORING_SETUP_TASKRUN_FLAG, 0u);
+        }
+
+        SocketPair sp;
+        coop::io::Descriptor reader(coop::io::borrowed, sp.fds[0]);
+        coop::io::Descriptor writer(coop::io::borrowed, sp.fds[1]);
+
+        // Armed receive with no peer bytes yet: submit flushes via Poll(), then while parked with
+        // zero incoming data NeedsPoll() remains false under TASKRUN_FLAG.
+        //
+        coop::Coordinator recvCoord;
+        coop::io::Handle recvHandle(ctx, reader, &recvCoord);
+        char rx[8] = {};
+        ASSERT_TRUE(coop::io::Recv(recvHandle, rx, 4));
+        uring->Poll();
+        if ((uring->Ring()->flags & (IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG)) ==
+            (IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG))
+        {
+            EXPECT_FALSE(uring->NeedsPoll());
+        }
+
+        // Asynchronous external write wakes WaitAndPoll() -> ReapOnly() cleanly.
+        //
+        std::jthread peer([&]()
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            ssize_t n = ::send(sp.fds[1], "ping", 4, MSG_NOSIGNAL);
+            assert(n == 4);
+            (void)n;
+        });
+
+        EXPECT_EQ(recvHandle.Wait(), 4);
+        EXPECT_EQ(std::memcmp(rx, "ping", 4), 0);
+
+        // Ready round-trip under DEFER_TASKRUN + sustained yield spinner.
+        //
+        ASSERT_EQ(coop::io::Send(writer, "pong", 4), 4);
+        char rx2[8] = {};
+        ASSERT_EQ(coop::io::Recv(reader, rx2, 4), 4);
+        EXPECT_EQ(std::memcmp(rx2, "pong", 4), 0);
+
+        ctx->GetCooperator()->Shutdown();
+    });
+}

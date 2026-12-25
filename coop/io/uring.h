@@ -90,8 +90,8 @@ struct Uring
 
     // True when Poll() has work to do — deferred SQEs awaiting io_uring_submit, CQEs already
     // materialized in the completion ring, kernel task_work or CQ overflow requiring an enter, or
-    // in-flight operations under DEFER_TASKRUN where completions only materialize on an explicit
-    // io_uring_get_events(). Pure userspace reads of ring state; zero syscalls when idle.
+    // in-flight operations under a DEFER_TASKRUN ring that lacks IORING_SETUP_TASKRUN_FLAG. Pure
+    // userspace reads of ring state; zero syscalls when idle.
     //
     bool NeedsPoll() const
     {
@@ -99,7 +99,9 @@ struct Uring
                io_uring_cq_ready(&m_ring) > 0 ||
                (IO_URING_READ_ONCE(*m_ring.sq.kflags) &
                 (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) ||
-               ((m_ring.flags & IORING_SETUP_DEFER_TASKRUN) && m_pendingOps > 0);
+               ((m_ring.flags & (IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG)) ==
+                    IORING_SETUP_DEFER_TASKRUN &&
+                m_pendingOps > 0);
     }
 
     void Init();

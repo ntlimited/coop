@@ -334,11 +334,53 @@ TEST_F(TopologyDiscoveryTest, OfflineAndOutsideAffinitySiblingsKeepStableCoreIde
     ASSERT_EQ(topology.cpus.size(), 2u);
     EXPECT_EQ(topology.cpus[0].core_cpu_id, 0);
     EXPECT_EQ(topology.cpus[1].core_cpu_id, 0);
+    EXPECT_EQ(topology.cpus[0].llc_id, -1);
+    EXPECT_EQ(topology.LlcForCpu(4), -1);
     ExpectPlacementOrders(topology, {4, 5}, {4, 5}, {4, 5}, {4});
     topology = Discover({5});
     ASSERT_EQ(topology.cpus.size(), 1u);
     EXPECT_EQ(topology.cpus[0].core_cpu_id, 0);
     EXPECT_EQ(coop::CpuPlacementOrder(topology, coop::CpuPolicy::NoSmt), (std::vector<int>{5}));
+}
+
+TEST_F(TopologyDiscoveryTest, DiscoversLlcCacheDomainsAndFallsBackWhenIncomplete)
+{
+    Write("node/node0/cpulist", "0-3\n");
+    Write("node/node1/cpulist", "4-7\n");
+    for (int cpu = 0; cpu < 8; ++cpu)
+    {
+        Siblings(cpu, std::to_string(cpu) + "\n");
+    }
+    for (int cpu : {0, 1})
+        Write("cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list", "0-1\n");
+    for (int cpu : {2, 3})
+        Write("cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list", "2-3\n");
+    for (int cpu : {4, 5})
+        Write("cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list", "4-5\n");
+    for (int cpu : {6, 7})
+        Write("cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list", "6-7\n");
+
+    auto topology = Discover({0, 1, 2, 3, 4, 5, 6, 7});
+    ASSERT_EQ(topology.cpus.size(), 8u);
+    EXPECT_EQ(topology.LlcForCpu(0), 0);
+    EXPECT_EQ(topology.LlcForCpu(1), 0);
+    EXPECT_EQ(topology.LlcForCpu(2), 2);
+    EXPECT_EQ(topology.LlcForCpu(3), 2);
+    EXPECT_EQ(topology.LlcForCpu(4), 4);
+    EXPECT_EQ(topology.LlcForCpu(5), 4);
+    EXPECT_EQ(topology.LlcForCpu(6), 6);
+    EXPECT_EQ(topology.LlcForCpu(7), 6);
+    EXPECT_EQ(topology.LlcForCpu(999), -1);
+
+    // Corrupt reciprocity on cpu7: core_cpu_id must stay intact while llc_id resets to -1.
+    //
+    Write("cpu/cpu7/cache/index3/shared_cpu_list", "5-7\n");
+    auto brokenLlc = Discover({0, 1, 2, 3, 4, 5, 6, 7});
+    for (auto const& cpu : brokenLlc.cpus)
+    {
+        EXPECT_EQ(cpu.core_cpu_id, cpu.cpu_id);
+        EXPECT_EQ(cpu.llc_id, -1);
+    }
 }
 
 TEST_F(TopologyDiscoveryTest, FiltersIntersectAffinityOnlineAndNumaBeforePlacement)

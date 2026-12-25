@@ -8,10 +8,12 @@
 #include <benchmark/benchmark.h>
 
 #include "coop/cooperator.h"
+#include "coop/countdown_latch.h"
 #include "coop/thread.h"
 #include "coop/work/detail/deque.h"
 #include "coop/work/erg.h"
 #include "coop/work/grid.h"
+#include "coop/work/parallel.h"
 
 // ---------------------------------------------------------------------------
 // Gating microbenchmarks for the two speculative concurrency builds in the
@@ -504,3 +506,125 @@ static void BM_StealUnitCost(benchmark::State& state)
         a > 0 ? static_cast<double>(s) / static_cast<double>(a) : 0.0;
 }
 BENCHMARK(BM_StealUnitCost)->Arg(1)->Arg(2)->Arg(3)->Arg(4)->UseManualTime();
+
+// Uncontended batch steal throughput: push B items, drain all B in a single StealBatch CAS,
+// reporting per-item cost vs single-item BM_StealUncontended.
+//
+static void BM_Grid_StealBatch_Throughput(benchmark::State& state)
+{
+    const size_t batchSize = static_cast<size_t>(state.range(0));
+    coop::work::detail::Deque<void*, 8192> deque;
+    void* item = reinterpret_cast<void*>(uintptr_t{0x1});
+    void* out[64];
+
+    for (auto _ : state)
+    {
+        for (size_t i = 0; i < batchSize; ++i)
+        {
+            deque.PushBottom(item);
+        }
+        size_t claimed = deque.StealBatch(out, batchSize, /*takeHalf=*/false);
+        benchmark::DoNotOptimize(claimed);
+        benchmark::DoNotOptimize(out);
+    }
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(batchSize));
+}
+BENCHMARK(BM_Grid_StealBatch_Throughput)->Arg(1)->Arg(4)->Arg(8)->Arg(16);
+
+// Zero-allocation structured ParallelFor across a 4-cooperator Grid.
+//
+static void BM_Grid_ParallelFor(benchmark::State& state)
+{
+    constexpr int kWorkers = 4;
+    const size_t count = static_cast<size_t>(state.range(0));
+
+    coop::work::Grid grid;
+    grid.Init(kWorkers);
+    std::vector<std::unique_ptr<coop::Cooperator>> coops(kWorkers);
+    std::vector<std::unique_ptr<coop::Thread>> threads(kWorkers);
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m] = std::make_unique<coop::Cooperator>();
+        threads[m] = std::make_unique<coop::Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->SubmitSync([](coop::Context*) {});
+    }
+
+    std::vector<uint64_t> data(count, 1);
+    coops[0]->SubmitSync([&](coop::Context* ctx)
+    {
+        for (auto _ : state)
+        {
+            coop::work::ParallelFor(ctx, 0, count, [&](size_t b, size_t e)
+            {
+                for (size_t i = b; i < e; ++i)
+                {
+                    data[i] = data[i] * 1664525ULL + 1013904223ULL;
+                }
+            });
+            benchmark::DoNotOptimize(data.data());
+        }
+    });
+
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->Shutdown();
+    }
+    threads.clear();
+    coops.clear();
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(count));
+}
+BENCHMARK(BM_Grid_ParallelFor)->Arg(1024)->Arg(16384)->UseRealTime();
+
+// Balanced placement + join of full stackful Context workers via work::ShedContext across a
+// 4-cooperator Grid.
+//
+static void BM_Grid_ShedContext(benchmark::State& state)
+{
+    constexpr int kWorkers = 4;
+    const size_t fanout = static_cast<size_t>(state.range(0));
+
+    coop::work::Grid grid;
+    grid.Init(kWorkers);
+    std::vector<std::unique_ptr<coop::Cooperator>> coops(kWorkers);
+    std::vector<std::unique_ptr<coop::Thread>> threads(kWorkers);
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m] = std::make_unique<coop::Cooperator>();
+        threads[m] = std::make_unique<coop::Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->SubmitSync([](coop::Context*) {});
+    }
+
+    coops[0]->SubmitSync([&](coop::Context* ctx)
+    {
+        for (auto _ : state)
+        {
+            coop::CountdownLatch latch(static_cast<uint32_t>(fanout));
+            for (size_t i = 0; i < fanout; ++i)
+            {
+                coop::work::ShedContext([&latch](coop::Context* w)
+                {
+                    benchmark::DoNotOptimize(w);
+                    latch.Arrive();
+                });
+            }
+            latch.Wait(ctx);
+        }
+    });
+
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->Shutdown();
+    }
+    threads.clear();
+    coops.clear();
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(fanout));
+}
+BENCHMARK(BM_Grid_ShedContext)->Arg(4)->Arg(16)->UseRealTime();

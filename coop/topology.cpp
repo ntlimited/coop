@@ -361,6 +361,50 @@ Topology detail::DiscoverTopology(cpu_set_t const& affinity, char const* sysfsRo
     if (!complete)
         for (auto& cpu : topo.cpus) cpu.core_cpu_id = -1;
 
+    // L3 / LLC domain identity from cache/index3/shared_cpu_list: lowest CPU ID in the shared L3
+    // set, stable even when that lowest CPU is offline or outside the process affinity. Optional:
+    // synthetic or virtualized sysfs trees without cache/index3 leave llc_id == -1 without
+    // perturbing core or NUMA placement.
+    //
+    std::vector<cpu_set_t> llcShares(topo.cpus.size());
+    bool llcComplete = true;
+    for (size_t i = 0; i < topo.cpus.size(); ++i)
+    {
+        auto& info = topo.cpus[i];
+        if (!ReadCpuList(root + "/cpu/cpu" + std::to_string(info.cpu_id) +
+                         "/cache/index3/shared_cpu_list", llcShares[i]) ||
+            !CPU_ISSET(info.cpu_id, &llcShares[i]))
+        {
+            llcComplete = false;
+            break;
+        }
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        {
+            if (CPU_ISSET(cpu, &llcShares[i]))
+            {
+                info.llc_id = cpu;
+                break;
+            }
+        }
+    }
+    if (llcComplete)
+    {
+        for (size_t i = 0; i < topo.cpus.size(); ++i)
+        {
+            for (size_t j = 0; j < i; ++j)
+            {
+                cpu_set_t overlap;
+                CPU_AND(&overlap, &llcShares[i], &llcShares[j]);
+                if (CPU_COUNT(&overlap) != 0 && !CPU_EQUAL(&llcShares[i], &llcShares[j]))
+                {
+                    llcComplete = false;
+                }
+            }
+        }
+    }
+    if (!llcComplete)
+        for (auto& cpu : topo.cpus) cpu.llc_id = -1;
+
     return topo;
 }
 
@@ -378,6 +422,18 @@ int Topology::NumaNodeForCpu(int cpu_id) const
         if (info.cpu_id == cpu_id)
         {
             return info.numa_node;
+        }
+    }
+    return -1;
+}
+
+int Topology::LlcForCpu(int cpu_id) const
+{
+    for (auto const& info : cpus)
+    {
+        if (info.cpu_id == cpu_id)
+        {
+            return info.llc_id;
         }
     }
     return -1;

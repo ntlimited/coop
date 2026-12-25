@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -13,13 +14,20 @@
 
 #include "coop/chan/channel.h"
 #include "coop/context.h"
+#include "coop/countdown_latch.h"
 #include "coop/group.h"
+#include "coop/io/descriptor.h"
 #include "coop/io/handle.h"
+#include "coop/io/read.h"
 #include "coop/io/timeout.h"
 #include "coop/io/uring.h"
+#include "coop/io/write.h"
 #include "coop/self.h"
 #include "coop/thread.h"
+#include "coop/time/sleep.h"
 #include "coop/work/grid.h"
+#include "coop/work/parallel.h"
+#include "test_helpers.h"
 
 using namespace coop;
 using Clock = std::chrono::steady_clock;
@@ -1014,4 +1022,821 @@ TEST(GridTest, NumaTieredAndRandomizedStealingFairness)
         if (ranOn[m].load(std::memory_order_relaxed) > 0) ++activeStealers;
     }
     EXPECT_GE(activeStealers, 3) << "randomized stealing must spread dual bursts across peers";
+}
+
+// On a default KernelPerTimer cooperator (!UsesTimerQueue()), Grid::StealerLoop parks via
+// Sleeper::ArmUserspaceQueue() rather than submitting a private Handle IORING_OP_TIMEOUT. Across
+// repeated park + doorbell-wake cycles the stealer context must issue zero Handle IO submissions
+// and zero PendingOps growth, while still waking via the cooperator's shared timer when idle.
+//
+TEST(GridTest, StealerParksOnUserspaceQueueWithoutPrivateHandleTimeouts)
+{
+    work::Grid grid;
+    grid.Init(1, std::chrono::microseconds(50), std::chrono::milliseconds(5));
+
+    Cooperator co; // default TimerMode::KernelPerTimer
+    ASSERT_FALSE(co.UsesTimerQueue());
+    {
+        Thread thread(&co);
+        grid.Join(&co);
+
+        Context* stealerCtx = nullptr;
+        ASSERT_TRUE(co.SubmitSync([&](Context* ctx)
+        {
+            const auto deadline = Clock::now() + std::chrono::seconds(2);
+            while (grid.Parks() == 0 && Clock::now() < deadline)
+            {
+                ctx->Yield(true);
+            }
+            ASSERT_GT(grid.Parks(), 0u);
+        }));
+
+        for (int round = 0; round < 32; ++round)
+        {
+            ASSERT_TRUE(co.SubmitSync([&](Context* ctx)
+            {
+                const int baselinePending = co.GetUring()->PendingOps();
+                EXPECT_LE(baselinePending, 1)
+                    << "parked stealer must not add a counted Handle operation to Uring";
+
+                Coordinator done(ctx);
+                Shed([&]
+                {
+                    stealerCtx = Self();
+                    done.Release(Self(), false);
+                });
+                done.Acquire(ctx);
+                ASSERT_NE(stealerCtx, nullptr);
+                EXPECT_EQ(stealerCtx->m_statistics.ioSubmits, 0u)
+                    << "doorbell wakes must cancel park deadlines in userspace with zero Handle SQEs";
+            }));
+        }
+
+        // Let the stealer genuinely expire multiple recheck timer ticks on the shared timer queue.
+        //
+        const uint64_t parksBefore = grid.Parks();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        EXPECT_GT(grid.Parks(), parksBefore);
+
+        ASSERT_TRUE(co.SubmitSync([&](Context*)
+        {
+            ASSERT_NE(stealerCtx, nullptr);
+            EXPECT_EQ(stealerCtx->m_statistics.ioSubmits, 0u);
+        }));
+        co.Shutdown();
+    }
+}
+
+// Verify 3-tier [same-LLC | same-NUMA | remote-NUMA] victim partitioning, tier collapsing on
+// uniform/partial topologies, and matching tier bitmasks.
+//
+TEST(GridTest, ThreeTierLlcNumaPartitioningAndCollapse)
+{
+    // 2 sockets x 2 CCDs (8 shards: 0..1 LLC0/N0, 2..3 LLC2/N0, 4..5 LLC4/N1, 6..7 LLC6/N1).
+    //
+    {
+        const int llcs[8]  = {0, 0, 2, 2, 4, 4, 6, 6};
+        const int nodes[8] = {0, 0, 0, 0, 1, 1, 1, 1};
+        int peers[7] = {};
+        uint64_t masks[3] = {};
+        const auto tiers = work::detail::BuildStealTiers(0, llcs, nodes, 8, peers, masks);
+
+        ASSERT_EQ(tiers.numTiers, 3);
+        EXPECT_EQ(tiers.tiers[0].offset, 0);
+        EXPECT_EQ(tiers.tiers[0].count, 1);
+        EXPECT_EQ(peers[0], 1);
+        EXPECT_EQ(masks[0], uint64_t{1} << 1);
+
+        EXPECT_EQ(tiers.tiers[1].offset, 1);
+        EXPECT_EQ(tiers.tiers[1].count, 2);
+        EXPECT_EQ(peers[1], 2);
+        EXPECT_EQ(peers[2], 3);
+        EXPECT_EQ(masks[1], (uint64_t{1} << 2) | (uint64_t{1} << 3));
+
+        EXPECT_EQ(tiers.tiers[2].offset, 3);
+        EXPECT_EQ(tiers.tiers[2].count, 4);
+        EXPECT_EQ(masks[2],
+                  (uint64_t{1} << 4) | (uint64_t{1} << 5) |
+                  (uint64_t{1} << 6) | (uint64_t{1} << 7));
+    }
+
+    // Single-socket dual-CCD collapses remote-NUMA tier -> numTiers == 2.
+    //
+    {
+        const int llcs[4]  = {0, 0, 2, 2};
+        const int nodes[4] = {0, 0, 0, 0};
+        int peers[3] = {};
+        uint64_t masks[3] = {};
+        const auto tiers = work::detail::BuildStealTiers(1, llcs, nodes, 4, peers, masks);
+        ASSERT_EQ(tiers.numTiers, 2);
+        EXPECT_EQ(tiers.tiers[0].count, 1);
+        EXPECT_EQ(peers[0], 0);
+        EXPECT_EQ(tiers.tiers[1].count, 2);
+        EXPECT_EQ(masks[0], uint64_t{1} << 0);
+        EXPECT_EQ(masks[1], (uint64_t{1} << 2) | (uint64_t{1} << 3));
+        EXPECT_EQ(masks[2], 0u);
+    }
+
+    // Uniform single-LLC single-NUMA collapses to numTiers == 1.
+    //
+    {
+        const int llcs[4]  = {0, 0, 0, 0};
+        const int nodes[4] = {0, 0, 0, 0};
+        int peers[3] = {};
+        const auto tiers = work::detail::BuildStealTiers(2, llcs, nodes, 4, peers);
+        ASSERT_EQ(tiers.numTiers, 1);
+        EXPECT_EQ(tiers.tiers[0].offset, 0);
+        EXPECT_EQ(tiers.tiers[0].count, 3);
+    }
+}
+
+// Verify ErgPool carves cold-miss slots sequentially out of 64-byte-aligned 64 KiB contiguous
+// slabs and trims overflow spikes above kCaps cleanly without invalid free or leaked captures.
+//
+TEST(GridTest, ErgPoolContiguousSlabsAndOverflowTrim)
+{
+    work::Grid grid;
+    grid.Init(1, std::chrono::hours(1), std::chrono::hours(1));
+    Cooperator co;
+    {
+        Thread thread(&co);
+        grid.Join(&co);
+        ASSERT_TRUE(co.SubmitSync([](Context*) {}));
+
+        std::atomic<int> live{0};
+        std::atomic<int> destroyed{0};
+        std::atomic<int> runs{0};
+
+        ASSERT_TRUE(co.SubmitSync([&](Context*)
+        {
+            // First 16 cold allocations in class 0 (64B slots) must sit sequentially 64 bytes
+            // apart inside the first 64 KiB contiguous slab.
+            //
+            std::vector<work::Erg*> contiguous;
+            contiguous.reserve(16);
+            for (int i = 0; i < 16; ++i)
+            {
+                contiguous.push_back(
+                    work::MakeErg(PaddedTask<8>{TrackedCapture(&live, &destroyed), &runs}));
+            }
+            for (int i = 0; i < 16; ++i)
+            {
+                EXPECT_EQ(reinterpret_cast<uintptr_t>(contiguous[i]) % 64u, 0u);
+                if (i > 0)
+                {
+                    const uintptr_t prev = reinterpret_cast<uintptr_t>(contiguous[i - 1]);
+                    const uintptr_t curr = reinterpret_cast<uintptr_t>(contiguous[i]);
+                    EXPECT_EQ(curr - prev, 64u);
+                }
+            }
+            for (work::Erg* e : contiguous)
+            {
+                work::RunErg(e);
+            }
+
+            // Allocate past kCaps[0] (4096) simultaneously so both all four 64 KiB slabs and
+            // individual spike overflow blocks coexist, then retire all of them.
+            //
+            constexpr size_t kSpike = work::detail::ErgPool::kCaps[0] + 512;
+            std::vector<work::Erg*> spike;
+            spike.reserve(kSpike);
+            for (size_t i = 0; i < kSpike; ++i)
+            {
+                spike.push_back(
+                    work::MakeErg(PaddedTask<8>{TrackedCapture(&live, &destroyed), &runs}));
+            }
+            for (work::Erg* e : spike)
+            {
+                work::RunErg(e);
+            }
+        }));
+
+        EXPECT_EQ(live.load(), 0);
+        EXPECT_EQ(destroyed.load(), 16 + static_cast<int>(work::detail::ErgPool::kCaps[0] + 512));
+        co.Shutdown();
+    }
+}
+
+// Configure a 1-hour recheck timer so timer-based peer stealing cannot fire during the test.
+// Event-driven cross-cooperator m_parkedMask wakeup on Shed must wake parked peer stealers
+// immediately to steal surplus work.
+//
+TEST(GridTest, CrossCooperatorIdleStealerWakesWithoutTimerTick)
+{
+    constexpr int M = 4;
+    constexpr int N = 32;
+
+    work::Grid grid;
+    grid.Init(M, std::chrono::hours(1), std::chrono::hours(1));
+
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+
+    // Wait until all M stealers have entered their 1-hour park.
+    //
+    const auto parkDeadline = Clock::now() + std::chrono::seconds(2);
+    while (grid.Parks() < static_cast<uint64_t>(M) && Clock::now() < parkDeadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    ASSERT_GE(grid.Parks(), static_cast<uint64_t>(M));
+
+    std::atomic<int> remaining{N};
+    std::vector<std::atomic<int>> ranOn(M);
+    for (auto& r : ranOn) r.store(0, std::memory_order_relaxed);
+
+    coops[0]->Submit([&](Context*)
+    {
+        for (int i = 0; i < N; ++i)
+        {
+            Shed([&]
+            {
+                BusyFor(20000);
+                Cooperator* me = GetCooperator();
+                for (int m = 0; m < M; ++m)
+                {
+                    if (coops[m].get() == me)
+                    {
+                        ranOn[m].fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                remaining.fetch_sub(1, std::memory_order_acq_rel);
+            });
+        }
+    });
+
+    const auto drainDeadline = Clock::now() + std::chrono::seconds(3);
+    while (remaining.load(std::memory_order_acquire) > 0 && Clock::now() < drainDeadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+
+    EXPECT_EQ(remaining.load(), 0);
+    int peersUsed = 0;
+    for (int m = 1; m < M; ++m)
+    {
+        if (ranOn[m].load(std::memory_order_relaxed) > 0) ++peersUsed;
+    }
+    EXPECT_GT(peersUsed, 0)
+        << "parked peer stealers must wake via cross-thread notification without waiting 1h timer";
+}
+
+// Batch steals must retain and drain all claimed items across both 200us quantum yields and
+// mid-batch Shutdown() kills without dropping or leaking any Erg.
+//
+TEST(GridTest, BatchStealDrainsClaimedItemsAcrossYieldAndShutdown)
+{
+    constexpr int M = 4;
+    constexpr int kTotal = 640;
+
+    work::Grid grid;
+    grid.Init(M);
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    std::atomic<int> live{0};
+    std::atomic<int> destroyed{0};
+    std::atomic<int> runs{0};
+
+    // Each Erg takes ~60us so an 8-item batch (~480us) crosses multiple 200us quantum yields.
+    //
+    coops[0]->Submit([&](Context*)
+    {
+        for (int i = 0; i < kTotal; ++i)
+        {
+            Shed([&runs, cap = TrackedCapture(&live, &destroyed)]
+            {
+                (void)cap;
+                BusyFor(60000);
+                runs.fetch_add(1, std::memory_order_acq_rel);
+            });
+        }
+    });
+
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (runs.load(std::memory_order_acquire) < kTotal && Clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    EXPECT_EQ(runs.load(), kTotal);
+
+    // Second wave: trigger Shutdown() mid-drain while stealers hold multi-item local batches.
+    // Every Erg that was already claimed out of a deque into a stealer's batch must run and free;
+    // remaining unclaimed items stay in the deque or get cleaned up on teardown below.
+    //
+    std::atomic<int> wave2ClaimedAndRan{0};
+    std::atomic<int> wave2Destroyed{0};
+    std::array<std::atomic<bool>, 128> slotDestroyed{};
+    for (auto& d : slotDestroyed) d.store(false, std::memory_order_relaxed);
+    std::array<work::Erg*, 128> wave2Allocs{};
+
+    struct ShutdownBatchErg final : work::Erg
+    {
+        std::atomic<int>*  ran;
+        std::atomic<int>*  destroyed;
+        std::atomic<bool>* slotFlag;
+
+        ShutdownBatchErg(std::atomic<int>* r, std::atomic<int>* d, std::atomic<bool>* f)
+            : ran(r), destroyed(d), slotFlag(f)
+        {
+        }
+
+        ~ShutdownBatchErg() final
+        {
+            slotFlag->store(true, std::memory_order_release);
+            destroyed->fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        void Run() final
+        {
+            BusyFor(80000);
+            ran->fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+
+    std::atomic<bool> startedWave2{false};
+    coops[0]->Submit([&](Context*)
+    {
+        for (size_t i = 0; i < 128; ++i)
+        {
+            auto* e = new ShutdownBatchErg(&wave2ClaimedAndRan, &wave2Destroyed, &slotDestroyed[i]);
+            wave2Allocs[i] = e;
+            if (!Shed(e))
+            {
+                work::RunErg(e);
+            }
+        }
+        startedWave2.store(true, std::memory_order_release);
+    });
+
+    while (!startedWave2.load(std::memory_order_acquire) ||
+           wave2ClaimedAndRan.load(std::memory_order_acquire) < 4)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+
+    const int claimed = wave2ClaimedAndRan.load(std::memory_order_acquire);
+    EXPECT_EQ(wave2Destroyed.load(std::memory_order_acquire), claimed)
+        << "every claimed Erg must retire and destroy before StealerLoop exits";
+    EXPECT_EQ(grid.Pulls(), static_cast<uint64_t>(kTotal + claimed))
+        << "every Erg claimed into a stealer batch must run before StealerLoop exits on kill";
+
+    for (size_t i = 0; i < 128; ++i)
+    {
+        if (!slotDestroyed[i].load(std::memory_order_acquire))
+        {
+            delete wave2Allocs[i];
+        }
+    }
+
+    EXPECT_EQ(live.load(), 0);
+    EXPECT_EQ(destroyed.load(), kTotal);
+}
+
+// SpawnDeferred must work safely inside ThunkScope without switching stacks immediately, and
+// work::ShedContext must balance full stackful IO-capable Context workers across Grid cooperators
+// (plus survive immediate caller exit on a non-Grid cooperator).
+//
+TEST(GridTest, SpawnDeferredInThunkAndShedContextBlockingIo)
+{
+    // 1. Direct SpawnDeferred inside ThunkScope + parent JoinChildren().
+    //
+    test::RunInCooperator([](Context* ctx)
+    {
+        int childRan = 0;
+        {
+            coop::detail::ThunkScope inThunk;
+#ifndef NDEBUG
+            EXPECT_TRUE(coop::detail::InThunk());
+#endif
+            ASSERT_TRUE(SpawnDeferred([&](Context* child)
+            {
+#ifndef NDEBUG
+                EXPECT_FALSE(coop::detail::InThunk());
+#endif
+                EXPECT_EQ(child->Parent(), ctx);
+                EXPECT_EQ(time::Sleep(child, std::chrono::milliseconds(1)), time::SleepResult::Ok);
+                ++childRan;
+            }));
+            // Deferred child must NOT have entered before we leave ThunkScope and yield.
+            //
+            EXPECT_EQ(childRan, 0);
+        }
+        ctx->JoinChildren();
+        EXPECT_EQ(childRan, 1);
+    });
+
+    // 2. Non-Grid ShedContext fallback survives immediate caller exit and executes blocking IO.
+    //
+    {
+        Cooperator solo;
+        std::atomic<bool> fallbackDone{false};
+        {
+            Thread thread(&solo);
+            ASSERT_TRUE(solo.Submit([&](Context*)
+            {
+                work::ShedContext([&](Context* w)
+                {
+                    EXPECT_EQ(w->Parent(), nullptr);
+                    EXPECT_EQ(time::Sleep(w, std::chrono::milliseconds(2)), time::SleepResult::Ok);
+                    fallbackDone.store(true, std::memory_order_release);
+                });
+                // Caller exits immediately here before deferred worker runs.
+                //
+            }));
+            const auto deadline = Clock::now() + std::chrono::seconds(2);
+            while (!fallbackDone.load(std::memory_order_acquire) && Clock::now() < deadline)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            EXPECT_TRUE(fallbackDone.load(std::memory_order_acquire));
+            solo.Shutdown();
+        }
+    }
+
+    // 3. Multi-cooperator Grid ShedContext performing real io_uring pipe IO and sleeps across
+    //    stolen cooperators (with 1h recheck timer to exercise immediate cross-core wakeup too).
+    //
+    constexpr int M = 4;
+    constexpr int kWorkers = 24;
+    work::Grid grid;
+    grid.Init(M, std::chrono::hours(1), std::chrono::hours(1));
+
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    const auto parkDeadline = Clock::now() + std::chrono::seconds(2);
+    while (grid.Parks() < static_cast<uint64_t>(M) && Clock::now() < parkDeadline)
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+
+    std::vector<std::atomic<int>> ranOn(M);
+    for (auto& r : ranOn) r.store(0, std::memory_order_relaxed);
+    std::atomic<int> completed{0};
+
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context* ctx)
+    {
+        CountdownLatch latch(kWorkers);
+        for (int i = 0; i < kWorkers; ++i)
+        {
+            work::ShedContext([&, i](Context* w)
+            {
+                int pipeFds[2];
+                ASSERT_EQ(::pipe(pipeFds), 0);
+                {
+                    io::Descriptor rd(pipeFds[0]);
+                    io::Descriptor wr(pipeFds[1]);
+                    const uint32_t msg = static_cast<uint32_t>(0xA50000u + i);
+                    uint32_t out = 0;
+                    EXPECT_EQ(io::Write(wr, &msg, sizeof(msg)), static_cast<int>(sizeof(msg)));
+                    EXPECT_EQ(time::Sleep(w, std::chrono::milliseconds(1)), time::SleepResult::Ok);
+                    EXPECT_EQ(io::Read(rd, &out, sizeof(out)), static_cast<int>(sizeof(out)));
+                    EXPECT_EQ(out, msg);
+                }
+                Cooperator* me = w->GetCooperator();
+                for (int m = 0; m < M; ++m)
+                {
+                    if (coops[m].get() == me)
+                    {
+                        ranOn[m].fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                completed.fetch_add(1, std::memory_order_acq_rel);
+                latch.Arrive();
+            });
+        }
+        latch.Wait(ctx);
+    }));
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+
+    EXPECT_EQ(completed.load(), kWorkers);
+    int usedCoops = 0;
+    for (int m = 0; m < M; ++m)
+    {
+        if (ranOn[m].load(std::memory_order_relaxed) > 0) ++usedCoops;
+    }
+    EXPECT_GT(usedCoops, 1) << "ShedContext must balance full stackful workers across cooperators";
+}
+
+// ParallelFor correctness, multi-core stealing (even with 1h recheck timer), strict zero-heap-
+// allocation guarantee across all participating threads, and clean exception drain + rethrow.
+//
+TEST(GridTest, ParallelForCorrectnessZeroAllocAndExceptionDrain)
+{
+    constexpr int M = 4;
+    work::Grid grid;
+    grid.Init(M, std::chrono::hours(1), std::chrono::hours(1));
+
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    constexpr size_t N = 4096;
+    std::vector<uint64_t> out(N, 0);
+    std::vector<std::atomic<int>> chunkCoops(M);
+    for (auto& c : chunkCoops) c.store(0, std::memory_order_relaxed);
+
+    // Arm per-thread heap allocation probes on all M cooperator threads.
+    //
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([m](Context*)
+        {
+            test::BeginThreadAllocationProbe(static_cast<size_t>(m));
+        }));
+    }
+
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context* ctx)
+    {
+        // Empty and single-grain inline fast paths.
+        //
+        work::ParallelFor(ctx, 10, 10, 4, [&](size_t, size_t) { ADD_FAILURE(); });
+        size_t inlineCount = 0;
+        work::ParallelFor(ctx, 0, 8, 16, [&](size_t b, size_t e) { inlineCount += (e - b); });
+        EXPECT_EQ(inlineCount, 8u);
+
+        // Multi-core parallel loop with explicit grain and zero heap allocations.
+        //
+        work::ParallelFor(ctx, 0, N, 64, [&](size_t b, size_t e)
+        {
+            BusyFor(4000);
+            Cooperator* me = GetCooperator();
+            for (int m = 0; m < M; ++m)
+            {
+                if (coops[m].get() == me)
+                {
+                    chunkCoops[m].fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            for (size_t i = b; i < e; ++i)
+            {
+                out[i] = i * 3 + 1;
+            }
+        });
+
+        // Auto-grain overload.
+        //
+        work::ParallelFor(ctx, 0, N, [&](size_t b, size_t e)
+        {
+            for (size_t i = b; i < e; ++i)
+            {
+                out[i] += 10;
+            }
+        });
+    }));
+
+    unsigned totalAllocs = 0;
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([m, &totalAllocs](Context*)
+        {
+            totalAllocs += test::EndThreadAllocationProbe(static_cast<size_t>(m));
+        }));
+    }
+    EXPECT_EQ(totalAllocs, 0u) << "ParallelFor must perform zero heap allocations across all cores";
+
+    for (size_t i = 0; i < N; ++i)
+    {
+        ASSERT_EQ(out[i], i * 3 + 11) << "index " << i;
+    }
+    int activeCoops = 0;
+    for (int m = 0; m < M; ++m)
+    {
+        if (chunkCoops[m].load(std::memory_order_relaxed) > 0) ++activeCoops;
+    }
+    EXPECT_GT(activeCoops, 1) << "ParallelFor must distribute chunks across Grid cooperators";
+
+    // Exception thrown mid-ParallelFor must drain all in-flight worker Ergs cleanly before
+    // rethrowing to ctx, leaving ctx's bump heap reusable for subsequent ParallelFor calls.
+    //
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context* ctx)
+    {
+        std::atomic<int> inFlight{0};
+        EXPECT_THROW(
+            work::ParallelFor(ctx, 0, 1024, 8, [&](size_t b, size_t)
+            {
+                inFlight.fetch_add(1, std::memory_order_acq_rel);
+                BusyFor(5000);
+                inFlight.fetch_sub(1, std::memory_order_acq_rel);
+                if (b == 128)
+                {
+                    throw std::runtime_error("chunk boom");
+                }
+            }),
+            std::runtime_error);
+        EXPECT_EQ(inFlight.load(std::memory_order_acquire), 0)
+            << "all peer stealers must finish before ParallelFor unwinds";
+
+        std::atomic<size_t> postSum{0};
+        work::ParallelFor(ctx, 0, 256, 16, [&](size_t b, size_t e)
+        {
+            postSum.fetch_add(e - b, std::memory_order_relaxed);
+        });
+        EXPECT_EQ(postSum.load(), 256u);
+    }));
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+}
+
+// ParallelContexts runs blocking io_uring / sleep stages across stolen cooperators and propagates
+// task exceptions cleanly after joining every spawned worker context.
+//
+TEST(GridTest, ParallelContextsBlockingIoAndExceptionDrain)
+{
+    constexpr int M = 4;
+    work::Grid grid;
+    grid.Init(M, std::chrono::hours(1), std::chrono::hours(1));
+
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context* ctx)
+    {
+        constexpr size_t kTasks = 16;
+        std::vector<size_t> results(kTasks, 0);
+        std::vector<std::atomic<int>> ranOn(M);
+        for (auto& r : ranOn) r.store(0, std::memory_order_relaxed);
+
+        work::ParallelContexts(ctx, kTasks, [&](Context* w, size_t idx)
+        {
+            EXPECT_EQ(time::Sleep(w, std::chrono::milliseconds(1)), time::SleepResult::Ok);
+            Cooperator* me = w->GetCooperator();
+            for (int m = 0; m < M; ++m)
+            {
+                if (coops[m].get() == me)
+                {
+                    ranOn[m].fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            results[idx] = idx + 100;
+        });
+
+        for (size_t i = 0; i < kTasks; ++i)
+        {
+            EXPECT_EQ(results[i], i + 100);
+        }
+        int used = 0;
+        for (int m = 0; m < M; ++m)
+        {
+            if (ranOn[m].load(std::memory_order_relaxed) > 0) ++used;
+        }
+        EXPECT_GT(used, 1);
+
+        std::atomic<int> active{0};
+        EXPECT_THROW(
+            work::ParallelContexts(ctx, 8, [&](Context* w, size_t idx)
+            {
+                active.fetch_add(1, std::memory_order_acq_rel);
+                time::Sleep(w, std::chrono::milliseconds(2));
+                active.fetch_sub(1, std::memory_order_acq_rel);
+                if (idx == 3)
+                {
+                    throw std::logic_error("context task failed");
+                }
+            }),
+            std::logic_error);
+        EXPECT_EQ(active.load(std::memory_order_acquire), 0);
+    }));
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
+}
+
+// work::Ask<T> sheds a computation onto the Grid and awaits its result with zero heap allocations,
+// supporting value types, move-only types, void, exception propagation, and non-Grid fallback.
+//
+TEST(GridTest, AskValueMoveOnlyVoidExceptionAndZeroAlloc)
+{
+    // Non-Grid fallback executes inline.
+    //
+    test::RunInCooperator([](Context* ctx)
+    {
+        EXPECT_EQ(work::Ask<int>(ctx, [] { return 77; }), 77);
+        int side = 0;
+        work::Ask(ctx, [&] { side = 99; });
+        EXPECT_EQ(side, 99);
+    });
+
+    constexpr int M = 2;
+    work::Grid grid;
+    grid.Init(M, std::chrono::hours(1), std::chrono::hours(1));
+
+    std::vector<std::unique_ptr<Cooperator>> coops(M);
+    std::vector<std::unique_ptr<Thread>> threads(M);
+    for (int m = 0; m < M; ++m)
+    {
+        coops[m] = std::make_unique<Cooperator>();
+        threads[m] = std::make_unique<Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+    }
+
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context* ctx)
+    {
+        auto ptr = work::Ask(ctx, [] { return std::make_unique<int>(1234); });
+        ASSERT_NE(ptr, nullptr);
+        EXPECT_EQ(*ptr, 1234);
+
+        EXPECT_THROW(
+            work::Ask<int>(ctx, []() -> int { throw std::invalid_argument("bad ask"); }),
+            std::invalid_argument);
+    }));
+
+    // Zero-allocation verification across both cooperators for value and void Ask calls.
+    //
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([m](Context*)
+        {
+            test::BeginThreadAllocationProbe(static_cast<size_t>(m));
+        }));
+    }
+
+    ASSERT_TRUE(coops[0]->SubmitSync([&](Context* ctx)
+    {
+        for (int i = 0; i < 64; ++i)
+        {
+            const int v = work::Ask<int>(ctx, [i] { return i * 2 + 1; });
+            EXPECT_EQ(v, i * 2 + 1);
+        }
+        int acc = 0;
+        work::Ask<void>(ctx, [&] { acc = 42; });
+        EXPECT_EQ(acc, 42);
+    }));
+
+    unsigned totalAllocs = 0;
+    for (int m = 0; m < M; ++m)
+    {
+        ASSERT_TRUE(coops[m]->SubmitSync([m, &totalAllocs](Context*)
+        {
+            totalAllocs += test::EndThreadAllocationProbe(static_cast<size_t>(m));
+        }));
+    }
+    EXPECT_EQ(totalAllocs, 0u) << "work::Ask must execute with zero heap allocations";
+
+    for (int m = 0; m < M; ++m) coops[m]->Shutdown();
+    threads.clear();
+    coops.clear();
 }

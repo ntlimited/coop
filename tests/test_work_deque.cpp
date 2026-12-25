@@ -244,3 +244,151 @@ TEST(WorkDequeTest, LastElementCalibrationCatchesBrokenDeque)
     EXPECT_FALSE(broken.invalidItem);
     EXPECT_FALSE(broken.stalled);
 }
+
+// StealBatch preserves FIFO ordering, honors takeHalf vs full claims, and wraps cleanly across
+// ring boundaries.
+//
+TEST(WorkDequeTest, StealBatchFifoAndTakeHalf)
+{
+    work::detail::Deque<void*, 8> dq;
+    void* batch[8] = {};
+
+    EXPECT_EQ(dq.StealBatch(batch, 4, true), 0u);
+    EXPECT_EQ(dq.StealBatch(batch, 0, false), 0u);
+
+    // Push 7 items [0..6]: takeHalf on avail=7 -> ceil(7/2) = 4, capped by maxBatch.
+    //
+    for (int i = 0; i < 7; ++i)
+    {
+        ASSERT_TRUE(dq.PushBottom(Item(i)));
+    }
+    ASSERT_EQ(dq.StealBatch(batch, 3, /*takeHalf=*/true), 3u);
+    EXPECT_EQ(Index(batch[0]), 0);
+    EXPECT_EQ(Index(batch[1]), 1);
+    EXPECT_EQ(Index(batch[2]), 2);
+
+    // Remaining avail=4 [3..6]: takeHalf with maxBatch=8 claims ceil(4/2) = 2 ([3, 4]).
+    //
+    ASSERT_EQ(dq.StealBatch(batch, 8, /*takeHalf=*/true), 2u);
+    EXPECT_EQ(Index(batch[0]), 3);
+    EXPECT_EQ(Index(batch[1]), 4);
+
+    // Wrap around the 8-slot ring by pushing 6 more items [7..12] (total 8 items [5..12]), then
+    // drain with takeHalf=false.
+    //
+    for (int i = 7; i < 13; ++i)
+    {
+        ASSERT_TRUE(dq.PushBottom(Item(i)));
+    }
+    EXPECT_FALSE(dq.PushBottom(Item(99)));
+    ASSERT_EQ(dq.StealBatch(batch, 5, /*takeHalf=*/false), 5u);
+    for (int i = 0; i < 5; ++i)
+    {
+        EXPECT_EQ(Index(batch[i]), 5 + i);
+    }
+    ASSERT_EQ(dq.StealBatch(batch, 8, /*takeHalf=*/false), 3u);
+    for (int i = 0; i < 3; ++i)
+    {
+        EXPECT_EQ(Index(batch[i]), 10 + i);
+    }
+    EXPECT_EQ(dq.StealBatch(batch, 8, /*takeHalf=*/false), 0u);
+}
+
+// Monotonic-bottom (Grid oldest-first) concurrent stress: one owner pushing + draining oldest-first
+// via StealBatch while four thieves race with mixed StealBatch and single-item Steal calls. Every
+// item must be observed once and only once.
+//
+TEST(WorkDequeTest, ConcurrentStealBatchExactlyOnce)
+{
+    constexpr int kItems = 200000;
+    constexpr int kThieves = 4;
+
+    for (int rep = 0; rep < 20; ++rep)
+    {
+        work::detail::Deque<void*, 256> dq;
+        ExactOnceLedger ledger(kItems);
+        std::atomic<bool> stopThieves{false};
+
+        std::vector<std::thread> thieves;
+        for (int k = 0; k < kThieves; ++k)
+        {
+            thieves.emplace_back([&, k]
+            {
+                void* out[8];
+                while (!stopThieves.load(std::memory_order_acquire))
+                {
+                    if ((k & 1) == 0)
+                    {
+                        const size_t n = dq.StealBatch(out, 8, /*takeHalf=*/true);
+                        for (size_t i = 0; i < n; ++i)
+                        {
+                            ledger.Record(out[i]);
+                        }
+                    }
+                    else
+                    {
+                        void* single;
+                        if (dq.Steal(single))
+                        {
+                            ledger.Record(single);
+                        }
+                        const size_t n = dq.StealBatch(out, 4, /*takeHalf=*/true);
+                        for (size_t i = 0; i < n; ++i)
+                        {
+                            ledger.Record(out[i]);
+                        }
+                    }
+                }
+            });
+        }
+
+        int produced = 0;
+        void* ownerBatch[8];
+        const uint64_t kBudget = static_cast<uint64_t>(kItems) * 64 + 1024;
+        uint64_t ops = 0;
+        while (produced < kItems && ops < kBudget)
+        {
+            ++ops;
+            if (dq.PushBottom(Item(produced)))
+            {
+                ++produced;
+            }
+            else
+            {
+                const size_t n = dq.StealBatch(ownerBatch, 8, /*takeHalf=*/true);
+                for (size_t i = 0; i < n; ++i)
+                {
+                    ledger.Record(ownerBatch[i]);
+                }
+            }
+        }
+
+        bool stalled = (produced != kItems);
+        uint64_t drainOps = 0;
+        while (!stalled && dq.MayHaveWork() && drainOps < kBudget)
+        {
+            ++drainOps;
+            const size_t n = dq.StealBatch(ownerBatch, 8, /*takeHalf=*/false);
+            for (size_t i = 0; i < n; ++i)
+            {
+                ledger.Record(ownerBatch[i]);
+            }
+        }
+        if (drainOps == kBudget)
+        {
+            stalled = true;
+        }
+
+        stopThieves.store(true, std::memory_order_release);
+        for (auto& t : thieves)
+        {
+            t.join();
+        }
+
+        ExactOnceResult r = ledger.Result(stalled);
+        ASSERT_FALSE(r.stalled) << "rep " << rep << ": operation budget exhausted";
+        EXPECT_FALSE(r.missing) << "rep " << rep << ": an item was never consumed";
+        EXPECT_FALSE(r.duplicate) << "rep " << rep << ": an item was consumed twice";
+        EXPECT_FALSE(r.invalidItem) << "rep " << rep << ": deque returned an invalid item";
+    }
+}

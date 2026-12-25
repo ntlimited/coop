@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "deque.h"
@@ -11,6 +13,94 @@ namespace work
 {
 namespace detail
 {
+
+struct StealTierSpan
+{
+    int offset = 0;
+    int count  = 0;
+};
+
+struct StealTiers
+{
+    StealTierSpan tiers[3];
+    int           numTiers = 0;
+};
+
+// Partition peer shard indices (all v != self in [0, n)) into up to three locality tiers in
+// outPeers: [same-LLC (within same-NUMA) | same-NUMA (other LLC) | remote-NUMA]. Empty tiers
+// collapse out of StealTiers::tiers so a uniform single-LLC or single-socket grid pays zero
+// extra tier branches on steal scans. When outTierMasks is non-null, populates the corresponding
+// bitmasks (for shards < 64) in the same collapsed tier order for nearest-idle-peer wakeups.
+//
+inline StealTiers BuildStealTiers(
+    int self,
+    const int* shardLlcs,
+    const int* shardNodes,
+    int n,
+    int* outPeers,
+    uint64_t outTierMasks[3] = nullptr)
+{
+    StealTiers result{};
+    if (outTierMasks)
+    {
+        outTierMasks[0] = 0;
+        outTierMasks[1] = 0;
+        outTierMasks[2] = 0;
+    }
+    if (n <= 1)
+    {
+        return result;
+    }
+
+    const int myNode = shardNodes ? shardNodes[self] : -1;
+    const int myLlc  = shardLlcs ? shardLlcs[self] : -1;
+
+    int w = 0;
+    auto appendTier = [&](auto predicate)
+    {
+        const int start = w;
+        uint64_t mask = 0;
+        for (int v = 0; v < n; ++v)
+        {
+            if (v != self && predicate(v))
+            {
+                outPeers[w++] = v;
+                if (v < 64)
+                {
+                    mask |= (uint64_t{1} << v);
+                }
+            }
+        }
+        const int count = w - start;
+        if (count > 0)
+        {
+            const int idx = result.numTiers++;
+            result.tiers[idx] = {start, count};
+            if (outTierMasks)
+            {
+                outTierMasks[idx] = mask;
+            }
+        }
+    };
+
+    if (myNode < 0)
+    {
+        appendTier([](int) { return true; });
+        return result;
+    }
+
+    if (myLlc >= 0)
+    {
+        appendTier([&](int v) { return shardNodes[v] == myNode && shardLlcs[v] == myLlc; });
+        appendTier([&](int v) { return shardNodes[v] == myNode && shardLlcs[v] != myLlc; });
+    }
+    else
+    {
+        appendTier([&](int v) { return shardNodes[v] == myNode; });
+    }
+    appendTier([&](int v) { return shardNodes[v] != myNode; });
+    return result;
+}
 
 // Partition peer shard indices (all v != self in [0, n)) into up to two NUMA tiers in outPeers:
 // same-NUMA peers first [0, localCount), remote-NUMA peers second [localCount, n - 1).
@@ -82,6 +172,46 @@ class Shards
     // Owner of shard w only. Returns false if the shard is full (caller overflows out of band).
     //
     bool Shed(int w, T t) { return m_shards[w].PushBottom(t); }
+
+    bool MayHaveWork(int w) const { return m_shards[w].MayHaveWork(); }
+
+    bool AnyMayHaveWork() const
+    {
+        for (int i = 0; i < m_n; ++i)
+        {
+            if (m_shards[i].MayHaveWork())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int64_t SizeApprox(int w) const { return m_shards[w].SizeApprox(); }
+
+    // Owner of shard w only, oldest-first batch pull. On a single-worker grid claims up to
+    // maxBatch items outright; on a multi-worker grid bounds the batch by the shard's fair share
+    // across m_n workers so small parallel bursts (such as M - 1 ParallelFor workers or M
+    // ShedContext tasks) leave items for sibling stealers while deep bursts claim full batches.
+    //
+    size_t PullLocalBatch(int w, T* out, size_t maxBatch)
+    {
+        const bool hasPeers = m_n > 1;
+        while (m_shards[w].MayHaveWork())
+        {
+            size_t cap = maxBatch;
+            if (hasPeers)
+            {
+                const size_t approx = static_cast<size_t>(m_shards[w].SizeApprox());
+                cap = std::clamp<size_t>(approx / static_cast<size_t>(m_n), 1, maxBatch);
+            }
+            if (const size_t n = m_shards[w].StealBatch(out, cap, /*takeHalf=*/hasPeers))
+            {
+                return n;
+            }
+        }
+        return 0;
+    }
 
     // Owner of shard w only. Check MayHaveWork() before paying a seq_cst barrier on an empty
     // local deque. In oldestFirst mode the owner arbitrates at the thief end via top CAS, so
@@ -162,6 +292,50 @@ class Shards
             }
         }
         return nullptr;
+    }
+
+    // Batch-steal variant of StealPeers: claims up to a fair-share batch from the first non-empty
+    // victim in the tier with a single m_top CAS.
+    //
+    size_t StealPeersBatch(const int* peers, int count, int start, T* out, size_t maxBatch)
+    {
+        if (count <= 0 || maxBatch == 0)
+        {
+            return 0;
+        }
+        const size_t workers = m_n > 1 ? static_cast<size_t>(m_n) : 1;
+        for (int pass = 0; pass < kMaxStealPasses; ++pass)
+        {
+            bool contended = false;
+            int idx = start;
+            for (int i = 0; i < count; ++i)
+            {
+                const int v = peers[idx];
+                if (++idx == count)
+                {
+                    idx = 0;
+                }
+                if (!m_shards[v].MayHaveWork())
+                {
+                    continue;
+                }
+                const size_t approx = static_cast<size_t>(m_shards[v].SizeApprox());
+                const size_t cap = std::clamp<size_t>(approx / workers, 1, maxBatch);
+                if (const size_t n = m_shards[v].StealBatch(out, cap, /*takeHalf=*/true))
+                {
+                    return n;
+                }
+                if (m_shards[v].MayHaveWork())
+                {
+                    contended = true;
+                }
+            }
+            if (!contended)
+            {
+                break;
+            }
+        }
+        return 0;
     }
 
     // Worker w: take local work, else steal from another shard (FIFO). nullptr if no item was claimed.

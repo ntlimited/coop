@@ -14,19 +14,26 @@ namespace detail
 {
 
 // Per-shard size-class slab pool for transient Ergs, combining zero-atomic owner-local recycling
-// with a lock-free MPSC return list for Ergs stolen and retired on peer cores.
+// with a lock-free MPSC return list for Ergs stolen and retired on peer cores, backed by lazily
+// allocated 64 KiB contiguous slabs.
 //
 // Only the owning cooperator's thread allocates from an ErgPool (via MakeErg). When the local
 // stealer retires an Erg on that same cooperator, FreeLocal pushes straight onto m_localFree with
 // no atomics. When a peer stealer retires a stolen Erg on another core, FreeRemote pushes onto
 // m_remoteFree (a cache-line-isolated Treiber stack) rather than contending on the system
 // allocator's cross-arena lock. Once m_localFree for a class runs empty, Allocate claims the
-// entire m_remoteFree chain in a single atomic exchange.
+// entire m_remoteFree chain in a single atomic exchange before carving new slots from the class's
+// active 64 KiB slab.
 //
-// Each slab slot is a cache-line multiple (64..512 bytes) whose trailing 8 bytes permanently
-// record the owning ErgPool*. Erg itself carries only a 1-byte size-class tag in its existing
-// padding after m_stealerOwned, so sizeof(Erg) stays 16 bytes (zero growth for unpooled or
-// caller-owned Ergs) and recycled slots never rewrite the owner back-pointer.
+// Up to kMaxSlabsPerClass 64 KiB slabs per class (256 KiB = kCaps[c] slots per class) are
+// bump-carved sequentially on cold misses so steady-state Erg closures share tight cache and dTLB
+// locality without per-slot malloc lock traffic on warmup. Unbounded spikes above the slab budget
+// fall back to individual operator new allocations and return directly to the OS when trimmed.
+//
+// Each slot is a cache-line multiple (64..512 bytes) whose trailing 8 bytes permanently record the
+// 64-byte-aligned owning ErgPool* OR'd with bit 0 (kSlabSlotTag) when carved from a contiguous
+// slab. Erg itself carries only a 1-byte size-class tag in its existing padding after
+// m_stealerOwned, so sizeof(Erg) stays 16 bytes and recycled slots never rewrite the trailer.
 //
 class alignas(64) ErgPool
 {
@@ -34,13 +41,15 @@ class alignas(64) ErgPool
     static constexpr size_t   kClasses = 4;
     static constexpr size_t   kSlotBytes[kClasses] = {64, 128, 256, 512};
     static constexpr size_t   kSizes[kClasses] = {
-        kSlotBytes[0] - sizeof(ErgPool*),
-        kSlotBytes[1] - sizeof(ErgPool*),
-        kSlotBytes[2] - sizeof(ErgPool*),
-        kSlotBytes[3] - sizeof(ErgPool*),
+        kSlotBytes[0] - sizeof(uintptr_t),
+        kSlotBytes[1] - sizeof(uintptr_t),
+        kSlotBytes[2] - sizeof(uintptr_t),
+        kSlotBytes[3] - sizeof(uintptr_t),
     };
     static constexpr size_t   kMaxSize = kSizes[kClasses - 1];
     static constexpr uint32_t kCaps[kClasses] = {4096, 2048, 1024, 512};
+    static constexpr size_t   kSlabBytes = 65536;
+    static constexpr size_t   kMaxSlabsPerClass = 4;
 
     ErgPool() = default;
     ErgPool(const ErgPool&) = delete;
@@ -50,8 +59,12 @@ class alignas(64) ErgPool
     {
         for (size_t c = 0; c < kClasses; ++c)
         {
-            FreeList(m_localFree[c]);
-            FreeList(m_remoteFree[c].exchange(nullptr, std::memory_order_acquire));
+            FreeOverflowList(m_localFree[c], c);
+            FreeOverflowList(m_remoteFree[c].exchange(nullptr, std::memory_order_acquire), c);
+            for (size_t s = 0; s < m_slabCount[c]; ++s)
+            {
+                ::operator delete(m_slabs[c][s], std::align_val_t{64});
+            }
         }
     }
 
@@ -71,7 +84,8 @@ class alignas(64) ErgPool
     {
         assert(c < kClasses);
         auto const* slot = static_cast<char const*>(raw) + kSizes[c];
-        return *reinterpret_cast<ErgPool* const*>(slot);
+        const uintptr_t tagged = *reinterpret_cast<uintptr_t const*>(slot);
+        return reinterpret_cast<ErgPool*>(tagged & ~kSlabSlotTag);
     }
 
     // Owner cooperator thread only.
@@ -91,8 +105,26 @@ class alignas(64) ErgPool
             return AdoptRemoteBatch(remote, c);
         }
 
+        if (m_slabCursor[c] == m_slabEnd[c] && m_slabCount[c] < kMaxSlabsPerClass)
+        {
+            auto* slab = static_cast<char*>(::operator new(kSlabBytes, std::align_val_t{64}));
+            m_slabs[c][m_slabCount[c]++] = slab;
+            m_slabCursor[c] = slab;
+            m_slabEnd[c] = slab + kSlabBytes;
+        }
+
+        if (m_slabCursor[c] != m_slabEnd[c]) [[likely]]
+        {
+            char* raw = m_slabCursor[c];
+            m_slabCursor[c] = raw + kSlotBytes[c];
+            *reinterpret_cast<uintptr_t*>(raw + kSizes[c]) =
+                reinterpret_cast<uintptr_t>(this) | kSlabSlotTag;
+            return raw;
+        }
+
         void* raw = ::operator new(kSlotBytes[c]);
-        *reinterpret_cast<ErgPool**>(static_cast<char*>(raw) + kSizes[c]) = this;
+        *reinterpret_cast<uintptr_t*>(static_cast<char*>(raw) + kSizes[c]) =
+            reinterpret_cast<uintptr_t>(this);
         return raw;
     }
 
@@ -101,7 +133,7 @@ class alignas(64) ErgPool
     void FreeLocal(void* p, size_t c) noexcept
     {
         assert(c < kClasses);
-        if (m_localCount[c] >= kCaps[c]) [[unlikely]]
+        if (m_localCount[c] >= kCaps[c] && !IsSlabSlot(p, c)) [[unlikely]]
         {
             ::operator delete(p);
             return;
@@ -128,10 +160,18 @@ class alignas(64) ErgPool
     }
 
   private:
+    static constexpr uintptr_t kSlabSlotTag = uintptr_t{1};
+
     struct FreeNode
     {
         FreeNode* next;
     };
+
+    static bool IsSlabSlot(void const* raw, size_t c) noexcept
+    {
+        auto const* slot = static_cast<char const*>(raw) + kSizes[c];
+        return (*reinterpret_cast<uintptr_t const*>(slot) & kSlabSlotTag) != 0;
+    }
 
     void* AdoptRemoteBatch(FreeNode* remote, size_t c) noexcept
     {
@@ -142,46 +182,60 @@ class alignas(64) ErgPool
         }
 
         const uint32_t cap = kCaps[c];
-        uint32_t kept = 1;
-        FreeNode* cursor = first;
-        while (cursor->next && kept < cap)
+        FreeNode* keptHead = nullptr;
+        uint32_t keptCount = 0;
+
+        FreeNode* node = first;
+        while (node)
         {
-            cursor = cursor->next;
-            ++kept;
+            FreeNode* next = node->next;
+            if (keptCount < cap || IsSlabSlot(node, c))
+            {
+                node->next = keptHead;
+                keptHead = node;
+                ++keptCount;
+            }
+            else
+            {
+                ::operator delete(node);
+            }
+            node = next;
         }
 
-        if (FreeNode* excess = cursor->next) [[unlikely]]
-        {
-            cursor->next = nullptr;
-            FreeList(excess);
-        }
-
-        m_localFree[c] = first;
-        m_localCount[c] = kept;
+        m_localFree[c] = keptHead;
+        m_localCount[c] = keptCount;
         return remote;
     }
 
-    static void FreeList(FreeNode* node) noexcept
+    static void FreeOverflowList(FreeNode* node, size_t c) noexcept
     {
         while (node)
         {
             FreeNode* next = node->next;
-            ::operator delete(node);
+            if (!IsSlabSlot(node, c))
+            {
+                ::operator delete(node);
+            }
             node = next;
         }
     }
 
-    // Owner-only cache line: MakeErg and same-cooperator RunErg operate here without
+    // Owner-only cache lines: MakeErg and same-cooperator RunErg operate here without
     // false-sharing against peer stealers returning blocks to m_remoteFree.
     //
     alignas(64) FreeNode* m_localFree[kClasses] = {};
     uint32_t              m_localCount[kClasses] = {};
+    char*                 m_slabCursor[kClasses] = {};
+    char*                 m_slabEnd[kClasses] = {};
+    void*                 m_slabs[kClasses][kMaxSlabsPerClass] = {};
+    uint8_t               m_slabCount[kClasses] = {};
 
     // Peer-stealer return cache line: isolated so cross-core CAS traffic never dirties
     // m_localFree or sibling Participation fields.
     //
     alignas(64) std::atomic<FreeNode*> m_remoteFree[kClasses]{};
 };
+static_assert(alignof(ErgPool) >= 8, "ErgPool* low bit tags contiguous slab ownership");
 
 } // end namespace detail
 } // end namespace work

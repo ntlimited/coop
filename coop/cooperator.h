@@ -102,6 +102,19 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
         Fn&& fn,
         Context::Handle* handle = nullptr);
 
+    // SpawnDeferred initializes a new context identically to Spawn, then queues it as YIELDED on
+    // this cooperator without performing an immediate ContextSwitch. Safe inside ThunkScope (Erg,
+    // Continuation, Notification).
+    //
+    template<typename Fn>
+    bool SpawnDeferred(Fn&& fn, Context::Handle* handle = nullptr);
+
+    template<typename Fn>
+    bool SpawnDeferred(
+        SpawnConfiguration const& config,
+        Fn&& fn,
+        Context::Handle* handle = nullptr);
+
     // Launch constructs a Launchable on a new context and enters it. Returns LaunchResult:
     // spawned is false only if the context was never created (parent killed, alloc fail).
     // object is non-null only while the Launchable is still running (it yielded).
@@ -265,6 +278,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // "shed = spawn" default). Set by work::Grid::Join; never touched on the scheduler hot path.
     //
     work::Participation* m_participation = nullptr;
+    work::Grid* GetGrid() const noexcept;
 
     // Continuation-drain pacing. The drain otherwise runs the pending list strictly to empty before
     // the scheduler loop returns to its top -- and therefore to the next io_uring Poll. That is
@@ -499,9 +513,11 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
   private:
     // Shared logic for entering a newly created context. Handles saving the spawning context's
     // state, setting up the new stack via ContextInit, and switching to it. Used by both Spawn
-    // and Launch to eliminate duplication.
+    // and Launch to eliminate duplication. DeferContext prepares the initial stack frame and
+    // enqueues the context onto m_yielded without switching stacks.
     //
     void EnterContext(Context* ctx);
+    void DeferContext(Context* ctx);
 
     void HandleCooperatorResumption(const SchedulerJumpResult res);
 

@@ -24,12 +24,27 @@ struct SpawnConfiguration
     // false; only daemon spawns touch the count, so non-daemon spawns pay nothing.
     //
     bool daemon = false;
+
+    // Defer first entry: initialize the context's stack frame and queue it on the cooperator's
+    // runnable list (YIELDED) instead of switching into it immediately. Safe inside a
+    // run-to-completion ThunkScope (Erg, Continuation, Notification) where suspending the caller
+    // is forbidden.
+    //
+    bool defer = false;
+
+    // Start as a root context (m_parent == nullptr) rather than attaching to m_scheduled's child
+    // tree, so an independent worker spawned from a transient caller or stealer daemon is neither
+    // cancelled by caller exit nor linked onto the daemon's child list.
+    //
+    bool detached = false;
 };
 
 static const SpawnConfiguration s_defaultConfiguration = {
     .priority = 0,
     .stackSize = COOP_DEFAULT_STACK_SIZE,
     .daemon = false,
+    .defer = false,
+    .detached = false,
 };
 
 } // end namespace coop

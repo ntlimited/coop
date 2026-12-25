@@ -1811,6 +1811,17 @@ void Cooperator::EnterContext(Context* ctx)
     }
 }
 
+void Cooperator::DeferContext(Context* ctx)
+{
+    COOP_PERF_INC(m_perf, perf::Counter::ContextSpawn);
+    ctx->m_sp = ContextInit(ctx->m_segment.Top(), ctx);
+    ctx->m_state = SchedulerState::YIELDED;
+    m_yielded.Push(ctx);
+#ifndef NDEBUG
+    SanityCheck();
+#endif
+}
+
 // BoundarySafeKill is invoked by Handles, which can be called within the cooperator's thread or
 // from outside of it (boundary crossing).
 //

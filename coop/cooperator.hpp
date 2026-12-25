@@ -79,7 +79,8 @@ bool Cooperator::Spawn(SpawnConfiguration const& config, Fn&& fn, Context::Handl
     // a unique resource — travel into the spawned context.
     //
     using Decayed = std::decay_t<Fn>;
-    if (m_scheduled && m_scheduled->IsKilled())
+    if (config.detached ? m_shutdown.load(detail::kLoadFlag)
+                        : (m_scheduled && m_scheduled->IsKilled()))
     {
         return false;
     }
@@ -94,7 +95,8 @@ bool Cooperator::Spawn(SpawnConfiguration const& config, Fn&& fn, Context::Handl
         return false;
     }
 
-    auto* spawnCtx = new (alloc) Context(m_scheduled /* parent */, actual, handle, this);
+    Context* parent = actual.detached ? nullptr : m_scheduled;
+    auto* spawnCtx = new (alloc) Context(parent, actual, handle, this);
     m_contexts.Push(spawnCtx);
 
     void* launchBase = detail::StackObjectBase<Decayed>(spawnCtx);
@@ -133,8 +135,43 @@ bool Cooperator::Spawn(SpawnConfiguration const& config, Fn&& fn, Context::Handl
 
     spawnCtx->m_entry = &SpawnTrampoline<Decayed>;
     spawnCtx->m_cleanup = &LaunchCleanup<Decayed>;
-    EnterContext(spawnCtx);
+    if (actual.defer)
+    {
+        DeferContext(spawnCtx);
+    }
+    else
+    {
+        EnterContext(spawnCtx);
+    }
     return true;
+}
+
+template<typename Fn>
+bool Cooperator::SpawnDeferred(Fn&& fn, Context::Handle* handle /* = nullptr */)
+{
+    if (m_scheduled)
+    {
+        SpawnConfiguration inherited = {
+            .priority = m_scheduled->m_priority,
+            .stackSize = m_scheduled->m_segment.Size(),
+            .defer = true,
+        };
+        return Spawn(inherited, std::forward<Fn>(fn), handle);
+    }
+    SpawnConfiguration deferred = s_defaultConfiguration;
+    deferred.defer = true;
+    return Spawn(deferred, std::forward<Fn>(fn), handle);
+}
+
+template<typename Fn>
+bool Cooperator::SpawnDeferred(
+    SpawnConfiguration const& config,
+    Fn&& fn,
+    Context::Handle* handle /* = nullptr */)
+{
+    SpawnConfiguration deferred = config;
+    deferred.defer = true;
+    return Spawn(deferred, std::forward<Fn>(fn), handle);
 }
 
 template<typename T, typename... Args>
@@ -142,7 +179,8 @@ LaunchResult<T> Cooperator::Launch(SpawnConfiguration const& config, Context::Ha
 {
     static_assert(std::is_base_of<Launchable, T>::value);
 
-    if (m_scheduled && m_scheduled->IsKilled())
+    if (config.detached ? m_shutdown.load(detail::kLoadFlag)
+                        : (m_scheduled && m_scheduled->IsKilled()))
     {
         return {};
     }
@@ -160,7 +198,8 @@ LaunchResult<T> Cooperator::Launch(SpawnConfiguration const& config, Context::Ha
     Context::Handle localHandle;
     Context::Handle* live = handle ? handle : &localHandle;
 
-    auto* spawnCtx = new (alloc) Context(m_scheduled /* parent */, actual, live, this);
+    Context* parent = actual.detached ? nullptr : m_scheduled;
+    auto* spawnCtx = new (alloc) Context(parent, actual, live, this);
     m_contexts.Push(spawnCtx);
 
     void* launchBase = detail::StackObjectBase<T>(spawnCtx);
@@ -200,7 +239,14 @@ LaunchResult<T> Cooperator::Launch(SpawnConfiguration const& config, Context::Ha
 
     spawnCtx->m_entry = &LaunchTrampoline<T>;
     spawnCtx->m_cleanup = &LaunchCleanup<T>;
-    EnterContext(spawnCtx);
+    if (actual.defer)
+    {
+        DeferContext(spawnCtx);
+    }
+    else
+    {
+        EnterContext(spawnCtx);
+    }
 
     // EnterContext runs the child until it yields or exits. A completed Launchable has
     // already been destroyed; handing back that address was the dangling-pointer footgun.
@@ -337,6 +383,18 @@ template<typename Fn>
 bool Spawn(SpawnConfiguration const& config, Fn&& fn, Context::Handle* handle = nullptr)
 {
     return Cooperator::thread_cooperator->Spawn(config, std::forward<Fn>(fn), handle);
+}
+
+template<typename Fn>
+bool SpawnDeferred(Fn&& fn, Context::Handle* handle = nullptr)
+{
+    return Cooperator::thread_cooperator->SpawnDeferred(std::forward<Fn>(fn), handle);
+}
+
+template<typename Fn>
+bool SpawnDeferred(SpawnConfiguration const& config, Fn&& fn, Context::Handle* handle = nullptr)
+{
+    return Cooperator::thread_cooperator->SpawnDeferred(config, std::forward<Fn>(fn), handle);
 }
 
 template<typename T, typename... Args>

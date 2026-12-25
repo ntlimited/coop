@@ -17,6 +17,7 @@ namespace work
 {
 
 class Grid;
+struct ContextErg;
 
 // What a cooperator's Cooperator::m_participation points to once it has joined a Grid: the grid,
 // this cooperator's shard index and NUMA node, the doorbell its own idle stealer parks on, and the
@@ -38,12 +39,43 @@ class Grid;
 //
 struct alignas(64) Participation
 {
-    Grid*            grid  = nullptr;
-    int              shard = -1;
-    std::atomic<int> numaNode{-1};
-    Coordinator      doorbell;
-    detail::ErgPool  ergPool;
+    struct RemoteWake : SubmissionEntry
+    {
+        Participation* part = nullptr;
+    };
+
+    Grid*                    grid  = nullptr;
+    int                      shard = -1;
+    uint32_t                 contextCursor = 0;
+    std::atomic<Cooperator*> targetCoop{nullptr};
+    std::atomic<Cooperator*> owner{nullptr};
+    std::atomic<int>         numaNode{-1};
+    std::atomic<int>         llcId{-1};
+    std::atomic<uint64_t>    peerTierMasks[3]{};
+    std::atomic<int>         peerTierCount{0};
+    Coordinator              doorbell;
+    RemoteWake               joinEntry{};
+    RemoteWake               remoteWakeEntry{};
+    RemoteWake               contextWakeEntry{};
+    std::atomic<bool>        wakeInFlight{false};
+    std::atomic<uint32_t>    contextWakeState{0};
+    std::atomic<ContextErg*> contextInbox{nullptr};
+    detail::ErgPool          ergPool;
+
+    void DrainContextInbox() noexcept;
+    void CancelContextInbox() noexcept;
+    void FinishContextWakeCycle(bool spawnAllowed) noexcept;
 };
+
+} // end namespace work
+
+inline work::Grid* Cooperator::GetGrid() const noexcept
+{
+    return m_participation ? m_participation->grid : nullptr;
+}
+
+namespace work
+{
 
 namespace detail
 {
@@ -154,6 +186,62 @@ inline Erg* MakeErg(Fn&& fn)
         }
     }
     return new Impl(std::forward<Fn>(fn));
+}
+
+// Intrusive cross-shard Erg node for work::ShedContext placement onto a target participant's
+// lock-free MPSC contextInbox. Allocated from the shedding shard's ErgPool and returned to its
+// owning pool via DestroyErg once the target cooperator spawns the deferred Context.
+//
+struct ContextErg : Erg
+{
+    ContextErg* m_inboxNext = nullptr;
+};
+
+template<typename Fn>
+struct ContextErgImpl final : ContextErg
+{
+    SpawnConfiguration m_config;
+    Fn                 m_fn;
+
+    ContextErgImpl(SpawnConfiguration const& config, Fn fn)
+    : m_config(config)
+    , m_fn(std::move(fn))
+    {
+    }
+
+    void Run() final
+    {
+        Cooperator::thread_cooperator->Spawn(m_config, std::move(m_fn));
+    }
+};
+
+template<typename Fn>
+inline ContextErg* MakeContextErg(
+    detail::ErgPool& pool,
+    SpawnConfiguration const& config,
+    Fn&& fn)
+{
+    using Impl = ContextErgImpl<std::decay_t<Fn>>;
+    if constexpr (sizeof(Impl) <= detail::ErgPool::kMaxSize &&
+                  alignof(Impl) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+    {
+        constexpr size_t kClass = detail::ErgPool::ClassFor(sizeof(Impl));
+        void* raw = pool.Allocate(kClass);
+        Impl* e;
+        try
+        {
+            e = ::new (raw) Impl(config, std::forward<Fn>(fn));
+        }
+        catch (...)
+        {
+            pool.FreeLocal(raw, kClass);
+            throw;
+        }
+        assert(static_cast<void*>(static_cast<Erg*>(e)) == raw);
+        e->m_poolClass = static_cast<uint8_t>(kClass + 1);
+        return e;
+    }
+    return new Impl(config, std::forward<Fn>(fn));
 }
 
 namespace detail

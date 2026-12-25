@@ -12,6 +12,7 @@ struct CpuInfo
     int cpu_id;
     int numa_node;
     int core_cpu_id = -1; // lowest sibling ID, including siblings outside the allowed set
+    int llc_id = -1;      // lowest CPU ID sharing cache/index3, or -1 when absent/incomplete
 };
 
 struct NumaNodeInfo
@@ -26,6 +27,7 @@ struct Topology
     std::vector<NumaNodeInfo> nodes;
 
     int NumaNodeForCpu(int cpu_id) const;
+    int LlcForCpu(int cpu_id) const;
 };
 
 // Discover the system topology. Reads from sysfs + sched_getaffinity to determine which

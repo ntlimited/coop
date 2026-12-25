@@ -28,8 +28,8 @@
 
 namespace
 {
-std::array<std::atomic<pid_t>, 2> allocationProbeThreads{};
-std::array<std::atomic<unsigned>, 2> allocationProbeCounts{};
+std::array<std::atomic<pid_t>, 8> allocationProbeThreads{};
+std::array<std::atomic<unsigned>, 8> allocationProbeCounts{};
 
 void RecordSubmissionAllocation()
 {
@@ -53,6 +53,32 @@ struct SubmissionAllocationProbe
     unsigned Count() const { return allocationProbeCounts[index].load(); }
 };
 }
+
+namespace test
+{
+
+void BeginThreadAllocationProbe(size_t slot)
+{
+    assert(slot < allocationProbeThreads.size());
+    allocationProbeCounts[slot].store(0, std::memory_order_relaxed);
+    allocationProbeThreads[slot].store(static_cast<pid_t>(syscall(SYS_gettid)),
+                                       std::memory_order_release);
+}
+
+unsigned EndThreadAllocationProbe(size_t slot)
+{
+    assert(slot < allocationProbeThreads.size());
+    allocationProbeThreads[slot].store(0, std::memory_order_release);
+    return allocationProbeCounts[slot].load(std::memory_order_acquire);
+}
+
+unsigned ReadThreadAllocationProbe(size_t slot)
+{
+    assert(slot < allocationProbeThreads.size());
+    return allocationProbeCounts[slot].load(std::memory_order_acquire);
+}
+
+} // namespace test
 
 extern "C" void* __real_malloc(size_t);
 extern "C" void* __wrap_malloc(size_t size)

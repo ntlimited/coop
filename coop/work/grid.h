@@ -39,6 +39,7 @@ class Grid
 {
   public:
     Grid() = default;
+    ~Grid();
     Grid(const Grid&) = delete;
     Grid& operator=(const Grid&) = delete;
 
@@ -66,10 +67,54 @@ class Grid
     //
     void Join(Cooperator* co);
 
+    int Size() const noexcept { return m_n; }
+
     // Owner of shard's cooperator only (the local stealer, or in-cooperator code that ran there).
     // Returns false if the shard is full (the caller decides how to absorb the overflow).
     //
     bool ShedErg(int shard, Erg* e) { return m_shards.Shed(shard, e); }
+
+    // Wake up to one parked peer stealer when localShard has surplus queued work (>= 2 items) that
+    // an idle peer can steal immediately instead of waiting out its adaptive recheck timer.
+    //
+    void NotifyShed(int localShard)
+    {
+        if (m_n <= 1)
+        {
+            return;
+        }
+        const int64_t approx = m_shards.SizeApprox(localShard);
+        if (approx < 2)
+        {
+            return;
+        }
+        if (approx == 2)
+        {
+            // Dekker fence on the transition into surplus work: pairs with StealerLoop's seq_cst
+            // m_parkedMask bit publication + AnyMayHaveWork() re-check so a peer parking
+            // concurrently either sees the new items or exposes its parked bit here.
+            //
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        const uint64_t selfBit = localShard < 64 ? (uint64_t{1} << localShard) : 0;
+        if ((m_parkedMask.load(std::memory_order_acquire) & ~selfBit) != 0) [[unlikely]]
+        {
+            WakeIdlePeers(localShard, 1);
+        }
+    }
+
+    // Wake up to maxWakes parked peer stealers, preferring same-LLC, then same-NUMA, then
+    // remote-NUMA peers. Issues a seq_cst fence before reading m_parkedMask so callers such as
+    // ParallelFor that stay busy on the owner context wake idle peers even for a single worker Erg.
+    //
+    void WakeIdlePeers(int localShard, size_t maxWakes = 1);
+
+    // Select a target participant shard for work::ShedContext in locality-tier order (giving the
+    // caller's own shard its 1/m_n share without cross-thread traffic) and enqueue a remote
+    // ContextErg onto that shard's lock-free contextInbox with coalesced submission notification.
+    //
+    int  SelectContextShard(int localShard);
+    void EnqueueContextErg(int targetShard, ContextErg* e);
 
     // Parks counts idle timer arms. Pulls counts attempts to run an Erg, including throwing
     // bodies. MaxIdleRun is the longest run of consecutive empty re-checks on any stealer.
@@ -91,6 +136,8 @@ class Grid
     };
 
     void StealerLoop(Context* ctx, int shard);
+    void PopulatePeerTierMasks(int shard);
+    void WakePeerShard(int peerShard);
 
     detail::Shards<Erg*>             m_shards;
     std::unique_ptr<Participation[]> m_parts;
@@ -101,7 +148,12 @@ class Grid
     time::Interval                   m_recheckMax    = std::chrono::microseconds(200);
     int                              m_idleGrowAfter = 8;
 
-    std::unique_ptr<StealerStats[]> m_stats;
+    std::unique_ptr<StealerStats[]>  m_stats;
+
+    // Bitmask of stealers currently parked in CoordinateWithKill (shards 0..63). Isolated on its
+    // own cache line so idle-park/wake transitions never dirty read-mostly Grid fields.
+    //
+    alignas(64) std::atomic<uint64_t> m_parkedMask{0};
 };
 
 } // end namespace work
@@ -134,12 +186,13 @@ inline void Shed(Fn&& fn)
         }
 
         // Ring the doorbell so an idle local stealer drains this Erg on the next scheduler pass
-        // instead of waiting out its backed-off recheck timer. schedule=false: do not switch to
-        // the stealer mid-shed -- keep running so a burst of sheds stays on this context and the
-        // stealer picks the work up once we yield. Same cooperator, so this is an atomic-free
-        // same-thread release; the Context* argument is unused by Release.
+        // instead of waiting out its backed-off recheck timer, and wake a parked peer if surplus
+        // work is queued. schedule=false: do not switch to the stealer mid-shed -- keep running so
+        // a burst of sheds stays on this context and the stealer picks the work up once we yield.
+        // Same cooperator, so the local release is atomic-free; nullptr is safe from continuations.
         //
-        p->doorbell.Release(Self(), /*schedule=*/false);
+        p->doorbell.Release(nullptr, /*schedule=*/false);
+        p->grid->NotifyShed(p->shard);
     }
     else
     {
@@ -168,9 +221,60 @@ inline bool Shed(work::Erg* e)
     Cooperator* co = GetCooperator();
     if (work::Participation* p = co->m_participation)
     {
-        return p->grid->ShedErg(p->shard, e);
+        if (!p->grid->ShedErg(p->shard, e))
+        {
+            return false;
+        }
+        p->grid->NotifyShed(p->shard);
+        return true;
     }
     return false;
 }
 
+namespace work
+{
+
+// Shed a full stackful Context across the Grid: cycles across joined participants in locality-tier
+// order (spawning the caller's 1/N share directly on the local cooperator with zero Erg allocation
+// and routing remote placements through each peer's lock-free MPSC contextInbox with coalesced
+// submission-drain wakeup) so bursts of short or immediately-blocking IO workers distribute across
+// cooperators instead of being vacuumed onto the local stealer before peers wake. Unlike a plain
+// Erg (which runs to completion inside ThunkScope), fn receives its own Context* and may block on
+// io_uring, sleep, acquire Coordinators or Semaphores, pin epochs, and yield. Falls back to local
+// deferred Spawn when the caller's cooperator has not joined a Grid.
+//
+template<typename Fn>
+inline void ShedContext(SpawnConfiguration const& config, Fn&& fn)
+{
+    SpawnConfiguration deferred = config;
+    deferred.defer = true;
+    deferred.detached = true;
+
+    Cooperator* co = GetCooperator();
+    if (work::Participation* p = co ? co->m_participation : nullptr)
+    {
+        const int targetShard = p->grid->SelectContextShard(p->shard);
+        if (targetShard != p->shard)
+        {
+            work::ContextErg* e = work::MakeContextErg(
+                p->ergPool, deferred, std::forward<Fn>(fn));
+            p->grid->EnqueueContextErg(targetShard, e);
+            return;
+        }
+        co->Spawn(deferred, std::forward<Fn>(fn));
+        return;
+    }
+    Spawn(deferred, std::forward<Fn>(fn));
+}
+
+template<typename Fn>
+inline void ShedContext(Fn&& fn)
+{
+    ShedContext(s_defaultConfiguration, std::forward<Fn>(fn));
+}
+
+} // end namespace work
+
 } // end namespace coop
+
+#include "parallel.h"

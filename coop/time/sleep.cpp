@@ -77,18 +77,25 @@ Interval Sleeper::QuantizedInterval() const
     return Interval(roundedUs - nowUs);
 }
 
+bool Sleeper::ArmUserspaceQueue()
+{
+    // Hold the coordinator so the subsequent CoordinateWithKill blocks; the timer service
+    // Releases it when the deadline expires. Mirrors how io::Handle acquires its coordinator at
+    // submit. No SQE is prepared here (ServiceExpiredTimers arms the single per-cooperator kernel
+    // timer at the batch boundary if the node remains linked), so this cannot fail.
+    //
+    Cooperator* co = m_context->GetCooperator();
+    m_coordinator.TryAcquire(m_context);
+    co->RegisterTimer(&m_node, DeadlineUs(), &m_coordinator);
+    return true;
+}
+
 bool Sleeper::Arm()
 {
     Cooperator* co = m_context->GetCooperator();
     if (co->UsesTimerQueue())
     {
-        // Hold the coordinator so the subsequent CoordinateWithKill blocks; the timer service
-        // Releases it when the deadline expires. Mirrors how io::Handle acquires its coordinator at
-        // submit. No SQE, so this cannot fail.
-        //
-        m_coordinator.TryAcquire(m_context);
-        co->RegisterTimer(&m_node, DeadlineUs(), &m_coordinator);
-        return true;
+        return ArmUserspaceQueue();
     }
 
     // Kernel-per-timer: arm a standalone IORING_OP_TIMEOUT whose CQE Releases the coordinator.

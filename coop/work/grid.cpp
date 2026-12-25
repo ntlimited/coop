@@ -4,7 +4,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
-#include <vector>
+#include <memory>
 
 #include "coop/context.h"
 #include "coop/coordinate_with.h"
@@ -12,19 +12,114 @@
 #include "coop/detail/exception.h"
 #include "coop/prng.h"
 #include "coop/time/sleep.h"
+#include "coop/topology.h"
+#include "detail/hw_ticks.h"
 
 namespace coop
 {
 namespace work
 {
 
+namespace
+{
+
+ContextErg* ReverseContextList(ContextErg* lifo) noexcept
+{
+    ContextErg* fifo = nullptr;
+    while (lifo)
+    {
+        ContextErg* next = lifo->m_inboxNext;
+        lifo->m_inboxNext = fifo;
+        fifo = lifo;
+        lifo = next;
+    }
+    return fifo;
+}
+
+} // end anonymous namespace
+
+void Participation::DrainContextInbox() noexcept
+{
+    ContextErg* list = ReverseContextList(
+        contextInbox.exchange(nullptr, std::memory_order_acq_rel));
+    while (list)
+    {
+        ContextErg* e = list;
+        list = list->m_inboxNext;
+        e->m_inboxNext = nullptr;
+        try
+        {
+            RunErg(e);
+        }
+        catch (...)
+        {
+            ::coop::detail::ReportUnhandledException("grid shed context");
+        }
+    }
+}
+
+void Participation::CancelContextInbox() noexcept
+{
+    ContextErg* list = ReverseContextList(
+        contextInbox.exchange(nullptr, std::memory_order_acq_rel));
+    while (list)
+    {
+        ContextErg* e = list;
+        list = list->m_inboxNext;
+        e->m_inboxNext = nullptr;
+        detail::DestroyErg(e, e->m_poolClass);
+    }
+}
+
+void Participation::FinishContextWakeCycle(bool spawnAllowed) noexcept
+{
+    while (true)
+    {
+        if (spawnAllowed && !Cooperator::thread_cooperator->IsShuttingDown())
+        {
+            DrainContextInbox();
+        }
+        else
+        {
+            CancelContextInbox();
+        }
+
+        uint32_t expected = 1;
+        if (contextWakeState.compare_exchange_strong(
+                expected, 0, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            break;
+        }
+        contextWakeState.exchange(1, std::memory_order_acq_rel);
+    }
+}
+
+Grid::~Grid()
+{
+    if (m_parts)
+    {
+        for (int i = 0; i < m_n; ++i)
+        {
+            m_parts[i].CancelContextInbox();
+        }
+    }
+}
+
 void Grid::Init(int n, time::Interval recheckMin, time::Interval recheckMax, int idleGrowAfter)
 {
+    if (m_parts)
+    {
+        for (int i = 0; i < m_n; ++i)
+        {
+            m_parts[i].CancelContextInbox();
+        }
+    }
     m_recheckMin = recheckMin;
     m_recheckMax = recheckMax;
     m_idleGrowAfter = idleGrowAfter;
     m_joined.store(0, std::memory_order_relaxed);
     m_ready.store(0, std::memory_order_relaxed);
+    m_parkedMask.store(0, std::memory_order_relaxed);
     m_shards.Init(n);
     m_parts.reset(new Participation[n]);
     m_stats.reset(new StealerStats[n]);
@@ -63,28 +158,314 @@ void Grid::Join(Cooperator* co)
     m_parts[shard].shard = shard;
     Participation* p = &m_parts[shard];
 
-    // Run setup on the cooperator's own thread: record its NUMA placement (already resolved by
-    // Cooperator::Launch), publish its participation field, then spawn the stealer as a detached
-    // daemon (so the transient setup context exiting does not kill it).
-    //
-    co->Submit([this, p, shard](Context* ctx)
+    p->remoteWakeEntry.part = p;
+    p->remoteWakeEntry.m_inline = true;
+    p->remoteWakeEntry.m_invoke = [](SubmissionEntry* entry, Context* ctx)
     {
-        Cooperator* owner = ctx->GetCooperator();
-        p->numaNode.store(owner->NumaNode(), std::memory_order_relaxed);
-        owner->m_participation = p;
-        m_ready.fetch_add(1, std::memory_order_release);
-        static constexpr SpawnConfiguration daemonConfig = {
-            .priority = 0, .stackSize = COOP_DEFAULT_STACK_SIZE, .daemon = true };
-        Spawn(daemonConfig, [this, shard](Context* s)
+        Participation* part = static_cast<Participation::RemoteWake*>(entry)->part;
+        if (Cooperator::thread_cooperator == part->owner.load(std::memory_order_relaxed))
         {
-            s->Detach();
-            StealerLoop(s, shard);
+            part->doorbell.Release(ctx, /*schedule=*/false);
+        }
+    };
+    p->remoteWakeEntry.m_destroy = [](SubmissionEntry* entry)
+    {
+        Participation* part = static_cast<Participation::RemoteWake*>(entry)->part;
+        part->wakeInFlight.store(false, std::memory_order_release);
+    };
+
+    p->contextWakeEntry.part = p;
+    p->contextWakeEntry.m_inline = true;
+    p->contextWakeEntry.m_invoke = [](SubmissionEntry*, Context*) {};
+    p->contextWakeEntry.m_destroy = [](SubmissionEntry* entry)
+    {
+        Participation* part = static_cast<Participation::RemoteWake*>(entry)->part;
+        Cooperator* owner = Cooperator::thread_cooperator;
+        const bool ok = owner && owner == part->targetCoop.load(std::memory_order_acquire) &&
+                        !owner->IsShuttingDown();
+        part->FinishContextWakeCycle(ok);
+    };
+
+    // Run setup inline on the cooperator's own scheduler thread via an embedded notification
+    // entry: zero heap allocation, zero transient setup context stranded in m_yielded, and the
+    // stealer enters its initial park before subsequent submissions run.
+    //
+    p->joinEntry.part = p;
+    p->joinEntry.m_inline = true;
+    p->joinEntry.m_invoke = [](SubmissionEntry* entry, Context*)
+    {
+        Participation* part = static_cast<Participation::RemoteWake*>(entry)->part;
+        Cooperator* owner = Cooperator::thread_cooperator;
+        if (!owner || owner->IsShuttingDown())
+        {
+            return;
+        }
+        Grid* self = part->grid;
+        const int sIdx = part->shard;
+        part->owner.store(owner, std::memory_order_release);
+        part->numaNode.store(owner->NumaNode(), std::memory_order_relaxed);
+        part->llcId.store(GetTopology().LlcForCpu(owner->CpuId()), std::memory_order_relaxed);
+        owner->m_participation = part;
+        self->m_ready.fetch_add(1, std::memory_order_release);
+        static constexpr SpawnConfiguration daemonConfig = {
+            .priority = 0,
+            .stackSize = COOP_DEFAULT_STACK_SIZE,
+            .daemon = true,
+            .defer = false,
+            .detached = true,
+        };
+        owner->Spawn(daemonConfig, [self, sIdx](Context* s)
+        {
+            self->StealerLoop(s, sIdx);
         });
-    });
+    };
+    p->joinEntry.m_destroy = [](SubmissionEntry*) {};
+
+    if (co->PushSubmission(&p->joinEntry, /*completionNotification=*/false))
+    {
+        co->WakeCooperator("Grid::Join");
+        p->targetCoop.store(co, std::memory_order_release);
+    }
+}
+
+void Grid::PopulatePeerTierMasks(int shard)
+{
+    Participation& selfPart = m_parts[shard];
+    if (selfPart.peerTierCount.load(std::memory_order_acquire) != 0 || m_n <= 1)
+    {
+        return;
+    }
+    if (m_ready.load(std::memory_order_acquire) != m_n)
+    {
+        return;
+    }
+
+    int stackLlcs[64];
+    int stackNodes[64];
+    int stackPeers[64];
+    std::unique_ptr<int[]> heapBuf;
+    int* llcs  = stackLlcs;
+    int* nodes = stackNodes;
+    int* peers = stackPeers;
+    if (m_n > 64) [[unlikely]]
+    {
+        heapBuf.reset(new int[static_cast<size_t>(m_n) * 3]);
+        llcs  = heapBuf.get();
+        nodes = llcs + m_n;
+        peers = nodes + m_n;
+    }
+
+    for (int i = 0; i < m_n; ++i)
+    {
+        llcs[i]  = m_parts[i].llcId.load(std::memory_order_relaxed);
+        nodes[i] = m_parts[i].numaNode.load(std::memory_order_relaxed);
+    }
+
+    uint64_t masks[3] = {};
+    const detail::StealTiers tiers = detail::BuildStealTiers(
+        shard, llcs, nodes, m_n, peers, masks);
+    for (int t = 0; t < tiers.numTiers; ++t)
+    {
+        selfPart.peerTierMasks[t].store(masks[t], std::memory_order_relaxed);
+    }
+    selfPart.peerTierCount.store(tiers.numTiers, std::memory_order_release);
+}
+
+void Grid::WakePeerShard(int peerShard)
+{
+    Participation* peerPart = &m_parts[peerShard];
+    Cooperator* peerOwner = peerPart->owner.load(std::memory_order_acquire);
+    if (!peerOwner)
+    {
+        return;
+    }
+    if (peerPart->wakeInFlight.exchange(true, std::memory_order_acq_rel))
+    {
+        return;
+    }
+    if (!peerOwner->PushSubmission(&peerPart->remoteWakeEntry, /*completionNotification=*/false))
+    {
+        peerPart->wakeInFlight.store(false, std::memory_order_release);
+        return;
+    }
+    peerOwner->WakeCooperator("Grid::WakeIdlePeers");
+}
+
+int Grid::SelectContextShard(int localShard)
+{
+    if (m_n <= 1)
+    {
+        return localShard;
+    }
+
+    Participation& selfPart = m_parts[localShard];
+    int tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
+    if (tierCount == 0) [[unlikely]]
+    {
+        PopulatePeerTierMasks(localShard);
+        tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
+    }
+
+    const uint32_t slot = selfPart.contextCursor++ % static_cast<uint32_t>(m_n);
+    if (slot == static_cast<uint32_t>(m_n - 1))
+    {
+        return localShard;
+    }
+
+    if (tierCount > 0 && m_n <= 64)
+    {
+        uint32_t rem = slot;
+        for (int t = 0; t < tierCount; ++t)
+        {
+            uint64_t mask = selfPart.peerTierMasks[t].load(std::memory_order_relaxed);
+            const uint32_t cnt = static_cast<uint32_t>(__builtin_popcountll(mask));
+            if (rem < cnt)
+            {
+                while (rem-- > 0)
+                {
+                    mask &= (mask - 1);
+                }
+                const int candidate = __builtin_ctzll(mask);
+                Cooperator* c = m_parts[candidate].targetCoop.load(std::memory_order_acquire);
+                if (c && !c->IsShuttingDown())
+                {
+                    return candidate;
+                }
+                break;
+            }
+            rem -= cnt;
+        }
+    }
+
+    const uint32_t peerSpan = static_cast<uint32_t>(m_n - 1);
+    for (uint32_t step = 0; step < peerSpan; ++step)
+    {
+        const int candidate =
+            (localShard + 1 + static_cast<int>((slot + step) % peerSpan)) % m_n;
+        Cooperator* c = m_parts[candidate].targetCoop.load(std::memory_order_acquire);
+        if (c && !c->IsShuttingDown())
+        {
+            return candidate;
+        }
+    }
+    return localShard;
+}
+
+void Grid::EnqueueContextErg(int targetShard, ContextErg* e)
+{
+    Participation* targetPart = &m_parts[targetShard];
+    Cooperator* targetOwner = targetPart->targetCoop.load(std::memory_order_acquire);
+    if (!targetOwner || targetOwner->IsShuttingDown()) [[unlikely]]
+    {
+        detail::DestroyErg(e, e->m_poolClass);
+        return;
+    }
+
+    ContextErg* head = targetPart->contextInbox.load(std::memory_order_relaxed);
+    do
+    {
+        e->m_inboxNext = head;
+    } while (!targetPart->contextInbox.compare_exchange_weak(
+        head, e, std::memory_order_acq_rel, std::memory_order_relaxed));
+
+    uint32_t s = targetPart->contextWakeState.load(std::memory_order_acquire);
+    while (true)
+    {
+        if (s == 2)
+        {
+            return;
+        }
+        const uint32_t next = (s == 0) ? 1u : 2u;
+        if (targetPart->contextWakeState.compare_exchange_weak(
+                s, next, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            if (s == 0)
+            {
+                if (targetOwner->PushSubmission(&targetPart->contextWakeEntry, /*completionNotification=*/false))
+                {
+                    targetOwner->WakeCooperator("Grid::EnqueueContextErg");
+                }
+                else
+                {
+                    targetPart->FinishContextWakeCycle(/*spawnAllowed=*/false);
+                }
+            }
+            return;
+        }
+    }
+}
+
+void Grid::WakeIdlePeers(int localShard, size_t maxWakes)
+{
+    if (m_n <= 1 || maxWakes == 0)
+    {
+        return;
+    }
+
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const uint64_t selfBit = localShard < 64 ? (uint64_t{1} << localShard) : 0;
+    uint64_t parked = m_parkedMask.load(std::memory_order_acquire) & ~selfBit;
+    if (parked == 0)
+    {
+        return;
+    }
+
+    Participation& selfPart = m_parts[localShard];
+    int tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
+    if (tierCount == 0) [[unlikely]]
+    {
+        PopulatePeerTierMasks(localShard);
+        tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
+    }
+
+    uint64_t masks[3];
+    int numMasks = 0;
+    if (tierCount > 0)
+    {
+        numMasks = tierCount;
+        for (int t = 0; t < tierCount; ++t)
+        {
+            masks[t] = selfPart.peerTierMasks[t].load(std::memory_order_relaxed);
+        }
+    }
+    else
+    {
+        numMasks = 1;
+        masks[0] = ~selfBit;
+    }
+
+    size_t woken = 0;
+    while (woken < maxWakes && parked != 0)
+    {
+        uint64_t candidates = 0;
+        for (int t = 0; t < numMasks; ++t)
+        {
+            candidates = parked & masks[t];
+            if (candidates != 0)
+            {
+                break;
+            }
+        }
+        if (candidates == 0)
+        {
+            break;
+        }
+        const int peerShard = __builtin_ctzll(candidates);
+        const uint64_t peerBit = uint64_t{1} << peerShard;
+        const uint64_t prev = m_parkedMask.fetch_and(~peerBit, std::memory_order_acq_rel);
+        parked = prev & ~peerBit & ~selfBit;
+        if ((prev & peerBit) != 0)
+        {
+            WakePeerShard(peerShard);
+            ++woken;
+        }
+    }
 }
 
 void Grid::StealerLoop(Context* ctx, int shard)
 {
+    static constexpr size_t kStealBatchMax = 8;
+
     // Adaptive park interval: start aggressive, coast up to the cap only while persistently idle.
     // Both the interval and the idle-run counter are per-stealer locals -- no atomics, no shared
     // state, so the policy is entirely contained to this daemon (opt-in stays free).
@@ -93,35 +474,67 @@ void Grid::StealerLoop(Context* ctx, int shard)
     int idleRun = 0;
     bool shortTurn = false;
 
-    // Peer victim tiers: start with a flat list of all peers while sibling cooperators finish
-    // their asynchronous Join setup, then partition once into [same-NUMA | remote-NUMA] tiers so
-    // stealers drain same-socket peers before crossing NUMA boundaries. Each scan starts from a
+    // Peer victim tiers: start with a single flat tier of all peers while sibling cooperators
+    // finish their asynchronous Join setup, then partition once into up to three locality tiers
+    // [same-LLC | same-NUMA | remote-NUMA] with empty tiers collapsed. Each scan starts from a
     // stealer-private PRNG offset so idle stealers spread across busy victims instead of colliding
     // in cyclic order on the first non-empty shard's top CAS.
     //
     const int peerCount = m_n > 1 ? m_n - 1 : 0;
-    std::vector<int> peers(static_cast<size_t>(peerCount));
+    int inlinePeers[64];
+    std::unique_ptr<int[]> heapPeers;
+    int* peers = inlinePeers;
+    if (peerCount > 64) [[unlikely]]
+    {
+        heapPeers.reset(new int[static_cast<size_t>(peerCount)]);
+        peers = heapPeers.get();
+    }
     for (int v = 0, w = 0; v < m_n; ++v)
     {
         if (v != shard)
         {
-            peers[static_cast<size_t>(w++)] = v;
+            peers[w++] = v;
         }
     }
-    int localPeerCount = peerCount;
+    detail::StealTiers stealTiers{};
+    if (peerCount > 0)
+    {
+        stealTiers.numTiers = 1;
+        stealTiers.tiers[0] = {0, peerCount};
+    }
     bool tiersReady = (m_n <= 1);
     Prng rng = Prng::Seeded(
         ctx->GetCooperator()->Seed() ^
         (static_cast<uint64_t>(shard + 1) * 0x9e3779b97f4a7c15ULL));
 
+    // Local stack batch buffer: amortizes m_top seq_cst fences and CAS operations across up to
+    // kStealBatchMax items. Any items remaining in batch[batchIdx .. batchCount) stay owned by
+    // this stealer across quantum yields and are drained to completion even if ctx is killed
+    // mid-batch, preserving single-item no-drop retirement semantics.
+    //
+    Erg* batch[kStealBatchMax];
+    size_t batchIdx = 0;
+    size_t batchCount = 0;
+
     auto pullNext = [&]() -> Erg*
     {
+        if (batchIdx < batchCount)
+        {
+            return batch[batchIdx++];
+        }
+        if (ctx->IsKilled()) [[unlikely]]
+        {
+            return nullptr;
+        }
+
         // CQE service can re-shed a pipeline while older work is still queued. Pull oldest first
         // so fresh stages cannot continually jump ahead and lengthen the older pipelines' tails.
         //
-        if (Erg* e = m_shards.PullLocal(shard, /*oldestFirst=*/true))
+        if (const size_t n = m_shards.PullLocalBatch(shard, batch, kStealBatchMax))
         {
-            return e;
+            batchIdx = 1;
+            batchCount = n;
+            return batch[0];
         }
         if (peerCount == 0)
         {
@@ -129,51 +542,69 @@ void Grid::StealerLoop(Context* ctx, int shard)
         }
         if (!tiersReady && m_ready.load(std::memory_order_acquire) == m_n) [[unlikely]]
         {
-            std::vector<int> nodes(static_cast<size_t>(m_n));
+            int stackLlcs[64];
+            int stackNodes[64];
+            std::unique_ptr<int[]> heapTopo;
+            int* llcs  = stackLlcs;
+            int* nodes = stackNodes;
+            if (m_n > 64) [[unlikely]]
+            {
+                heapTopo.reset(new int[static_cast<size_t>(m_n) * 2]);
+                llcs  = heapTopo.get();
+                nodes = llcs + m_n;
+            }
             for (int i = 0; i < m_n; ++i)
             {
-                nodes[static_cast<size_t>(i)] =
-                    m_parts[i].numaNode.load(std::memory_order_relaxed);
+                llcs[i]  = m_parts[i].llcId.load(std::memory_order_relaxed);
+                nodes[i] = m_parts[i].numaNode.load(std::memory_order_relaxed);
             }
-            localPeerCount = detail::BuildStealTiers(shard, nodes.data(), m_n, peers.data());
+            uint64_t masks[3] = {};
+            stealTiers = detail::BuildStealTiers(
+                shard, llcs, nodes, m_n, peers, masks);
+            Participation& selfPart = m_parts[shard];
+            if (selfPart.peerTierCount.load(std::memory_order_acquire) == 0)
+            {
+                for (int t = 0; t < stealTiers.numTiers; ++t)
+                {
+                    selfPart.peerTierMasks[t].store(masks[t], std::memory_order_relaxed);
+                }
+                selfPart.peerTierCount.store(stealTiers.numTiers, std::memory_order_release);
+            }
             tiersReady = true;
         }
-        if (localPeerCount > 0)
+        for (int t = 0; t < stealTiers.numTiers; ++t)
         {
-            const int start = static_cast<int>(rng.Below(static_cast<uint64_t>(localPeerCount)));
-            if (Erg* e = m_shards.StealPeers(peers.data(), localPeerCount, start))
+            const auto& span = stealTiers.tiers[t];
+            const int start = static_cast<int>(rng.Below(static_cast<uint64_t>(span.count)));
+            if (const size_t n = m_shards.StealPeersBatch(
+                    peers + span.offset, span.count, start, batch, kStealBatchMax))
             {
-                return e;
-            }
-        }
-        const int remotePeerCount = peerCount - localPeerCount;
-        if (remotePeerCount > 0)
-        {
-            const int start = static_cast<int>(rng.Below(static_cast<uint64_t>(remotePeerCount)));
-            if (Erg* e = m_shards.StealPeers(
-                    peers.data() + localPeerCount, remotePeerCount, start))
-            {
-                return e;
+                batchIdx = 1;
+                batchCount = n;
+                return batch[0];
             }
         }
         return nullptr;
     };
 
     // Busy stealers must give the cooperator time to reap CQEs and service other contexts. Use a
-    // 200us service interval, measured live between indivisible Ergs, rather than an item count
-    // whose latency would depend on morsel cost. This clock and the yield belong only to stealers.
+    // 200us service interval, measured live between indivisible Ergs via the hardware cycle
+    // counter (~4ns, zero vDSO calls), rather than an item count whose latency would depend on
+    // morsel cost.
     //
-    using Clock = std::chrono::steady_clock;
-    auto runStart = Clock::now();
-    auto lastPull = runStart;
+    const uint64_t quantumTicks    = detail::HwTicksForInterval(detail::kStealerRunQuantum);
+    const uint64_t recheckMinTicks = detail::HwTicksForInterval(m_recheckMin);
+    uint64_t runStartTicks = detail::HwTicks();
+    uint64_t lastPullTicks = runStartTicks;
 
+    const uint64_t myBit = shard < 64 ? (uint64_t{1} << shard) : 0;
     Coordinator& doorbell = m_parts[shard].doorbell;
     StealerStats& stats = m_stats[shard];
     uint64_t parks = 0;
     uint64_t pulls = 0;
     int maxIdleRun = 0;
 
-    while (!ctx->IsKilled())
+    while (batchIdx < batchCount || !ctx->IsKilled())
     {
         if (Erg* e = pullNext())
         {
@@ -189,17 +620,22 @@ void Grid::StealerLoop(Context* ctx, int shard)
             interval = m_recheckMin;                         // work found: snap back to aggressive
             idleRun = 0;
             shortTurn = false;
-            lastPull = Clock::now();
-            if (lastPull - runStart >= detail::kStealerRunQuantum)
+            lastPullTicks = detail::HwTicks();
+            if (!ctx->IsKilled() && lastPullTicks - runStartTicks >= quantumTicks)
             {
                 // The scheduler batches SQE submission across resumes. Flush and reap here so
                 // this quantum also bounds IO service when the stealer is the only runnable context.
                 //
                 ctx->GetCooperator()->GetUring()->Poll();
                 ctx->Yield(true); // outside RunErg's ThunkScope; force a scheduling opportunity
-                runStart = Clock::now();
+                runStartTicks = detail::HwTicks();
             }
             continue;
+        }
+
+        if (ctx->IsKilled()) [[unlikely]]
+        {
+            break;
         }
 
         // No work to pull. Before sleeping, drain the doorbell: if a local Shed rang it while this
@@ -212,34 +648,66 @@ void Grid::StealerLoop(Context* ctx, int shard)
             continue;
         }
 
-        // With another runnable context, a timer or its cancellation can sit unsubmitted
-        // for a whole scheduler batch. Give the other contexts a turn and then retry the
-        // pull in normal queue order. Allow fast turns for one minimum recheck interval
-        // after work, then park after an empty fast turn. Slow turns already pace retries.
-        // A newly woken waiter or a fresh Spawn parent alone is poor evidence
-        // of ongoing compute. Retry when there is a queue behind it or the
-        // sole runnable context has voluntarily yielded before.
+        // With another runnable application context, a timer or its cancellation can sit
+        // unsubmitted for a whole scheduler batch. Give the other contexts a turn and then retry
+        // the pull in normal queue order. Allow fast turns for one minimum recheck interval after
+        // work, then park after an empty fast turn. Slow turns already pace retries. A newly woken
+        // waiter or a fresh Spawn parent alone is poor evidence of ongoing compute, and the
+        // runtime's eventfd wake drainer is not an application producer. Retry when at least two
+        // application contexts are queued or the sole runnable application context has voluntarily
+        // yielded before.
         //
-        auto& ready = ctx->GetCooperator()->m_yielded;
-        if (parks != 0 && !shortTurn && !ready.IsEmpty() &&
-            (ready.Next(ready.Peek()) || ready.Peek()->m_statistics.yields != 0))
+        Cooperator* owner = ctx->GetCooperator();
+        auto& ready = owner->m_yielded;
+        bool shouldYieldRetry = false;
+        if (parks != 0 && !shortTurn && !ready.IsEmpty())
         {
-            const auto start = Clock::now();
+            Context* firstApp = nullptr;
+            for (Context* c = ready.Peek(); c != nullptr; c = ready.Next(c))
+            {
+                if (owner->IsWakeContext(c))
+                {
+                    continue;
+                }
+                if (firstApp != nullptr)
+                {
+                    shouldYieldRetry = true;
+                    break;
+                }
+                firstApp = c;
+            }
+            if (!shouldYieldRetry && firstApp != nullptr && firstApp->m_statistics.yields != 0)
+            {
+                shouldYieldRetry = true;
+            }
+        }
+        if (shouldYieldRetry)
+        {
+            const uint64_t startTicks = detail::HwTicks();
             ctx->Yield(true);
-            runStart = Clock::now();
-            shortTurn = runStart - start < m_recheckMin &&
-                        runStart - lastPull >= m_recheckMin;
+            runStartTicks = detail::HwTicks();
+            shortTurn = runStartTicks - startTicks < recheckMinTicks &&
+                        runStartTicks - lastPullTicks >= recheckMinTicks;
             continue;
         }
         shortTurn = false;
 
-        // Idle: park until either the recheck timer fires or a local Shed rings the doorbell,
-        // whichever comes first (kill-aware). The timer bounds cross-cooperator rebalancing latency
-        // and is what lets this core steal from busy peers; the doorbell bounds local-shed pickup to
-        // a single scheduler pass regardless of how far the timer has backed off. Each consecutive
-        // empty re-check past idleGrowAfter doubles the interval up to recheckMax, so a fully
-        // quiescent core stops waking tens of thousands of times a second once it is clear there is
-        // nothing to steal -- and the doorbell means that backoff no longer delays its own work.
+        // Publish our parked bit with seq_cst ordering and re-verify that every shard is still
+        // empty and the local doorbell has not been rung. Pairs with NotifyShed / WakeIdlePeers
+        // so a cross-cooperator burst cannot slip past our scan without seeing myBit set.
+        //
+        if (myBit != 0)
+        {
+            m_parkedMask.fetch_or(myBit, std::memory_order_seq_cst);
+            if (doorbell.TryAcquire(ctx) || m_shards.AnyMayHaveWork())
+            {
+                m_parkedMask.fetch_and(~myBit, std::memory_order_relaxed);
+                continue;
+            }
+        }
+
+        // Idle: park until either the recheck timer fires or a local/remote Shed rings the
+        // doorbell, whichever comes first (kill-aware).
         //
         if (++idleRun > m_idleGrowAfter && interval < m_recheckMax)
         {
@@ -252,20 +720,24 @@ void Grid::StealerLoop(Context* ctx, int shard)
             stats.maxIdleRun.store(static_cast<uint64_t>(maxIdleRun), std::memory_order_relaxed);
         }
 
-        // Park on the shared per-cooperator timer queue instead of arming a private
-        // IORING_OP_TIMEOUT each park: the recheck deadline rides the one kernel timer the
-        // cooperator already maintains (docs/timer_wheel_001.md). The park is exact (no slack) — a
-        // recheck deadline that drifted would loosen rebalancing latency.
+        // Park explicitly on the cooperator's shared userspace timer queue regardless of the
+        // cooperator's default TimerMode: a doorbell wake unlinks m_node in userspace (~5ns) with
+        // zero IORING_OP_ASYNC_CANCEL SQEs and zero Handle::Flash() suspension.
         //
         time::Sleeper sleeper(ctx, interval);
-        sleeper.Arm();
+        sleeper.ArmUserspaceQueue();
 
-        // Block on the doorbell and the park timer together. On a doorbell win the timer node is
-        // still queued; the Sleeper destructor removes it. A doorbell win re-takes ownership of the
-        // doorbell, so the next idle pass parks correctly rather than spinning.
-        //
         CoordinateWithKill(ctx, &doorbell, sleeper.GetCoordinator());
-        runStart = Clock::now(); // idle time does not consume the next active quantum
+        if (myBit != 0)
+        {
+            m_parkedMask.fetch_and(~myBit, std::memory_order_relaxed);
+        }
+        runStartTicks = detail::HwTicks(); // idle time does not consume the next active quantum
+    }
+
+    if (myBit != 0)
+    {
+        m_parkedMask.fetch_and(~myBit, std::memory_order_relaxed);
     }
 }
 

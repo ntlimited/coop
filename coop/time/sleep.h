@@ -64,6 +64,14 @@ struct Sleeper
     //
     bool Arm();
 
+    // Arm the sleep explicitly on the owning cooperator's userspace timer queue regardless of its
+    // default TimerMode. Acquires m_coordinator and links m_node into Cooperator::m_timers without
+    // submitting a private Handle SQE, so cancelling an unreached deadline (such as a Grid stealer
+    // woken by its doorbell before the recheck timer fires) is a pure userspace heap unlink with
+    // zero IORING_OP_ASYNC_CANCEL SQEs and zero Handle::Flash() blocks. Always succeeds.
+    //
+    bool ArmUserspaceQueue();
+
     // Blocks until the deadline is serviced or the context is killed. Returns true if the sleep
     // completed normally, false if the context was killed. Only call after a successful Arm().
     //

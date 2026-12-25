@@ -362,7 +362,7 @@ Cooperator::~Cooperator()
 
 void Cooperator::Shutdown()
 {
-    m_shutdown.store(true, detail::kStoreFlag);
+    m_shutdown.store(true, std::memory_order_seq_cst);
     WakeCooperator("Cooperator::Shutdown");
 }
 
@@ -397,34 +397,90 @@ bool Cooperator::Submit(
     return Submit([func, arg](Context* ctx) { func(ctx, arg); }, config);
 }
 
+bool Cooperator::PostNotification(SubmissionEntry* entry)
+{
+    assert(entry && entry->m_inline && entry->m_invoke && entry->m_destroy);
+    if (m_shutdown.load(detail::kLoadFlag))
+    {
+        return false;
+    }
+    return PushSubmission(entry, false);
+}
+
 bool Cooperator::PushSubmission(SubmissionEntry* entry, bool completionNotification)
 {
     // Callable construction can overlap the entire shutdown. Recheck under the same lock as
     // the final drain, so a late producer cannot enqueue work after the consumer has exited.
     //
-    std::lock_guard<std::mutex> lock(m_submissionLock);
-    if (!completionNotification && m_shutdown.load(detail::kLoadFlag))
+    bool shouldWake = true;
+    bool preCountedEventfd = false;
     {
-        return false;
+        std::lock_guard<std::mutex> lock(m_submissionLock);
+        if (!completionNotification && m_shutdown.load(detail::kLoadFlag))
+        {
+            return false;
+        }
+        entry->m_next = nullptr;
+        if (m_submissionTail)
+        {
+            m_submissionTail->m_next = entry;
+        }
+        else
+        {
+            m_submissionHead = entry;
+        }
+        m_submissionTail = entry;
+
+        if (m_config.tieredWake)
+        {
+            m_hasSubmissions.store(true, std::memory_order_release);
+        }
+        else
+        {
+            // Dekker store-buffer handshake with the idle WaitAndPoll boundary in Launch():
+            // publish m_hasSubmissions with seq_cst before reading m_eventfdParked with seq_cst
+            // so an active cooperator cannot enter WaitAndPoll without draining this entry, while
+            // an unparked cooperator pays zero eventfd write syscalls. When parked,
+            // m_eventfdNotified coalesces concurrent wakes of the same undrained batch down to a
+            // single eventfd write.
+            //
+            m_hasSubmissions.store(true, std::memory_order_seq_cst);
+            bool const shuttingDown = m_shutdown.load(detail::kLoadFlag);
+            if (!shuttingDown && !m_eventfdParked.load(std::memory_order_seq_cst))
+            {
+                shouldWake = false;
+            }
+            else if (!shuttingDown && m_eventfdNotified)
+            {
+                shouldWake = false;
+            }
+            else
+            {
+                m_eventfdNotified = true;
+                m_eventfdWakeWrites.fetch_add(1, std::memory_order_release);
+                preCountedEventfd = true;
+            }
+        }
+
+        // Finish the wake before consumption can retire an inline notification or its owner.
+        //
+        if ((completionNotification || entry->m_inline) && shouldWake)
+        {
+            WakeCooperator(completionNotification ? "Cooperator::PushSubmission.completion"
+                                                  : "Cooperator::PushSubmission.inline",
+                           preCountedEventfd);
+            shouldWake = false;
+        }
     }
-    entry->m_next = nullptr;
-    if (m_submissionTail)
+
+    if (shouldWake)
     {
-        m_submissionTail->m_next = entry;
+        WakeCooperator("Cooperator::PushSubmission", preCountedEventfd);
     }
-    else
-    {
-        m_submissionHead = entry;
-    }
-    m_submissionTail = entry;
-    m_hasSubmissions.store(true, std::memory_order_release);
-    // Finish the wake before consumption can retire the notification and its owner.
-    if (completionNotification)
-        WakeCooperator();
     return true;
 }
 
-void Cooperator::WakeCooperator(char const* site)
+void Cooperator::WakeCooperator(char const* site, bool preCountedEventfd)
 {
     if (m_config.tieredWake)
     {
@@ -438,6 +494,10 @@ void Cooperator::WakeCooperator(char const* site)
             m_wakeRing.Send();
             return;
         }
+    }
+    if (!preCountedEventfd)
+    {
+        m_eventfdWakeWrites.fetch_add(1, std::memory_order_release);
     }
     uint64_t val = 1;
     ssize_t ret;
@@ -629,6 +689,7 @@ void Cooperator::DrainSubmissions()
         m_submissionHead = nullptr;
         m_submissionTail = nullptr;
         m_hasSubmissions.store(false, std::memory_order_relaxed);
+        m_eventfdNotified = false;
     }
 
     while (head)
@@ -726,6 +787,8 @@ void Cooperator::DrainRemainingSubmissions()
         head = m_submissionHead;
         m_submissionHead = nullptr;
         m_submissionTail = nullptr;
+        m_hasSubmissions.store(false, std::memory_order_relaxed);
+        m_eventfdNotified = false;
     }
     while (head)
     {
@@ -1011,6 +1074,11 @@ void Cooperator::Launch()
         if (m_hasSubmissions.load(std::memory_order_acquire))
         {
             DrainSubmissions();
+            m_uring.ReapOnly();
+            if (!m_pendingContinuations.IsEmpty())
+            {
+                DrainContinuationsPaced();
+            }
         }
 
         // When shutdown is requested, kill all live contexts from within the cooperator's
@@ -1055,6 +1123,10 @@ void Cooperator::Launch()
             if (m_hasSubmissions.load(std::memory_order_acquire))
             {
                 DrainSubmissions();
+                if (!m_pendingContinuations.IsEmpty())
+                {
+                    DrainContinuationsPaced();
+                }
             }
 
             // If this Poll completed IO that woke a context, schedule it before re-draining a
@@ -1123,13 +1195,35 @@ void Cooperator::Launch()
                 }
 
                 if (m_config.tieredWake)
+                {
                     WaitTiered(shutdownKillDone, submissionDrainer);
+                }
                 else
                 {
+                    // Publish parked state with seq_cst and re-verify that no submission,
+                    // runnable work, or unserviced shutdown request arrived before sleeping in
+                    // the kernel. Pairs with PushSubmission's seq_cst store/load so busy turns
+                    // elide eventfd writes without risking a lost wake.
+                    //
+                    m_eventfdParked.store(true, std::memory_order_seq_cst);
+                    if (m_hasSubmissions.load(std::memory_order_seq_cst) ||
+                        !m_yielded.IsEmpty() ||
+                        !m_pendingContinuations.IsEmpty() ||
+                        (m_shutdown.load(std::memory_order_seq_cst) && !shutdownKillDone))
+                    {
+                        m_eventfdParked.store(false, std::memory_order_relaxed);
+                        DrainSubmissions();
+                        if (!m_pendingContinuations.IsEmpty())
+                        {
+                            DrainContinuationsPaced();
+                        }
+                        continue;
+                    }
                     ScrubDirtyXState();
                     RcuOffline();
                     m_uring.WaitAndPoll();
                     RcuOnline();
+                    m_eventfdParked.store(false, std::memory_order_relaxed);
                 }
                 continue;
             }
@@ -1177,6 +1271,10 @@ void Cooperator::Launch()
             if (m_hasSubmissions.load(std::memory_order_acquire))
             {
                 DrainSubmissions();
+                if (!m_pendingContinuations.IsEmpty())
+                {
+                    DrainContinuationsPaced();
+                }
                 if (!m_yielded.IsEmpty())
                 {
                     break;

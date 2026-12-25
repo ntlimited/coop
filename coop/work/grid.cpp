@@ -221,9 +221,8 @@ void Grid::Join(Cooperator* co)
     };
     p->joinEntry.m_destroy = [](SubmissionEntry*) {};
 
-    if (co->PushSubmission(&p->joinEntry, /*completionNotification=*/false))
+    if (co->PostNotification(&p->joinEntry))
     {
-        co->WakeCooperator("Grid::Join");
         p->targetCoop.store(co, std::memory_order_release);
     }
 }
@@ -283,12 +282,11 @@ void Grid::WakePeerShard(int peerShard)
     {
         return;
     }
-    if (!peerOwner->PushSubmission(&peerPart->remoteWakeEntry, /*completionNotification=*/false))
+    if (!peerOwner->PostNotification(&peerPart->remoteWakeEntry))
     {
         peerPart->wakeInFlight.store(false, std::memory_order_release);
         return;
     }
-    peerOwner->WakeCooperator("Grid::WakeIdlePeers");
 }
 
 int Grid::SelectContextShard(int localShard)
@@ -379,16 +377,9 @@ void Grid::EnqueueContextErg(int targetShard, ContextErg* e)
         if (targetPart->contextWakeState.compare_exchange_weak(
                 s, next, std::memory_order_acq_rel, std::memory_order_acquire))
         {
-            if (s == 0)
+            if (s == 0 && !targetOwner->PostNotification(&targetPart->contextWakeEntry))
             {
-                if (targetOwner->PushSubmission(&targetPart->contextWakeEntry, /*completionNotification=*/false))
-                {
-                    targetOwner->WakeCooperator("Grid::EnqueueContextErg");
-                }
-                else
-                {
-                    targetPart->FinishContextWakeCycle(/*spawnAllowed=*/false);
-                }
+                targetPart->FinishContextWakeCycle(/*spawnAllowed=*/false);
             }
             return;
         }

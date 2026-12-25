@@ -108,6 +108,10 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     }
     bool WakeUsesMsgRing() const { return m_wakeUsesMsgRing; }
     uint64_t WakeCount(detail::WakeTier tier) const { return m_wakeCounts[uint64_t(tier)].load(); }
+    uint64_t EventfdWakeWrites() const
+    {
+        return m_eventfdWakeWrites.load(std::memory_order_acquire);
+    }
 
     // Spawn is an in-context API that code running under a cooperator is allowed to invoke
     // on its own cooperator, as that physical thread has uncontended access to the internals
@@ -209,6 +213,14 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
         void(*func)(Context*, void*),
         void* arg = nullptr,
         SpawnConfiguration const& config = s_defaultConfiguration);
+
+    // Queue a caller-owned inline notification (entry->m_inline == true) onto this cooperator.
+    // Unlike Submit or Cooperate, notifications execute directly on the target's submission drain
+    // without heap allocation or spawning a context. Returns false without touching the entry if
+    // admission is closed for shutdown; once accepted, either DrainSubmissions or final teardown
+    // DrainRemainingSubmissions invokes it.
+    //
+    bool PostNotification(SubmissionEntry* entry);
 
     // The scheduler's single "which runnable context runs next" decision. Every site that takes a
     // context off the runnable list goes through here, so the selection policy lives in exactly one
@@ -729,7 +741,8 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     size_t m_completionWaits{0};
     Context* m_wakeContext{nullptr};
     bool PushSubmission(SubmissionEntry* entry, bool completionNotification = false);
-    void WakeCooperator(char const* site = "Cooperator::WakeCooperator");
+    void WakeCooperator(char const* site = "Cooperator::WakeCooperator",
+                        bool preCountedEventfd = false);
     void DrainSubmissions();
     void InvokeNotification(SubmissionEntry* entry);
     void SpawnFromSubmission(SubmissionEntry* entry);
@@ -745,12 +758,15 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     io::WakeRing m_wakeRing;
     bool m_wakeUsesMsgRing{false};
     std::atomic<uint64_t> m_wakeCounts[3]{};
+    std::atomic<uint64_t> m_eventfdWakeWrites{0};
 
     alignas(64) int         m_submitFd;
     std::mutex              m_submissionLock;
     SubmissionEntry*        m_submissionHead{nullptr};
     SubmissionEntry*        m_submissionTail{nullptr};
-    std::atomic<bool>                   m_hasSubmissions{false};
+    std::atomic<bool>       m_hasSubmissions{false};
+    std::atomic<bool>       m_eventfdParked{false};
+    bool                    m_eventfdNotified{false};
 
     // Minimum pinned epoch across all contexts on this cooperator. Written by the cooperator
     // thread (via epoch::Manager::PublishWatermark) after each pin/unpin. Read cross-thread by

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "coop/cooperator.h"
+#include "coop/dispatch.h"
 #include "coop/thread.h"
 
 using Clock = std::chrono::steady_clock;
@@ -150,11 +151,100 @@ void Panel(std::string const& mode, int n, bool warm, int samples)
     std::fflush(stdout);
     workers.clear(); // Join warm contexts before stopWarm and captured counters die.
 }
+void DispatchPanel(std::string const& mode, int n, bool warm, int samples)
+{
+    auto config = coop::s_defaultCooperatorConfiguration;
+    config.tieredWake = mode != "eventfd";
+    config.wakeDiagnostics = true;
+    config.wakeHotUs = mode == "hot" ? 100 : 0;
+    config.wakeSemiColdUs = mode == "semi" ? 100 : 0;
+
+    std::vector<std::unique_ptr<Worker>> workers;
+    std::atomic<bool> stopWarm{false};
+    for (int i = 0; i < n; ++i)
+    {
+        workers.emplace_back(std::make_unique<Worker>(config));
+        if (warm)
+        {
+            workers.back()->co.Submit([&](coop::Context* ctx)
+            {
+                while (!stopWarm.load(std::memory_order_relaxed) && !ctx->IsKilled())
+                    ctx->Yield(true);
+            });
+        }
+    }
+
+    coop::Cooperator caller(config);
+    coop::Thread callerThread(&caller);
+
+    std::vector<double> roundTripNs;
+    roundTripNs.reserve(samples);
+    double fanoutPerSec = 0.0;
+
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+
+    if (!caller.SubmitSync([&](coop::Context* ctx)
+    {
+        for (int i = 0; i < samples; ++i)
+        {
+            auto& target = workers[i % n]->co;
+            if (!warm)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            auto start = Clock::now();
+            if (!coop::Dispatch(ctx, &target, []() noexcept {}))
+            {
+                std::abort();
+            }
+            roundTripNs.push_back(
+                std::chrono::duration<double, std::nano>(Clock::now() - start).count());
+        }
+
+        std::vector<coop::Cooperator*> targets(n);
+        for (int i = 0; i < n; ++i)
+        {
+            targets[i] = &workers[i]->co;
+        }
+        constexpr int kFanoutRounds = 4096;
+        auto fanStart = Clock::now();
+        for (int r = 0; r < kFanoutRounds; ++r)
+        {
+            if (!coop::DispatchAll(ctx, targets, [](size_t) noexcept {}))
+            {
+                std::abort();
+            }
+        }
+        double fanSeconds = std::chrono::duration<double>(Clock::now() - fanStart).count();
+        fanoutPerSec = (static_cast<double>(kFanoutRounds) * n) / fanSeconds;
+    }))
+    {
+        std::abort();
+    }
+
+    getrusage(RUSAGE_SELF, &after);
+    std::sort(roundTripNs.begin(), roundTripNs.end());
+    stopWarm.store(true, std::memory_order_release);
+    caller.Shutdown();
+
+    std::printf(
+        "{\"primitive\":\"dispatch\",\"mode\":\"%s\",\"cooperators\":%d,\"warm\":%s,"
+        "\"samples\":%d,\"rt_p50_ns\":%.1f,\"rt_p95_ns\":%.1f,\"rt_p99_ns\":%.1f,"
+        "\"fanout_dispatches_per_s\":%.1f,\"user_us\":%ld,\"system_us\":%ld}\n",
+        mode.c_str(), n, warm ? "true" : "false", samples,
+        roundTripNs[samples / 2], roundTripNs[samples * 95 / 100], roundTripNs[samples * 99 / 100],
+        fanoutPerSec, Micros(after.ru_utime) - Micros(before.ru_utime),
+        Micros(after.ru_stime) - Micros(before.ru_stime));
+    std::fflush(stdout);
+    workers.clear();
+}
 } // namespace
 
 int main(int argc, char** argv)
 {
     std::string onlyMode;
+    bool runDispatch = false;
     int onlyN = 0, samples = 1000;
     for (int i = 1; i < argc; ++i)
     {
@@ -165,6 +255,8 @@ int main(int argc, char** argv)
             onlyN = std::atoi(argv[++i]);
         else if (arg == "--samples" && i + 1 < argc)
             samples = std::atoi(argv[++i]);
+        else if (arg == "--dispatch")
+            runDispatch = true;
         else
             return 2;
     }
@@ -179,6 +271,11 @@ int main(int argc, char** argv)
             if (!onlyMode.empty() && onlyMode != mode)
                 continue;
             for (bool warm : {false, true})
-                Panel(mode, n, warm, samples);
+            {
+                if (runDispatch)
+                    DispatchPanel(mode, n, warm, samples);
+                else
+                    Panel(mode, n, warm, samples);
+            }
         }
 }

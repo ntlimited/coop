@@ -301,6 +301,7 @@ add_executable(coop_tests
     tests/test_grid.cpp
     tests/test_countdown_latch.cpp
     tests/test_cooperate.cpp
+    tests/test_dispatch.cpp
     tests/test_wake.cpp
     tests/test_spawn.cpp
     tests/test_signal.cpp

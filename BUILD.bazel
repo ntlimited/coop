@@ -146,6 +146,7 @@ cc_library(
         "tests/test_grid.cpp",
         "tests/test_countdown_latch.cpp",
         "tests/test_cooperate.cpp",
+        "tests/test_dispatch.cpp",
         "tests/test_spawn.cpp",
         "tests/test_signal.cpp",
         "tests/test_channel.cpp",

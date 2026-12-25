@@ -9,6 +9,7 @@
 #include "coop/context.h"
 #include "coop/cooperator.h"
 #include "coop/coordinator.h"
+#include "coop/dispatch.h"
 #include "coop/self.h"
 #include "coop/thread.h"
 
@@ -617,3 +618,159 @@ static void BM_Passage_NProducers(benchmark::State& state)
     });
 }
 BENCHMARK(BM_Passage_NProducers)->Arg(1)->Arg(2)->Arg(4)->Arg(8);
+
+// ---------------------------------------------------------------------------
+// BM_Passage_CrossCooperator — cooperator-to-cooperator Passage throughput
+// ---------------------------------------------------------------------------
+
+static void BM_Passage_CrossCooperator(benchmark::State& state)
+{
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        constexpr size_t RING = 256;
+        int const batch = static_cast<int>(state.range(0));
+
+        coop::chan::Passage<int, RING> passage(ctx, ctx->GetCooperator());
+        std::atomic<bool> stop{false};
+
+        coop::Cooperator senderCoop;
+        coop::Thread senderThread(&senderCoop);
+        senderCoop.Submit([&](coop::Context* sCtx)
+        {
+            while (!stop.load(std::memory_order_relaxed))
+            {
+                for (int i = 0; i < batch; ++i)
+                {
+                    if (stop.load(std::memory_order_relaxed)) return;
+                    while (!passage.Send(i) && !stop.load(std::memory_order_relaxed))
+                    {
+                        sCtx->Yield(true);
+                    }
+                }
+            }
+        });
+
+        int64_t totalItems = 0;
+        for (auto _ : state)
+        {
+            for (int i = 0; i < batch; ++i)
+            {
+                int v;
+                passage.Recv(v);
+                benchmark::DoNotOptimize(v);
+            }
+            totalItems += batch;
+        }
+
+        stop.store(true, std::memory_order_release);
+        passage.Shutdown();
+        senderCoop.Shutdown();
+
+        state.SetItemsProcessed(totalItems);
+    });
+}
+BENCHMARK(BM_Passage_CrossCooperator)->Arg(64)->Arg(256)->Arg(1024);
+
+// ---------------------------------------------------------------------------
+// Dispatch benchmarks — stackless targeted cross-cooperator execution
+// ---------------------------------------------------------------------------
+
+static void BM_Dispatch_SameCooperator(benchmark::State& state)
+{
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        auto* co = ctx->GetCooperator();
+        uint64_t acc = 0;
+        for (auto _ : state)
+        {
+            auto res = coop::Dispatch(ctx, co, [&]() noexcept
+            {
+                return ++acc;
+            });
+            benchmark::DoNotOptimize(res);
+        }
+    });
+}
+BENCHMARK(BM_Dispatch_SameCooperator);
+
+static void BM_Dispatch_CrossCooperator_Warm(benchmark::State& state)
+{
+    coop::Cooperator target;
+    coop::Thread targetThread(&target);
+    std::atomic<bool> stopWarm{false};
+    target.Submit([&](coop::Context* wCtx)
+    {
+        while (!stopWarm.load(std::memory_order_relaxed) && !wCtx->IsKilled())
+        {
+            wCtx->Yield(true);
+        }
+    });
+
+    RunBenchmark(state, [&](coop::Context* ctx, benchmark::State& state)
+    {
+        uint64_t acc = 0;
+        for (auto _ : state)
+        {
+            auto res = coop::Dispatch(ctx, &target, [&]() noexcept
+            {
+                return ++acc;
+            });
+            benchmark::DoNotOptimize(res);
+        }
+    });
+
+    stopWarm.store(true, std::memory_order_release);
+    target.Shutdown();
+}
+BENCHMARK(BM_Dispatch_CrossCooperator_Warm);
+
+static void BM_DispatchAll_Fanout_Warm(benchmark::State& state)
+{
+    int const partitions = static_cast<int>(state.range(0));
+    struct Peer
+    {
+        coop::Cooperator co;
+        coop::Thread thread;
+        Peer() : co(), thread(&co) {}
+        ~Peer() { co.Shutdown(); }
+    };
+
+    std::atomic<bool> stopWarm{false};
+    std::vector<std::unique_ptr<Peer>> peers;
+    peers.reserve(partitions);
+    for (int i = 0; i < partitions; ++i)
+    {
+        peers.push_back(std::make_unique<Peer>());
+        peers.back()->co.Submit([&](coop::Context* wCtx)
+        {
+            while (!stopWarm.load(std::memory_order_relaxed) && !wCtx->IsKilled())
+            {
+                wCtx->Yield(true);
+            }
+        });
+    }
+
+    RunBenchmark(state, [&](coop::Context* ctx, benchmark::State& state)
+    {
+        std::vector<coop::Cooperator*> targets(partitions);
+        for (int i = 0; i < partitions; ++i)
+        {
+            targets[i] = &peers[i]->co;
+        }
+        std::vector<uint64_t> counters(partitions, 0);
+
+        for (auto _ : state)
+        {
+            bool ok = coop::DispatchAll(ctx, targets, [&](size_t idx) noexcept
+            {
+                counters[idx]++;
+            });
+            benchmark::DoNotOptimize(ok);
+        }
+        state.SetItemsProcessed(state.iterations() * partitions);
+    });
+
+    stopWarm.store(true, std::memory_order_release);
+    peers.clear();
+}
+BENCHMARK(BM_DispatchAll_Fanout_Warm)->Arg(2)->Arg(4)->Arg(8);

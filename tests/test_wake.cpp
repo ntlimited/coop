@@ -360,6 +360,18 @@ struct TieredWakeTestAccess
         co.WaitTiered(true, drainer);
     }
     static void Service(Cooperator& co) { co.ServiceExpiredTimers(); }
+    static uint64_t EventfdWakeWrites(Cooperator const& co)
+    {
+        return co.m_eventfdWakeWrites.load(std::memory_order_relaxed);
+    }
+    static bool IsEventfdParked(Cooperator const& co)
+    {
+        return co.m_eventfdParked.load(std::memory_order_seq_cst);
+    }
+    static void SetEventfdParkedForTesting(Cooperator& co, bool parked)
+    {
+        co.m_eventfdParked.store(parked, std::memory_order_seq_cst);
+    }
 };
 } // namespace coop
 
@@ -480,6 +492,8 @@ TEST(TieredWakeTest, UnsupportedMsgRingUsesEventfdForColdSubmitCancelAndShutdown
                     std::this_thread::yield();
                 EXPECT_EQ(result.load(), -ECANCELED);
                 EXPECT_GT(co.WakeCount(coop::detail::WakeTier::Cold), cold);
+                if (!shutdown)
+                    EXPECT_TRUE(co.SubmitSync([](coop::Context*) {}));
             }
         }
         EXPECT_EQ(count, 129);
@@ -1010,5 +1024,218 @@ TEST(TieredWakeTest, RuntimeContextCensusMatchesSelectedTransport)
         }
         EXPECT_EQ(co.WakeContextCount(), 0u);
     }
+    alarm(0);
+}
+
+TEST(EventfdParkWakeTest, BusyCooperatorElidesEventfdWrites)
+{
+    alarm(15);
+    coop::Cooperator co;
+    std::atomic<bool> spinnerRunning{false};
+    std::atomic<bool> stopSpinner{false};
+    std::atomic<uint32_t> notifications{0};
+
+    struct ProbeNotification : coop::SubmissionEntry
+    {
+        std::atomic<uint32_t>* counter;
+        explicit ProbeNotification(std::atomic<uint32_t>* c) : counter(c)
+        {
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                static_cast<ProbeNotification*>(e)->counter->fetch_add(
+                    1, std::memory_order_release);
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    {
+        coop::Thread thread(&co);
+        ASSERT_TRUE(co.Submit([&](coop::Context* ctx)
+        {
+            spinnerRunning.store(true, std::memory_order_release);
+            while (!stopSpinner.load(std::memory_order_acquire) && !ctx->IsKilled())
+            {
+                ctx->Yield(true);
+            }
+        }));
+
+        while (!spinnerRunning.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+        EXPECT_FALSE(coop::TieredWakeTestAccess::IsEventfdParked(co));
+
+        uint64_t const writesBefore = coop::TieredWakeTestAccess::EventfdWakeWrites(co);
+        constexpr uint32_t kRounds = 256;
+        for (uint32_t i = 0; i < kRounds; ++i)
+        {
+            ProbeNotification note(&notifications);
+            uint32_t const expected = i + 1;
+            ASSERT_TRUE(co.PostNotification(&note));
+            while (notifications.load(std::memory_order_acquire) != expected)
+            {
+                std::this_thread::yield();
+            }
+        }
+        uint64_t const writesAfter = coop::TieredWakeTestAccess::EventfdWakeWrites(co);
+        EXPECT_EQ(writesAfter - writesBefore, 0u);
+
+        stopSpinner.store(true, std::memory_order_release);
+        co.Shutdown();
+    }
+    alarm(0);
+}
+
+TEST(EventfdParkWakeTest, PreLaunchSubmissionsDrainWithoutPreLaunchWakeWrite)
+{
+    alarm(10);
+    coop::Cooperator co;
+    std::atomic<int> executed{0};
+    constexpr int kTasks = 16;
+    for (int i = 0; i < kTasks; ++i)
+    {
+        ASSERT_TRUE(co.Submit([&](coop::Context*)
+        {
+            executed.fetch_add(1, std::memory_order_release);
+        }));
+    }
+    EXPECT_EQ(coop::TieredWakeTestAccess::EventfdWakeWrites(co), 0u);
+
+    {
+        coop::Thread thread(&co);
+        while (executed.load(std::memory_order_acquire) != kTasks)
+        {
+            std::this_thread::yield();
+        }
+        co.Shutdown();
+    }
+    EXPECT_EQ(executed.load(), kTasks);
+    alarm(0);
+}
+
+TEST(EventfdParkWakeTest, ParkedCooperatorCoalescesConcurrentBatchToSingleEventfdWrite)
+{
+    alarm(10);
+    coop::Cooperator co;
+    coop::TieredWakeTestAccess::SetEventfdParkedForTesting(co, true);
+
+    struct BatchNotification : coop::SubmissionEntry
+    {
+        std::atomic<int>* executed{nullptr};
+        void Init(std::atomic<int>* counter)
+        {
+            executed = counter;
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                static_cast<BatchNotification*>(e)->executed->fetch_add(
+                    1, std::memory_order_release);
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    constexpr int kProducers = 4;
+    constexpr int kPerProducer = 8;
+    constexpr int kTotal = kProducers * kPerProducer;
+    std::array<BatchNotification, kTotal> notes;
+    std::atomic<int> executed{0};
+    for (auto& note : notes)
+    {
+        note.Init(&executed);
+    }
+
+    std::vector<std::thread> threads;
+    for (int p = 0; p < kProducers; ++p)
+    {
+        threads.emplace_back([&, p]
+        {
+            for (int i = 0; i < kPerProducer; ++i)
+            {
+                EXPECT_TRUE(co.PostNotification(&notes[p * kPerProducer + i]));
+            }
+        });
+    }
+    for (auto& t : threads)
+    {
+        t.join();
+    }
+
+    // All 32 concurrent notifications landed in one undrained parked batch -> 1 eventfd write.
+    //
+    EXPECT_EQ(coop::TieredWakeTestAccess::EventfdWakeWrites(co), 1u);
+    coop::TieredWakeTestAccess::SetEventfdParkedForTesting(co, false);
+
+    {
+        coop::Thread thread(&co);
+        while (executed.load(std::memory_order_acquire) != kTotal)
+        {
+            std::this_thread::yield();
+        }
+        EXPECT_TRUE(AwaitKernelPark(co));
+        uint64_t const beforeSecondParkWake = coop::TieredWakeTestAccess::EventfdWakeWrites(co);
+
+        // Verify DrainSubmissions cleared m_eventfdNotified so the next parked round wakes again.
+        //
+        EXPECT_TRUE(co.SubmitSync([](coop::Context*) {}));
+        EXPECT_EQ(coop::TieredWakeTestAccess::EventfdWakeWrites(co), beforeSecondParkWake + 1);
+        co.Shutdown();
+    }
+    alarm(0);
+}
+
+TEST(EventfdParkWakeTest, MultiProducerParkUnparkStressHasNoLostWakes)
+{
+    alarm(20);
+    coop::Cooperator co;
+    coop::Thread thread(&co);
+
+    constexpr int kProducers = 4;
+    constexpr int kPerProducer = 300;
+    std::atomic<int> completed{0};
+
+    struct SyncNotification : coop::SubmissionEntry
+    {
+        std::atomic<int>* completed;
+        std::binary_semaphore done{0};
+        explicit SyncNotification(std::atomic<int>* c) : completed(c)
+        {
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context*)
+            {
+                auto* self = static_cast<SyncNotification*>(e);
+                self->completed->fetch_add(1, std::memory_order_relaxed);
+                self->done.release();
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    std::vector<std::thread> producers;
+    for (int p = 0; p < kProducers; ++p)
+    {
+        producers.emplace_back([&, p]
+        {
+            for (int i = 0; i < kPerProducer; ++i)
+            {
+                if ((i + p) % 17 == 0)
+                {
+                    std::this_thread::sleep_for(std::chrono::microseconds(25));
+                }
+                SyncNotification note(&completed);
+                ASSERT_TRUE(co.PostNotification(&note));
+                note.done.acquire();
+            }
+        });
+    }
+
+    for (auto& producer : producers)
+    {
+        producer.join();
+    }
+    EXPECT_EQ(completed.load(std::memory_order_relaxed), kProducers * kPerProducer);
+    co.Shutdown();
     alarm(0);
 }

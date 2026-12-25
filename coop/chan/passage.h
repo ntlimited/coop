@@ -231,7 +231,7 @@ struct BasicPassage
     // target: the cooperator that runs the consumer (typically ctx->GetCooperator()).
     //
     explicit BasicPassage(Context* ctx, Cooperator* target, RecvTuning tuning = {})
-    : m_state(std::make_shared<State>(ctx))
+    : m_state(std::make_shared<State>(ctx, target))
     , m_target(target)
     , m_tuning(tuning)
     , m_recvTimeoutUs(tuning.timeoutInitialUs)
@@ -273,17 +273,64 @@ struct BasicPassage
     void Shutdown();
 
   private:
+    struct State;
+
+    struct WakeEntry : SubmissionEntry
+    {
+        State* m_owner{nullptr};
+    };
+
     struct State
     {
-        explicit State(Context* ctx)
+        explicit State(Context* ctx, Cooperator* target)
         : m_recv(ctx)
+        , m_target(target)
         {
+            m_wakeEntry.m_owner = this;
+            m_wakeEntry.m_inline = true;
+            m_wakeEntry.m_invoke = &State::InvokeWake;
+            m_wakeEntry.m_destroy = [](SubmissionEntry*) {};
         }
 
-        Ring<T, N>        m_ring;
-        Coordinator       m_recv;          // held <-> ring empty
-        std::atomic<bool> m_shutdown{false};
-        std::atomic<bool> m_wakePending{false};
+        // Stackless wake notification invoked on the target cooperator's submission drain
+        // (or off-thread during final ~Cooperator teardown). Moves m_wakeSelf onto the stack
+        // before clearing m_wakePending so a concurrent producer winning the next CAS owns
+        // m_wakeSelf and m_wakeEntry without racing the retiring wake.
+        //
+        static void InvokeWake(SubmissionEntry* entry, Context* ctx) noexcept
+        {
+            auto* state = static_cast<WakeEntry*>(entry)->m_owner;
+            std::shared_ptr<State> self = std::move(state->m_wakeSelf);
+            self->m_wakePending.store(false, std::memory_order_seq_cst);
+            bool force = false;
+            if (self->m_forceRelease.load(std::memory_order_acquire)) [[unlikely]]
+            {
+                force = self->m_forceRelease.exchange(false, std::memory_order_seq_cst);
+            }
+
+            if (Cooperator::thread_cooperator != self->m_target)
+            {
+                return;
+            }
+
+            if ((force
+                 || self->m_shutdown.load(std::memory_order_acquire)
+                 || !self->m_ring.IsEmpty())
+                && self->m_recv.IsHeld())
+            {
+                self->m_recv.Release(ctx, false);
+            }
+        }
+
+        Ring<T, N>                    m_ring;
+        alignas(64) Coordinator       m_recv;          // held while consumer is waiting
+        Cooperator*                   m_target;
+        alignas(64) std::atomic<bool> m_consumerWaiting{true};
+        std::atomic<bool>             m_shutdown{false};
+        std::atomic<bool>             m_wakePending{false};
+        std::atomic<bool>             m_forceRelease{false};
+        WakeEntry                     m_wakeEntry;
+        std::shared_ptr<State>        m_wakeSelf;
     };
 
     std::shared_ptr<State>  m_state;
@@ -295,7 +342,7 @@ struct BasicPassage
     int     m_recvDryCount{0};
     int64_t m_recvTimeoutUs{0};
 
-    bool SubmitWake(bool releaseOnEmpty);
+    static bool SubmitWake(std::shared_ptr<State> const& state, bool releaseOnEmpty);
 };
 
 // ---------------------------------------------------------------------------
@@ -303,38 +350,48 @@ struct BasicPassage
 // ---------------------------------------------------------------------------
 
 template<typename T, size_t N, template<typename, size_t> class Ring>
-bool BasicPassage<T, N, Ring>::SubmitWake(bool releaseOnEmpty)
+bool BasicPassage<T, N, Ring>::SubmitWake(
+    std::shared_ptr<State> const& state,
+    bool releaseOnEmpty)
 {
-    auto state = m_state;
+    Cooperator* const target = state->m_target;
 
-    bool expected = false;
-    if (!state->m_wakePending.compare_exchange_strong(
-            expected, true, std::memory_order_acq_rel))
+    if (Cooperator::thread_cooperator == target)
     {
-        return true;  // wake already queued/in-flight
-    }
-
-    auto wakeFn = [state, releaseOnEmpty](Context* ctx)
-    {
-        state->m_wakePending.store(false, std::memory_order_seq_cst);
-
-        // Release on explicit wake requests, non-empty ring, or shutdown.
-        //
+        if (!releaseOnEmpty && target->IsShuttingDown())
+        {
+            return false;
+        }
         if ((releaseOnEmpty
              || state->m_shutdown.load(std::memory_order_acquire)
              || !state->m_ring.IsEmpty())
             && state->m_recv.IsHeld())
         {
-            state->m_recv.Release(ctx);
+            state->m_recv.Release(nullptr, false);
         }
-    };
+        return true;
+    }
 
-    bool submitted = Cooperator::thread_cooperator
-        ? m_target->Cooperate(std::move(wakeFn))
-        : m_target->Submit(std::move(wakeFn));
-
-    if (!submitted)
+    if (releaseOnEmpty)
     {
+        state->m_forceRelease.store(true, std::memory_order_seq_cst);
+    }
+    else if (state->m_wakePending.load(std::memory_order_acquire))
+    {
+        return true;  // fast read-shared skip when wake is already queued
+    }
+
+    bool expected = false;
+    if (!state->m_wakePending.compare_exchange_strong(
+            expected, true, std::memory_order_seq_cst, std::memory_order_seq_cst))
+    {
+        return true;  // wake already queued/in-flight
+    }
+
+    state->m_wakeSelf = state;
+    if (!target->PostNotification(&state->m_wakeEntry))
+    {
+        state->m_wakeSelf.reset();
         state->m_wakePending.store(false, std::memory_order_seq_cst);
         return false;
     }
@@ -350,14 +407,18 @@ template<typename T, size_t N, template<typename, size_t> class Ring>
 template<typename U>
 bool BasicPassage<T, N, Ring>::Send(U&& value)
 {
+    // Snapshot shared state before Push: once the item is visible in m_ring, the receiver may
+    // consume it and destroy the BasicPassage wrapper before Send returns.
+    //
     auto state = m_state;
+    Cooperator* const target = state->m_target;
 
     if (state->m_shutdown.load(std::memory_order_acquire))
         return false;
 
     // If the receiver cooperator is shutting down, stop accepting sends.
     //
-    if (m_target->IsShuttingDown())
+    if (target->IsShuttingDown())
     {
         state->m_shutdown.store(true, std::memory_order_release);
         return false;
@@ -366,17 +427,26 @@ bool BasicPassage<T, N, Ring>::Send(U&& value)
     if (!state->m_ring.Push(std::forward<U>(value)))
         return false;  // ring full
 
-    // Submit failure can happen if target enters shutdown between push and submit.
+    // Dekker store-load ordering against Recv()'s seq_cst publication of m_consumerWaiting:
+    // while the receiver is actively draining a non-empty ring, m_consumerWaiting remains false in
+    // read-shared cache lines so steady-state streaming pays zero wake CAS, zero shared_ptr
+    // retention traffic, and zero target submission-lock acquisitions.
     //
-    if (!SubmitWake(false))
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (state->m_consumerWaiting.load(std::memory_order_relaxed)) [[unlikely]]
     {
-        state->m_shutdown.store(true, std::memory_order_release);
-        return false;
+        // Submit failure can happen if target enters shutdown between push and submit.
+        //
+        if (!SubmitWake(state, false))
+        {
+            state->m_shutdown.store(true, std::memory_order_release);
+            return false;
+        }
     }
 
     // If shutdown starts now, prevent additional sends. This item may still be delivered.
     //
-    if (m_target->IsShuttingDown())
+    if (target->IsShuttingDown())
     {
         state->m_shutdown.store(true, std::memory_order_release);
     }
@@ -393,7 +463,6 @@ bool BasicPassage<T, N, Ring>::TryRecv(T& value)
 {
     assert(Cooperator::thread_cooperator == m_target
            && "Passage::TryRecv must run on the target cooperator");
-    Context* ctx = Self();
 
     if (!m_state->m_ring.Pop(value))
         return false;
@@ -401,8 +470,14 @@ bool BasicPassage<T, N, Ring>::TryRecv(T& value)
     m_recvDryCount  = 0;
     m_recvTimeoutUs = m_tuning.timeoutInitialUs;
 
-    if (m_state->m_ring.IsEmpty() && !m_state->m_recv.IsHeld())
-        m_state->m_recv.Acquire(ctx);
+    if (m_state->m_consumerWaiting.load(std::memory_order_relaxed)) [[unlikely]]
+    {
+        m_state->m_consumerWaiting.store(false, std::memory_order_relaxed);
+        if (m_state->m_recv.IsHeld())
+        {
+            m_state->m_recv.Release(Self(), false);
+        }
+    }
 
     return true;
 }
@@ -419,7 +494,6 @@ size_t BasicPassage<T, N, Ring>::Drain(T* out, size_t maxCount)
     if (!out || maxCount == 0)
         return 0;
 
-    Context* ctx = Self();
     size_t n = 0;
 
     while (n < maxCount && m_state->m_ring.Pop(out[n]))
@@ -431,8 +505,14 @@ size_t BasicPassage<T, N, Ring>::Drain(T* out, size_t maxCount)
     m_recvDryCount  = 0;
     m_recvTimeoutUs = m_tuning.timeoutInitialUs;
 
-    if (m_state->m_ring.IsEmpty() && !m_state->m_recv.IsHeld())
-        m_state->m_recv.Acquire(ctx);
+    if (m_state->m_consumerWaiting.load(std::memory_order_relaxed)) [[unlikely]]
+    {
+        m_state->m_consumerWaiting.store(false, std::memory_order_relaxed);
+        if (m_state->m_recv.IsHeld())
+        {
+            m_state->m_recv.Release(Self(), false);
+        }
+    }
 
     return n;
 }
@@ -456,15 +536,32 @@ bool BasicPassage<T, N, Ring>::Recv(T& value)
 
         if (m_state->m_shutdown.load(std::memory_order_acquire))
         {
+            if (m_state->m_consumerWaiting.load(std::memory_order_relaxed))
+                m_state->m_consumerWaiting.store(false, std::memory_order_relaxed);
             if (m_state->m_recv.IsHeld())
                 m_state->m_recv.Release(ctx);
             return false;
         }
 
-        // Ring is empty. Ensure m_recv is held before entering the blocking phases.
+        // Ring is empty. Hold m_recv and publish m_consumerWaiting with seq_cst before
+        // re-checking the ring so a concurrent Send() either wakes us or is popped right here.
         //
         if (!m_state->m_recv.IsHeld())
             m_state->m_recv.Acquire(ctx);
+
+        if (!m_state->m_consumerWaiting.load(std::memory_order_relaxed))
+        {
+            m_state->m_consumerWaiting.store(true, std::memory_order_seq_cst);
+            if (TryRecv(value))
+                return true;
+            if (m_state->m_shutdown.load(std::memory_order_acquire))
+            {
+                m_state->m_consumerWaiting.store(false, std::memory_order_relaxed);
+                if (m_state->m_recv.IsHeld())
+                    m_state->m_recv.Release(ctx);
+                return false;
+            }
+        }
 
         // Give Poll() a chance to process the wake submission before timed wait.
         //
@@ -481,7 +578,12 @@ bool BasicPassage<T, N, Ring>::Recv(T& value)
                                     time::Interval(m_recvTimeoutUs));
 
         if (r.Killed())
+        {
+            m_state->m_consumerWaiting.store(false, std::memory_order_relaxed);
+            if (m_state->m_recv.IsHeld())
+                m_state->m_recv.Release(ctx, false);
             return false;
+        }
 
         if (r == &m_state->m_recv)
         {
@@ -489,16 +591,15 @@ bool BasicPassage<T, N, Ring>::Recv(T& value)
 
             if (!m_state->m_ring.Pop(value))
             {
-                // Shutdown released m_recv with an empty ring.
-                //
-                assert(m_state->m_shutdown.load());
+                if (!m_state->m_shutdown.load(std::memory_order_acquire))
+                    continue;
+                m_state->m_consumerWaiting.store(false, std::memory_order_relaxed);
                 m_state->m_recv.Release(ctx);
                 return false;
             }
 
-            if (!m_state->m_ring.IsEmpty())
-                m_state->m_recv.Release(ctx);
-
+            m_state->m_consumerWaiting.store(false, std::memory_order_relaxed);
+            m_state->m_recv.Release(ctx, false);
             return true;
         }
 
@@ -518,20 +619,21 @@ template<typename T, size_t N, template<typename, size_t> class Ring>
 void BasicPassage<T, N, Ring>::Shutdown()
 {
     auto state = m_state;
+    Cooperator* const target = state->m_target;
     if (state->m_shutdown.exchange(true, std::memory_order_acq_rel))
         return;
 
-    // On the target cooperator, release directly. Otherwise submit a wake lambda.
+    // On the target cooperator, release directly. Otherwise submit a wake notification.
     //
-    if (Cooperator::thread_cooperator == m_target)
+    if (Cooperator::thread_cooperator == target)
     {
         Context* ctx = Self();
         if (state->m_recv.IsHeld())
-            state->m_recv.Release(ctx);
+            state->m_recv.Release(ctx, ctx != nullptr);
         return;
     }
 
-    (void)SubmitWake(true);
+    (void)SubmitWake(state, true);
 }
 
 template<typename T, size_t N = 64>

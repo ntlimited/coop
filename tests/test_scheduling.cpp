@@ -122,17 +122,12 @@ bool IsolateSubmissionDrainer(coop::Context* parent)
         return false;
     }
 
-    if (co->YieldedCount() == 0)
-    {
-        co->GetUring()->WaitAndPoll();
-    }
-    if (co->YieldedCount() == 0)
-    {
-        return false;
-    }
-
+    co->GetUring()->Poll();
     ran.Wait(parent);
-    parent->Yield(true /* force */);
+    if (co->YieldedCount() != 0)
+    {
+        parent->Yield(true /* force */);
+    }
     return co->YieldedCount() == 0;
 }
 

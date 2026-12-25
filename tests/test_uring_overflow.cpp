@@ -64,7 +64,8 @@ protected:
                             if (co.IsWakeContext(context))
                             {
                                 auto const& stats = context->m_statistics;
-                                settled = stats.ioCompletes > 0 &&
+                                uint64_t const minCompletes = co.EventfdWakeWrites() > 0 ? 1 : 0;
+                                settled = stats.ioCompletes >= minCompletes &&
                                           stats.ioSubmits == stats.ioCompletes + 1;
                             }
                             return true;

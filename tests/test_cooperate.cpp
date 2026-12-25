@@ -80,6 +80,24 @@ unsigned ReadThreadAllocationProbe(size_t slot)
 
 } // namespace test
 
+void CoopTestBeginAllocationProbe(size_t index, pid_t tid)
+{
+    assert(index < allocationProbeThreads.size());
+    allocationProbeCounts[index].store(0, std::memory_order_relaxed);
+    allocationProbeThreads[index].store(tid, std::memory_order_release);
+}
+
+unsigned CoopTestReadAllocationProbe(size_t index)
+{
+    assert(index < allocationProbeThreads.size());
+    return allocationProbeCounts[index].load(std::memory_order_acquire);
+}
+
+void CoopTestEndAllocationProbe(size_t index)
+{
+    assert(index < allocationProbeThreads.size());
+    allocationProbeThreads[index].store(0, std::memory_order_release);
+}
 extern "C" void* __real_malloc(size_t);
 extern "C" void* __wrap_malloc(size_t size)
 {

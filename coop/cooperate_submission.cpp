@@ -51,7 +51,6 @@ bool Cooperator::Cooperate(CooperateSubmission& submission)
         submission.Finish(CooperateSubmission::Status::Refused);
         return false;
     }
-    WakeCooperator();
     return true;
 }
 
@@ -72,8 +71,6 @@ void CooperateSubmission::Cancel()
     ++m_borrowers;
     if (!m_target->PushSubmission(&m_cancellation))
         --m_borrowers;
-    else
-        m_target->WakeCooperator();
 }
 
 void CooperateSubmission::DeliverCancellation()

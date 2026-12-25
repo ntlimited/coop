@@ -322,7 +322,6 @@ bool Cooperator::Cooperate(Fn&& fn, CooperateHandle* handle,
         entry->m_destroy(entry);
         return false;
     }
-    WakeCooperator();
     return true;
 }
 
@@ -341,7 +340,6 @@ bool Cooperator::Submit(Fn&& fn, SpawnConfiguration const& config)
         entry->m_destroy(entry);
         return false;
     }
-    WakeCooperator();
     return true;
 }
 
@@ -365,7 +363,6 @@ bool Cooperator::SubmitSync(Fn&& fn, SpawnConfiguration const& config)
         entry->m_destroy(entry);
         return false;
     }
-    WakeCooperator();
 
     done.acquire();
     return completionOk;

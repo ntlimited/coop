@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -77,23 +78,86 @@ namespace detail
 // enabled for the first time while both endpoints are already attached in
 // SendRecv, serializing against any concurrent fence-free TryPush/TryPop.
 //
-inline void ExpeditePassageWakeBarrier() noexcept
+// Under seccomp or environments where SYS_membarrier registration or execution
+// fails, MembarrierAvailable() returns false and GuardedPassage initializes
+// m_wakeEnabled to true from construction so no wake can ever be lost.
+//
+inline std::atomic<bool> g_forceMembarrierUnavailableForTesting{false};
+
+inline void SetForceMembarrierUnavailableForTesting(bool unavailable) noexcept
 {
+    g_forceMembarrierUnavailableForTesting.store(unavailable, std::memory_order_release);
+}
+
+inline std::atomic<int>& MembarrierStateStorage() noexcept
+{
+    static std::atomic<int> s_state{0}; // 0 = uninit, 1 = available, -1 = unavailable
+    return s_state;
+}
+
+inline bool MembarrierAvailable() noexcept
+{
+    if (g_forceMembarrierUnavailableForTesting.load(std::memory_order_acquire)) [[unlikely]]
+    {
+        return false;
+    }
 #if defined(__linux__) && defined(SYS_membarrier)
-    static std::atomic<int> s_state{0}; // 0 = uninit, 1 = registered, -1 = unavailable
-    int st = s_state.load(std::memory_order_acquire);
+    auto& state = MembarrierStateStorage();
+    int st = state.load(std::memory_order_acquire);
     if (st == 0) [[unlikely]]
     {
         long rc = ::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0);
+        if (rc == 0)
+        {
+            rc = ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
+        }
         st = (rc == 0) ? 1 : -1;
-        s_state.store(st, std::memory_order_release);
+        state.store(st, std::memory_order_release);
     }
-    if (st > 0) [[likely]]
-    {
-        (void)::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0);
-    }
+    return st > 0;
+#else
+    return false;
 #endif
 }
+
+inline bool ExpeditePassageWakeBarrier() noexcept
+{
+    if (!MembarrierAvailable()) [[unlikely]]
+    {
+        return false;
+    }
+#if defined(__linux__) && defined(SYS_membarrier)
+    if (::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0) [[likely]]
+    {
+        return true;
+    }
+    MembarrierStateStorage().store(-1, std::memory_order_release);
+    return false;
+#else
+    return false;
+#endif
+}
+
+struct BindLockGuard
+{
+    std::atomic_flag& m_flag;
+
+    explicit BindLockGuard(std::atomic_flag& flag) noexcept : m_flag(flag)
+    {
+        while (m_flag.test_and_set(std::memory_order_acquire))
+        {
+            coop::detail::WakePause();
+        }
+    }
+
+    ~BindLockGuard()
+    {
+        m_flag.clear(std::memory_order_release);
+    }
+
+    BindLockGuard(BindLockGuard const&) = delete;
+    BindLockGuard& operator=(BindLockGuard const&) = delete;
+};
 
 template<typename Passage>
 void CompleteRecvTeardown(Passage& passage)
@@ -242,6 +306,11 @@ struct GuardedPassage
         return m_wakesInFlight.load(std::memory_order_acquire);
     }
 
+    bool IsWakeEnabled() const noexcept
+    {
+        return m_wakeEnabled.load(std::memory_order_acquire);
+    }
+
     // Returns whether this call performed the transition. A false return means
     // the state was not `expected` -- either a peer moved it first, or the
     // caller's pairing assumption is wrong. Side destructors below re-read and
@@ -315,7 +384,15 @@ protected:
         {
             if (m_state.load(std::memory_order_seq_cst) == GuardedPassageState::SendRecv)
             {
-                detail::ExpeditePassageWakeBarrier();
+                if (!detail::ExpeditePassageWakeBarrier()) [[unlikely]]
+                {
+                    // Dynamic post-construction membarrier refusal (e.g. seccomp installed after
+                    // GuardedPassage construction): yield briefly so any concurrent store-buffered
+                    // TryPush/TryPop retires before the waiter arms. Subsequent passages start
+                    // with m_wakeEnabled == true from construction.
+                    //
+                    std::this_thread::yield();
+                }
             }
         }
     }
@@ -327,19 +404,21 @@ protected:
         assert(Cooperator::thread_cooperator == coop &&
                "RecvSide::BindWake must run on the bound Cooperator");
         EnableWake();
+        detail::BindLockGuard lock(m_consumerBindLock);
         m_boundConsumerCoord = doorbell;
-        m_consumerCoord.store(doorbell, std::memory_order_release);
+        m_consumerCoord = doorbell;
         m_consumerCoop.store(coop, std::memory_order_release);
     }
 
     void UnbindConsumerWake() noexcept
     {
-        m_consumerWaiting.store(false, std::memory_order_relaxed);
-        [[maybe_unused]] Cooperator* bound = m_consumerCoop.load(std::memory_order_acquire);
+        detail::BindLockGuard lock(m_consumerBindLock);
+        m_consumerWaiting.store(false, std::memory_order_release);
+        [[maybe_unused]] Cooperator* bound = m_consumerCoop.load(std::memory_order_relaxed);
         assert(bound == nullptr || Cooperator::thread_cooperator == nullptr ||
                Cooperator::thread_cooperator == bound);
         m_boundConsumerCoord = nullptr;
-        m_consumerCoord.store(nullptr, std::memory_order_release);
+        m_consumerCoord = nullptr;
         m_consumerCoop.store(nullptr, std::memory_order_release);
     }
 
@@ -354,41 +433,40 @@ protected:
             [[maybe_unused]] bool acquired = coord->TryAcquire(ctx);
             assert(acquired);
         }
-        if (m_consumerCoord.load(std::memory_order_relaxed) != coord)
         {
-            m_consumerCoord.store(coord, std::memory_order_release);
-        }
-        if (m_consumerCoop.load(std::memory_order_relaxed) != coop)
-        {
+            detail::BindLockGuard lock(m_consumerBindLock);
+            m_consumerCoord = coord;
             m_consumerCoop.store(coop, std::memory_order_release);
+            m_consumerWaiting.store(true, std::memory_order_release);
         }
-        m_consumerWaiting.store(true, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return coord;
     }
 
     bool ArmBoundConsumerWake() noexcept
     {
-        [[maybe_unused]] Cooperator* coop = m_consumerCoop.load(std::memory_order_relaxed);
-        assert(coop != nullptr && "RecvSide::ArmWake requires BindWake first");
-        assert(Cooperator::thread_cooperator == coop &&
-               "RecvSide::ArmWake must run on the bound Cooperator");
         EnableWake();
-
-        Coordinator* coord = m_consumerCoord.load(std::memory_order_relaxed);
-        assert(coord != nullptr && "RecvSide::ArmWake requires a bound Coordinator");
-        if (!coord->IsHeld())
         {
-            [[maybe_unused]] bool acquired = coord->TryAcquire();
-            assert(acquired);
-        }
+            detail::BindLockGuard lock(m_consumerBindLock);
+            [[maybe_unused]] Cooperator* coop = m_consumerCoop.load(std::memory_order_relaxed);
+            assert(coop != nullptr && "RecvSide::ArmWake requires BindWake first");
+            assert(Cooperator::thread_cooperator == coop &&
+                   "RecvSide::ArmWake must run on the bound Cooperator");
 
-        m_consumerWaiting.store(true, std::memory_order_relaxed);
+            Coordinator* coord = m_consumerCoord;
+            assert(coord != nullptr && "RecvSide::ArmWake requires a bound Coordinator");
+            if (!coord->IsHeld())
+            {
+                [[maybe_unused]] bool acquired = coord->TryAcquire();
+                assert(acquired);
+            }
+            m_consumerWaiting.store(true, std::memory_order_release);
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         if (!IsEmpty() || IsSendSideDone())
         {
-            m_consumerWaiting.store(false, std::memory_order_relaxed);
+            DisarmConsumerWake();
             return true;
         }
         return false;
@@ -398,7 +476,8 @@ protected:
     {
         if (m_consumerWaiting.load(std::memory_order_relaxed))
         {
-            m_consumerWaiting.store(false, std::memory_order_relaxed);
+            detail::BindLockGuard lock(m_consumerBindLock);
+            m_consumerWaiting.store(false, std::memory_order_release);
         }
     }
 
@@ -409,19 +488,21 @@ protected:
         assert(Cooperator::thread_cooperator == coop &&
                "SendSide::BindWake must run on the bound Cooperator");
         EnableWake();
+        detail::BindLockGuard lock(m_producerBindLock);
         m_boundProducerCoord = doorbell;
-        m_producerCoord.store(doorbell, std::memory_order_release);
+        m_producerCoord = doorbell;
         m_producerCoop.store(coop, std::memory_order_release);
     }
 
     void UnbindProducerWake() noexcept
     {
-        m_producerWaiting.store(false, std::memory_order_relaxed);
-        [[maybe_unused]] Cooperator* bound = m_producerCoop.load(std::memory_order_acquire);
+        detail::BindLockGuard lock(m_producerBindLock);
+        m_producerWaiting.store(false, std::memory_order_release);
+        [[maybe_unused]] Cooperator* bound = m_producerCoop.load(std::memory_order_relaxed);
         assert(bound == nullptr || Cooperator::thread_cooperator == nullptr ||
                Cooperator::thread_cooperator == bound);
         m_boundProducerCoord = nullptr;
-        m_producerCoord.store(nullptr, std::memory_order_release);
+        m_producerCoord = nullptr;
         m_producerCoop.store(nullptr, std::memory_order_release);
     }
 
@@ -436,41 +517,40 @@ protected:
             [[maybe_unused]] bool acquired = coord->TryAcquire(ctx);
             assert(acquired);
         }
-        if (m_producerCoord.load(std::memory_order_relaxed) != coord)
         {
-            m_producerCoord.store(coord, std::memory_order_release);
-        }
-        if (m_producerCoop.load(std::memory_order_relaxed) != coop)
-        {
+            detail::BindLockGuard lock(m_producerBindLock);
+            m_producerCoord = coord;
             m_producerCoop.store(coop, std::memory_order_release);
+            m_producerWaiting.store(true, std::memory_order_release);
         }
-        m_producerWaiting.store(true, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         return coord;
     }
 
     bool ArmBoundProducerWake() noexcept
     {
-        [[maybe_unused]] Cooperator* coop = m_producerCoop.load(std::memory_order_relaxed);
-        assert(coop != nullptr && "SendSide::ArmWake requires BindWake first");
-        assert(Cooperator::thread_cooperator == coop &&
-               "SendSide::ArmWake must run on the bound Cooperator");
         EnableWake();
-
-        Coordinator* coord = m_producerCoord.load(std::memory_order_relaxed);
-        assert(coord != nullptr && "SendSide::ArmWake requires a bound Coordinator");
-        if (!coord->IsHeld())
         {
-            [[maybe_unused]] bool acquired = coord->TryAcquire();
-            assert(acquired);
-        }
+            detail::BindLockGuard lock(m_producerBindLock);
+            [[maybe_unused]] Cooperator* coop = m_producerCoop.load(std::memory_order_relaxed);
+            assert(coop != nullptr && "SendSide::ArmWake requires BindWake first");
+            assert(Cooperator::thread_cooperator == coop &&
+                   "SendSide::ArmWake must run on the bound Cooperator");
 
-        m_producerWaiting.store(true, std::memory_order_relaxed);
+            Coordinator* coord = m_producerCoord;
+            assert(coord != nullptr && "SendSide::ArmWake requires a bound Coordinator");
+            if (!coord->IsHeld())
+            {
+                [[maybe_unused]] bool acquired = coord->TryAcquire();
+                assert(acquired);
+            }
+            m_producerWaiting.store(true, std::memory_order_release);
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         if (!IsFull() || IsRecvSideDone())
         {
-            m_producerWaiting.store(false, std::memory_order_relaxed);
+            DisarmProducerWake();
             return true;
         }
         return false;
@@ -480,7 +560,8 @@ protected:
     {
         if (m_producerWaiting.load(std::memory_order_relaxed))
         {
-            m_producerWaiting.store(false, std::memory_order_relaxed);
+            detail::BindLockGuard lock(m_producerBindLock);
+            m_producerWaiting.store(false, std::memory_order_release);
         }
     }
 
@@ -495,11 +576,16 @@ protected:
 
         if (Cooperator::thread_cooperator == target)
         {
-            m_consumerWaiting.store(false, std::memory_order_relaxed);
-            Coordinator* coord = m_consumerCoord.load(std::memory_order_acquire);
-            if (coord != nullptr && coord->IsHeld())
+            detail::BindLockGuard lock(m_consumerBindLock);
+            if (m_consumerCoop.load(std::memory_order_relaxed) == target &&
+                m_consumerWaiting.load(std::memory_order_acquire))
             {
-                coord->Release(nullptr, false);
+                m_consumerWaiting.store(false, std::memory_order_release);
+                Coordinator* coord = m_consumerCoord;
+                if (coord != nullptr && coord->IsHeld())
+                {
+                    coord->Release(nullptr, false);
+                }
             }
             return;
         }
@@ -520,7 +606,7 @@ protected:
                     m_wakesInFlight.fetch_add(1, std::memory_order_acq_rel);
                     Cooperator* currentTarget = m_consumerCoop.load(std::memory_order_acquire);
                     if (currentTarget == nullptr ||
-                        !currentTarget->PostNotification(&m_consumerWakeEntry))
+                        !currentTarget->PostCompletionNotification(&m_consumerWakeEntry))
                     {
                         m_consumerWakeState.store(kWakeIdle, std::memory_order_release);
                         m_wakesInFlight.fetch_sub(1, std::memory_order_acq_rel);
@@ -551,11 +637,16 @@ protected:
 
         if (Cooperator::thread_cooperator == target)
         {
-            m_producerWaiting.store(false, std::memory_order_relaxed);
-            Coordinator* coord = m_producerCoord.load(std::memory_order_acquire);
-            if (coord != nullptr && coord->IsHeld())
+            detail::BindLockGuard lock(m_producerBindLock);
+            if (m_producerCoop.load(std::memory_order_relaxed) == target &&
+                m_producerWaiting.load(std::memory_order_acquire))
             {
-                coord->Release(nullptr, false);
+                m_producerWaiting.store(false, std::memory_order_release);
+                Coordinator* coord = m_producerCoord;
+                if (coord != nullptr && coord->IsHeld())
+                {
+                    coord->Release(nullptr, false);
+                }
             }
             return;
         }
@@ -576,7 +667,7 @@ protected:
                     m_wakesInFlight.fetch_add(1, std::memory_order_acq_rel);
                     Cooperator* currentTarget = m_producerCoop.load(std::memory_order_acquire);
                     if (currentTarget == nullptr ||
-                        !currentTarget->PostNotification(&m_producerWakeEntry))
+                        !currentTarget->PostCompletionNotification(&m_producerWakeEntry))
                     {
                         m_producerWakeState.store(kWakeIdle, std::memory_order_release);
                         m_wakesInFlight.fetch_sub(1, std::memory_order_acq_rel);
@@ -606,18 +697,24 @@ protected:
                 prev, kWakeQueued,
                 std::memory_order_acq_rel, std::memory_order_relaxed);
 
-            Cooperator* target = self->m_consumerCoop.load(std::memory_order_acquire);
-            bool const migrated =
-                (target != nullptr &&
-                 Cooperator::thread_cooperator != nullptr &&
-                 Cooperator::thread_cooperator != target);
-
-            if (target != nullptr && Cooperator::thread_cooperator == target)
+            bool migrated = false;
             {
-                Coordinator* coord = self->m_consumerCoord.load(std::memory_order_acquire);
-                if (coord != nullptr && coord->IsHeld())
+                detail::BindLockGuard lock(self->m_consumerBindLock);
+                Cooperator* target = self->m_consumerCoop.load(std::memory_order_relaxed);
+                if (target != nullptr && Cooperator::thread_cooperator == target)
                 {
-                    coord->Release(ctx, false);
+                    if (self->m_consumerWaiting.load(std::memory_order_acquire))
+                    {
+                        Coordinator* coord = self->m_consumerCoord;
+                        if (coord != nullptr && coord->IsHeld())
+                        {
+                            coord->Release(ctx, false);
+                        }
+                    }
+                }
+                else if (target != nullptr && Cooperator::thread_cooperator != nullptr)
+                {
+                    migrated = true;
                 }
             }
 
@@ -652,18 +749,24 @@ protected:
                 prev, kWakeQueued,
                 std::memory_order_acq_rel, std::memory_order_relaxed);
 
-            Cooperator* target = self->m_producerCoop.load(std::memory_order_acquire);
-            bool const migrated =
-                (target != nullptr &&
-                 Cooperator::thread_cooperator != nullptr &&
-                 Cooperator::thread_cooperator != target);
-
-            if (target != nullptr && Cooperator::thread_cooperator == target)
+            bool migrated = false;
             {
-                Coordinator* coord = self->m_producerCoord.load(std::memory_order_acquire);
-                if (coord != nullptr && coord->IsHeld())
+                detail::BindLockGuard lock(self->m_producerBindLock);
+                Cooperator* target = self->m_producerCoop.load(std::memory_order_relaxed);
+                if (target != nullptr && Cooperator::thread_cooperator == target)
                 {
-                    coord->Release(ctx, false);
+                    if (self->m_producerWaiting.load(std::memory_order_acquire))
+                    {
+                        Coordinator* coord = self->m_producerCoord;
+                        if (coord != nullptr && coord->IsHeld())
+                        {
+                            coord->Release(ctx, false);
+                        }
+                    }
+                }
+                else if (target != nullptr && Cooperator::thread_cooperator != nullptr)
+                {
+                    migrated = true;
                 }
             }
 
@@ -700,10 +803,13 @@ protected:
     {
         m_wakesInFlight.fetch_add(1, std::memory_order_acq_rel);
 
-        m_consumerWaiting.store(false, std::memory_order_relaxed);
-        m_boundConsumerCoord = nullptr;
-        m_consumerCoord.store(nullptr, std::memory_order_release);
-        m_consumerCoop.store(nullptr, std::memory_order_release);
+        {
+            detail::BindLockGuard lock(m_consumerBindLock);
+            m_consumerWaiting.store(false, std::memory_order_release);
+            m_boundConsumerCoord = nullptr;
+            m_consumerCoord = nullptr;
+            m_consumerCoop.store(nullptr, std::memory_order_release);
+        }
 
         detail::CompleteRecvTeardown(*this);
 
@@ -725,10 +831,13 @@ protected:
 
         if (State() == GuardedPassageState::RecvOnly)
         {
-            m_consumerWaiting.store(false, std::memory_order_relaxed);
-            m_boundConsumerCoord = nullptr;
-            m_consumerCoord.store(nullptr, std::memory_order_release);
-            m_consumerCoop.store(nullptr, std::memory_order_release);
+            {
+                detail::BindLockGuard lock(m_consumerBindLock);
+                m_consumerWaiting.store(false, std::memory_order_release);
+                m_boundConsumerCoord = nullptr;
+                m_consumerCoord = nullptr;
+                m_consumerCoop.store(nullptr, std::memory_order_release);
+            }
             TransitionTo(GuardedPassageState::RecvOnly, GuardedPassageState::Shutdown);
         }
 
@@ -739,10 +848,13 @@ protected:
     {
         m_wakesInFlight.fetch_add(1, std::memory_order_acq_rel);
 
-        m_producerWaiting.store(false, std::memory_order_relaxed);
-        m_boundProducerCoord = nullptr;
-        m_producerCoord.store(nullptr, std::memory_order_release);
-        m_producerCoop.store(nullptr, std::memory_order_release);
+        {
+            detail::BindLockGuard lock(m_producerBindLock);
+            m_producerWaiting.store(false, std::memory_order_release);
+            m_boundProducerCoord = nullptr;
+            m_producerCoord = nullptr;
+            m_producerCoop.store(nullptr, std::memory_order_release);
+        }
 
         detail::CompleteSendTeardown(*this);
 
@@ -788,11 +900,7 @@ protected:
             }
 
             Cooperator* co = Cooperator::thread_cooperator;
-            if (co != nullptr && co->Scheduled() != nullptr && co->NoYieldDepth() == 0
-#ifndef NDEBUG
-                && !coop::detail::InThunk()
-#endif
-               )
+            if (coop::CanYield())
             {
                 co->Scheduled()->Yield(true);
                 if (m_state.load(std::memory_order_acquire) == GuardedPassageState::Shutdown &&
@@ -806,6 +914,15 @@ protected:
                     continue;
                 }
             }
+            else if (co != nullptr && co->CanPumpSubmissionsInline())
+            {
+                co->DrainSubmissions();
+                if (m_state.load(std::memory_order_acquire) == GuardedPassageState::Shutdown &&
+                    m_wakesInFlight.load(std::memory_order_acquire) == 0)
+                {
+                    break;
+                }
+            }
 
             usleep(backoffUs);
             if (backoffUs < 10000)
@@ -816,7 +933,8 @@ protected:
     // Only constructed by FixedGuardedPassage.
     //
     explicit GuardedPassage(size_t capacity)
-    : m_capacity(capacity)
+    : m_wakeEnabled(!detail::MembarrierAvailable())
+    , m_capacity(capacity)
     {
         m_consumerWakeEntry.m_owner = this;
         m_consumerWakeEntry.m_inline = true;
@@ -840,17 +958,19 @@ protected:
     alignas(64) std::atomic<size_t>   m_head{0};
 
     alignas(64) std::atomic<bool>     m_consumerWaiting{false};
+    std::atomic_flag                  m_consumerBindLock = ATOMIC_FLAG_INIT;
     std::atomic<uint32_t>             m_consumerWakeState{kWakeIdle};
     std::atomic<Cooperator*>          m_consumerCoop{nullptr};
-    std::atomic<Coordinator*>         m_consumerCoord{nullptr};
+    Coordinator*                      m_consumerCoord{nullptr};
     Coordinator*                      m_boundConsumerCoord{nullptr};
     Coordinator                       m_defaultConsumerCoord{};
     WakeEntry                         m_consumerWakeEntry{};
 
     alignas(64) std::atomic<bool>     m_producerWaiting{false};
+    std::atomic_flag                  m_producerBindLock = ATOMIC_FLAG_INIT;
     std::atomic<uint32_t>             m_producerWakeState{kWakeIdle};
     std::atomic<Cooperator*>          m_producerCoop{nullptr};
-    std::atomic<Coordinator*>         m_producerCoord{nullptr};
+    Coordinator*                      m_producerCoord{nullptr};
     Coordinator*                      m_boundProducerCoord{nullptr};
     Coordinator                       m_defaultProducerCoord{};
     WakeEntry                         m_producerWakeEntry{};
@@ -1045,6 +1165,8 @@ private:
     {
         coop::detail::AssertNotInThunk();
         m_core->EnableWake();
+        [[maybe_unused]] coop::detail::ConditionalCompletionWaitGuard<!KillAware>
+            completionWait(ctx->GetCooperator());
 
         while (true)
         {
@@ -1258,6 +1380,8 @@ private:
     {
         coop::detail::AssertNotInThunk();
         m_core->EnableWake();
+        [[maybe_unused]] coop::detail::ConditionalCompletionWaitGuard<!KillAware>
+            completionWait(ctx->GetCooperator());
 
         while (true)
         {

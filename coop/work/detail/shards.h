@@ -189,6 +189,21 @@ class Shards
 
     int64_t SizeApprox(int w) const { return m_shards[w].SizeApprox(); }
 
+    // Claim up to maxBatch items from the top of shard w without fair-share halving, used when a
+    // shutting-down stealer or ~Grid drains remaining queued Ergs.
+    //
+    size_t DrainBatch(int w, T* out, size_t maxBatch)
+    {
+        while (m_shards[w].MayHaveWork())
+        {
+            if (const size_t n = m_shards[w].StealBatch(out, maxBatch, /*takeHalf=*/false))
+            {
+                return n;
+            }
+        }
+        return 0;
+    }
+
     // Owner of shard w only, oldest-first batch pull. On a single-worker grid claims up to
     // maxBatch items outright; on a multi-worker grid bounds the batch by the shard's fair share
     // across m_n workers so small parallel bursts (such as M - 1 ParallelFor workers or M

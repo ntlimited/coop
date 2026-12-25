@@ -42,14 +42,13 @@
 namespace coop
 {
 
-#ifndef NDEBUG
 namespace detail
 {
 // The current cooperator's "running inside a Thunk" flag (see thunk.h). Single-threaded within a
 // cooperator, so a plain bool needs no synchronization; null-safe so RunErg etc. are callable from
 // a raw (non-cooperator) thread without tracking.
 //
-bool EnterThunk()
+bool EnterThunk() noexcept
 {
     auto* co = Cooperator::thread_cooperator;
     if (!co) return false;
@@ -57,17 +56,16 @@ bool EnterThunk()
     co->m_inThunk = true;
     return prev;
 }
-void ExitThunk(bool prev)
+void ExitThunk(bool prev) noexcept
 {
     if (auto* co = Cooperator::thread_cooperator) co->m_inThunk = prev;
 }
-bool InThunk()
+bool InThunk() noexcept
 {
     auto* co = Cooperator::thread_cooperator;
     return co && co->m_inThunk;
 }
 } // namespace detail
-#endif
 
 std::atomic<bool>        Cooperator::s_registryShutdown{false};
 std::mutex               Cooperator::s_registryMutex;
@@ -429,18 +427,28 @@ bool Cooperator::PostNotification(SubmissionEntry* entry)
     return PushSubmission(entry, false);
 }
 
+bool Cooperator::PostCompletionNotification(SubmissionEntry* entry)
+{
+    assert(entry && entry->m_inline && entry->m_invoke && entry->m_destroy);
+    return PushSubmission(entry, true);
+}
+
 Cooperator::SubmissionEntry* Cooperator::PopAllSubmissions() noexcept
 {
-    SubmissionEntry* head = m_submissionStack.load(std::memory_order_seq_cst);
-    while (head != nullptr && head != ClosedSubmissions())
+    // PopAllSubmissions and CloseAndDrainRemainingSubmissions are single-consumer owner operations;
+    // no producer ever writes ClosedSubmissions(). Guarding against nullptr and ClosedSubmissions()
+    // first lets us detach the entire batch wait-free with a single atomic exchange so a flood of
+    // concurrent producers can never starve the consumer's CAS loop.
+    //
+    SubmissionEntry* const current = m_submissionStack.load(std::memory_order_seq_cst);
+    if (current == nullptr || current == ClosedSubmissions())
     {
-        if (m_submissionStack.compare_exchange_weak(
-                head, nullptr, std::memory_order_seq_cst, std::memory_order_seq_cst))
-        {
-            return head;
-        }
+        return nullptr;
     }
-    return nullptr;
+    SubmissionEntry* const head =
+        m_submissionStack.exchange(nullptr, std::memory_order_seq_cst);
+    assert(head != ClosedSubmissions());
+    return head;
 }
 
 Cooperator::SubmissionEntry* Cooperator::ReverseSubmissions(SubmissionEntry* lifo) noexcept
@@ -729,15 +737,34 @@ void Cooperator::EndCompletionWait()
 
 void Cooperator::InvokeNotification(SubmissionEntry* entry)
 {
+    struct NotificationScope
+    {
+        bool& m_flag;
+        bool  m_prev;
+        explicit NotificationScope(bool& flag) noexcept : m_flag(flag), m_prev(flag)
+        {
+            m_flag = true;
+        }
+        ~NotificationScope() { m_flag = m_prev; }
+    } scope(m_inNotification);
+
+    Context* const caller = IsWakeContext(m_scheduled) ? nullptr : m_scheduled;
     auto destroy = entry->m_destroy;
-    entry->m_invoke(entry, m_scheduled);
+    entry->m_invoke(entry, caller);
     // The notification may publish retirement on another cooperator.
     destroy(entry);
 }
 
 void Cooperator::DrainSubmissions()
 {
-    if (!HasSubmissions(std::memory_order_acquire) &&
+    if (m_inFinalSubmissionDrain)
+    {
+        DrainRemainingSubmissions();
+        return;
+    }
+
+    if (m_drainingSubmissionsHead == nullptr &&
+        !HasSubmissions(std::memory_order_acquire) &&
         !m_eventfdNotified.load(std::memory_order_acquire))
     {
         return;
@@ -749,13 +776,37 @@ void Cooperator::DrainSubmissions()
     // either pushed before PopAllSubmissions() (and is drained right here) or relies on an
     // in-flight eventfd write that has not yet been consumed.
     //
-    m_eventfdNotified.store(false, std::memory_order_seq_cst);
-    SubmissionEntry* head = ReverseSubmissions(PopAllSubmissions());
-
-    while (head)
+    if (HasSubmissions(std::memory_order_acquire) ||
+        m_eventfdNotified.load(std::memory_order_acquire))
     {
-        auto* entry = head;
-        head = head->m_next;
+        m_eventfdNotified.store(false, std::memory_order_seq_cst);
+        if (SubmissionEntry* fresh = ReverseSubmissions(PopAllSubmissions()))
+        {
+            if (m_drainingSubmissionsHead == nullptr)
+            {
+                m_drainingSubmissionsHead = fresh;
+            }
+            else
+            {
+                SubmissionEntry* tail = m_drainingSubmissionsHead;
+                while (tail->m_next != nullptr)
+                {
+                    tail = tail->m_next;
+                }
+                tail->m_next = fresh;
+            }
+        }
+    }
+
+    // Advance m_drainingSubmissionsHead before each callback so an inline notification destructor
+    // (such as ~GuardedPassage or ~WatchSubscriber) waiting on a sibling wake later in the same
+    // detached batch can pump DrainSubmissions() re-entrantly without deadlocking.
+    //
+    while (m_drainingSubmissionsHead != nullptr)
+    {
+        auto* entry = m_drainingSubmissionsHead;
+        m_drainingSubmissionsHead = entry->m_next;
+        entry->m_next = nullptr;
         if (entry->m_inline)
         {
             InvokeNotification(entry);
@@ -807,6 +858,17 @@ void Cooperator::RefuseSubmission(SubmissionEntry* entry)
 
 void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
 {
+    struct ClearNotificationScope
+    {
+        bool& m_flag;
+        bool  m_prev;
+        explicit ClearNotificationScope(bool& flag) noexcept : m_flag(flag), m_prev(flag)
+        {
+            m_flag = false;
+        }
+        ~ClearNotificationScope() { m_flag = m_prev; }
+    } clearScope(m_inNotification);
+
     if (m_shutdownKillDone)
     {
         RefuseSubmission(entry);
@@ -886,12 +948,32 @@ void Cooperator::SpawnFromSubmission(SubmissionEntry* entry)
 
 void Cooperator::DrainRemainingSubmissions()
 {
+    bool const prevFinal = m_inFinalSubmissionDrain;
+    m_inFinalSubmissionDrain = true;
+
     m_eventfdNotified.store(false, std::memory_order_seq_cst);
-    SubmissionEntry* head = ReverseSubmissions(PopAllSubmissions());
-    while (head)
+    if (SubmissionEntry* fresh = ReverseSubmissions(PopAllSubmissions()))
     {
-        auto* entry = head;
-        head = head->m_next;
+        if (m_drainingSubmissionsHead == nullptr)
+        {
+            m_drainingSubmissionsHead = fresh;
+        }
+        else
+        {
+            SubmissionEntry* tail = m_drainingSubmissionsHead;
+            while (tail->m_next != nullptr)
+            {
+                tail = tail->m_next;
+            }
+            tail->m_next = fresh;
+        }
+    }
+
+    while (m_drainingSubmissionsHead != nullptr)
+    {
+        auto* entry = m_drainingSubmissionsHead;
+        m_drainingSubmissionsHead = entry->m_next;
+        entry->m_next = nullptr;
 
         if (entry->m_inline)
         {
@@ -901,6 +983,8 @@ void Cooperator::DrainRemainingSubmissions()
 
         RefuseSubmission(entry);
     }
+
+    m_inFinalSubmissionDrain = prevFinal;
 }
 
 void Cooperator::CloseAndDrainRemainingSubmissions()
@@ -1208,6 +1292,10 @@ void Cooperator::Launch()
         if (m_yielded.IsEmpty())
         {
             RcuQuiesce();
+            if (m_rcuRetireHead != nullptr) [[unlikely]]
+            {
+                RcuReclaimCompleted();
+            }
             m_uring.Poll();
 
             // Release any sleeps whose deadline has passed (the timer CQE, if it fired, was just
@@ -2028,8 +2116,17 @@ void Cooperator::EnterContext(Context* ctx)
     SanityCheck();
 #endif
 
-    // Prepare the new context's stack for first entry via ContextSwitch
+    // Prepare the new context's stack for first entry via ContextSwitch. If EnterContext was
+    // reached from a re-entrant bare-scheduler-stack DrainSubmissions() while a stackless
+    // ThunkScope (such as Dispatch) was on the native stack, clear m_inThunk for the spawned
+    // fiber's turn and restore it on return.
     //
+    bool const savedInThunk = isSelf ? m_inThunk : false;
+    if (isSelf)
+    {
+        m_inThunk = false;
+    }
+
     void* init_sp = ContextInit(ctx->m_segment.Top(), ctx);
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
     auto ret = ContextSwitch(save_sp, init_sp, 0);
@@ -2038,6 +2135,7 @@ void Cooperator::EnterContext(Context* ctx)
     if (isSelf)
     {
         HandleCooperatorResumption(static_cast<SchedulerJumpResult>(ret));
+        m_inThunk = savedInThunk;
     }
     else
     {

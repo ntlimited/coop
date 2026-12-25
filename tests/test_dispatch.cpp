@@ -14,9 +14,11 @@
 
 #include "coop/chan/passage.h"
 #include "coop/context.h"
+#include "coop/cooperative_destructor.h"
 #include "coop/cooperator.h"
 #include "coop/countdown_latch.h"
 #include "coop/dispatch.h"
+#include "coop/io/descriptor.h"
 #include "coop/perf/counters.h"
 #include "coop/self.h"
 #include "coop/signal.h"
@@ -750,4 +752,157 @@ TEST(PassageStacklessWakeTest, MultiProducerWakeReentrancyStress)
         static_cast<int64_t>(kItemsPerProducer) * (kItemsPerProducer + 1) / 2;
     EXPECT_EQ(receivedSum.load(std::memory_order_acquire), kProducers * expectedPerProducer);
     receiver.Shutdown();
+}
+
+namespace
+{
+
+struct PlainNonCooperativePayload
+{
+    std::string m_text{"plain"};
+    ~PlainNonCooperativePayload() = default;
+};
+
+struct ExpectedDescriptorLayout : coop::EmbeddedListHookups<ExpectedDescriptorLayout>
+{
+    coop::io::Uring* m_ring;
+    int32_t m_fd;
+    int m_registeredIndex;
+    int m_result;
+    bool m_owned;
+    uint8_t m_dontCacheState;
+    coop::EmbeddedList<coop::io::Handle> m_handles;
+};
+
+static_assert(sizeof(coop::io::Descriptor) == sizeof(ExpectedDescriptorLayout),
+              "CooperativeDestructor empty base mixin must add zero bytes to io::Descriptor");
+static_assert(coop::HasCooperativeDestructor<coop::io::Descriptor>);
+static_assert(coop::HasCooperativeDestructor<std::unique_ptr<coop::io::Descriptor>>);
+static_assert(coop::HasCooperativeDestructor<std::shared_ptr<coop::io::Descriptor>>);
+static_assert(coop::HasCooperativeDestructor<std::optional<coop::io::Descriptor>>);
+static_assert(!coop::HasCooperativeDestructor<int>);
+static_assert(!coop::HasCooperativeDestructor<std::string>);
+static_assert(!coop::HasCooperativeDestructor<PlainNonCooperativePayload>);
+static_assert(!coop::HasCooperativeDestructor<std::unique_ptr<PlainNonCooperativePayload>>);
+static_assert(!coop::HasCooperativeDestructor<std::shared_ptr<PlainNonCooperativePayload>>);
+
+} // end anonymous namespace
+
+TEST(DispatchTest, NamedLvalueNoexceptCallablesCompileAndExecute)
+{
+    coop::Cooperator target;
+    coop::Thread targetThread(&target);
+    ASSERT_TRUE(target.SubmitSync([](coop::Context*) {}));
+
+    // Named lvalue and const lvalue callables from an external OS thread.
+    //
+    int extSide = 0;
+    auto extVoidFn = [&]() noexcept { extSide += 10; };
+    EXPECT_TRUE(coop::Dispatch(&target, extVoidFn));
+    EXPECT_EQ(extSide, 10);
+
+    auto const extValFn = []() noexcept { return 42; };
+    auto extRes = coop::Dispatch(&target, extValFn);
+    ASSERT_TRUE(extRes);
+    EXPECT_EQ(*extRes, 42);
+
+    std::array<coop::Cooperator*, 1> singleTarget{&target};
+    int extAllSide = 0;
+    auto extIndexedFn = [&](size_t idx) noexcept { extAllSide += static_cast<int>(idx + 5); };
+    EXPECT_TRUE(coop::DispatchAll(singleTarget, extIndexedFn));
+    EXPECT_EQ(extAllSide, 5);
+
+    // Named lvalue callables from a cooperative Context across Dispatch, DispatchKill,
+    // DispatchAll, and DispatchAllKill.
+    //
+    test::RunInCooperator([&](coop::Context* ctx)
+    {
+        auto lvalueValFn = []() noexcept { return 777; };
+        auto r1 = coop::Dispatch(ctx, &target, lvalueValFn);
+        ASSERT_TRUE(r1);
+        EXPECT_EQ(*r1, 777);
+
+        auto r2 = coop::DispatchKill(ctx, &target, lvalueValFn);
+        ASSERT_TRUE(r2);
+        EXPECT_EQ(*r2, 777);
+
+        std::array<coop::Cooperator*, 2> bothTargets{ctx->GetCooperator(), &target};
+        std::array<int, 2> slots{0, 0};
+        auto indexedLvalue = [&](size_t idx, coop::Cooperator*) noexcept
+        {
+            slots[idx] = static_cast<int>((idx + 1) * 9);
+        };
+        EXPECT_TRUE(coop::DispatchAll(ctx, bothTargets, indexedLvalue));
+        EXPECT_EQ(slots[0], 9);
+        EXPECT_EQ(slots[1], 18);
+
+        auto allKillStatus = coop::DispatchAllKill(ctx, bothTargets, indexedLvalue);
+        EXPECT_EQ(allKillStatus, coop::DispatchStatus::Completed);
+    });
+
+    target.Shutdown();
+}
+
+TEST(PassageStacklessWakeTest, UnreadCooperativeDescriptorRetiresOnContextInsteadOfBareStack)
+{
+    // When a remote sender enqueues a unique_ptr<io::Descriptor> onto a Passage and the receiver
+    // onto a Passage and the receiver destroys the Passage and exits before yielding, State's
+    // final shared_ptr reference (m_wakeSelf) drops inside State::InvokeWake during the target
+    // cooperator's bare-stack submission drain (Scheduled() == nullptr). HasCooperativeDestructor
+    // must hand the dying State off to a cleanup Context* so ~Descriptor() submits io::Close
+    // cleanly without dereferencing a null Self() pointer.
+    //
+    for (int iter = 0; iter < 16; ++iter)
+    {
+        int pipeFds[2]{-1, -1};
+        ASSERT_EQ(::pipe(pipeFds), 0);
+
+        coop::Cooperator receiver;
+        coop::Thread receiverThread(&receiver);
+
+        std::binary_semaphore readyToSend(0);
+        std::binary_semaphore sentAndReleased(0);
+        std::unique_ptr<coop::io::Descriptor> writerDesc;
+        std::shared_ptr<coop::chan::Passage<std::unique_ptr<coop::io::Descriptor>, 16>>
+            passageHolder;
+
+        ASSERT_TRUE(receiver.Submit([&](coop::Context* ctx)
+        {
+            writerDesc = std::make_unique<coop::io::Descriptor>(pipeFds[1], receiver.GetUring());
+            passageHolder =
+                std::make_shared<coop::chan::Passage<std::unique_ptr<coop::io::Descriptor>, 16>>(
+                    ctx, &receiver);
+            readyToSend.release();
+
+            // Wait on the OS thread without yielding so DrainSubmissions does NOT run while ctx
+            // is alive, then drop the receiver's Passage reference and exit ctx immediately.
+            //
+            sentAndReleased.acquire();
+            passageHolder.reset();
+        }));
+
+        readyToSend.acquire();
+        std::thread externalSender([&]
+        {
+            // Keep only a raw pointer so m_wakeSelf in the queued wake entry becomes the sole
+            // remaining owner of State once the receiver fiber drops passageHolder.
+            //
+            auto* rawPassage = passageHolder.get();
+            EXPECT_TRUE(rawPassage->Send(std::move(writerDesc)));
+            sentAndReleased.release();
+        });
+        externalSender.join();
+
+        // Trigger another wake turn and verify ~Descriptor() closed pipeFds[1] cleanly via EOF on
+        // the read end pipeFds[0].
+        //
+        ASSERT_TRUE(receiver.SubmitSync([](coop::Context*) {}));
+
+        char byte = 0;
+        ssize_t const n = ::read(pipeFds[0], &byte, 1);
+        EXPECT_EQ(n, 0) << "pipe write end must be closed by cooperative ~Descriptor()";
+        ::close(pipeFds[0]);
+
+        receiver.Shutdown();
+    }
 }

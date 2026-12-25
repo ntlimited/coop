@@ -1,5 +1,6 @@
 #pragma once
 
+#include "coop/cooperative_destructor.h"
 #include "coop/detail/embedded_list.h"
 
 namespace coop
@@ -28,7 +29,7 @@ inline constexpr Borrowed borrowed;
 // usage with being a largely passive set of state that is passed into methods which actually do the
 // work (see operations.h)
 //
-struct Descriptor : EmbeddedListHookups<Descriptor>
+struct Descriptor : EmbeddedListHookups<Descriptor>, CooperativeDestructor
 {
     Descriptor(int fd, Uring* ring = GetUring());
     Descriptor(Registered, int fd, Uring* ring = GetUring());

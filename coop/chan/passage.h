@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "coop/cooperative_destructor.h"
 #include "coop/coordinate_with.h"
 #include "coop/coordinator.h"
 #include "coop/cooperator.h"
@@ -301,7 +302,8 @@ struct BasicPassage
         {
             auto* state = static_cast<WakeEntry*>(entry)->m_owner;
             std::shared_ptr<State> self = std::move(state->m_wakeSelf);
-            self->m_wakePending.store(false, std::memory_order_seq_cst);
+            self->m_wakePending.store(false, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             bool force = false;
             if (self->m_forceRelease.load(std::memory_order_acquire)) [[unlikely]]
             {
@@ -319,6 +321,41 @@ struct BasicPassage
                 && self->m_recv.IsHeld())
             {
                 self->m_recv.Release(ctx, false);
+            }
+
+            if constexpr (coop::HasCooperativeDestructor<T>)
+            {
+                // If the receiver already dropped its BasicPassage handle, `self` may be the
+                // final owner of unread cooperative resources (such as io::Descriptor) while
+                // running on the bare scheduler stack (ctx == nullptr) or inside a non-yielding
+                // scope/drainer. Hand the dying State off to a real Context* on m_target so ~T()
+                // executes with a valid coop::Self().
+                //
+                if (self->m_target->RcuSlotIndex() >= 0 &&
+                    !coop::CanYield() &&
+                    self.use_count() == 1)
+                {
+                    if (self->m_target->Scheduled() == nullptr)
+                    {
+                        self->m_target->Spawn(
+                            [hold = std::move(self)](Context*) mutable
+                            {
+                                hold.reset();
+                            });
+                    }
+                    else
+                    {
+                        SpawnConfiguration cfg = s_defaultConfiguration;
+                        cfg.defer = true;
+                        cfg.detached = !self->m_target->IsShuttingDown();
+                        self->m_target->Spawn(
+                            cfg,
+                            [hold = std::move(self)](Context*) mutable
+                            {
+                                hold.reset();
+                            });
+                    }
+                }
             }
         }
 
@@ -389,7 +426,7 @@ bool BasicPassage<T, N, Ring>::SubmitWake(
     }
 
     state->m_wakeSelf = state;
-    if (!target->PostNotification(&state->m_wakeEntry))
+    if (!target->PostCompletionNotification(&state->m_wakeEntry))
     {
         state->m_wakeSelf.reset();
         state->m_wakePending.store(false, std::memory_order_seq_cst);
@@ -551,7 +588,8 @@ bool BasicPassage<T, N, Ring>::Recv(T& value)
 
         if (!m_state->m_consumerWaiting.load(std::memory_order_relaxed))
         {
-            m_state->m_consumerWaiting.store(true, std::memory_order_seq_cst);
+            m_state->m_consumerWaiting.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             if (TryRecv(value))
                 return true;
             if (m_state->m_shutdown.load(std::memory_order_acquire))

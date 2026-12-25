@@ -286,9 +286,11 @@ TEST(WatchTest, MoveOnlyPayloadInPlaceEmplaceAndExactRetirementCounts)
                         TrackedMoveOnlyConfig(i, i * 10, &live, &destroyed));
                     EXPECT_EQ(v, i + 1);
                 }
-                // Single-cooperator Publish runs Retire + PollReclaim, immediately reclaiming
-                // the superseded snapshot.
+                // Publish/Emplace does not force RcuQuiesce() inline (which would break outer
+                // rcu::Guard critical sections in NDEBUG release builds); explicit PollReclaim()
+                // outside any rcu::Guard reclaims the superseded snapshot immediately.
                 //
+                EXPECT_EQ(coop::rcu::PollReclaim(), 1u);
                 EXPECT_EQ(live.load(std::memory_order_relaxed), 1u);
                 EXPECT_EQ(destroyed.load(std::memory_order_relaxed), i);
             }
@@ -296,8 +298,10 @@ TEST(WatchTest, MoveOnlyPayloadInPlaceEmplaceAndExactRetirementCounts)
             (void)ctx;
         }
 
-        // ~Watch() reclaims the final snapshot synchronously before returning.
+        // ~Watch() retires the final snapshot onto the cooperator's RCU retire list without
+        // forcing an inline RcuQuiesce(); PollReclaim() (or the next scheduler turn) reclaims it.
         //
+        EXPECT_EQ(coop::rcu::PollReclaim(), 1u);
         EXPECT_EQ(live.load(std::memory_order_relaxed), 0u);
         EXPECT_EQ(destroyed.load(std::memory_order_relaxed), 65u);
     });
@@ -1518,5 +1522,345 @@ TEST(SingleFlightTest, AdversarialMultiKeyContentionWithKillsAndForgets)
 
         EXPECT_GT(totalCompleted, 0u);
     });
+}
+
+TEST(SingleFlightTest, KilledDoFollowerIsPromotedWhenDoKillLeaderCancels)
+{
+    // Context A leads via DoKill(key) and Contexts B and C join via unconditional Do(key). All
+    // via unconditional Do(key). All three contexts are killed mid-flight (e.g., during shutdown).
+    // When A's DoKill cancels, HandoffOrAbortOnLeaderCancel MUST promote unconditional waiter B
+    // (never marking B or C as NodeState::Aborted) so B executes its callable and shares the
+    // constructed result with C.
+    //
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        coop::SingleFlight<int, NonDefaultValue> sf;
+        coop::Coordinator leaderEntered(ctx);
+        coop::Context::Handle hLeader;
+        coop::Context::Handle hDo1;
+        coop::Context::Handle hDo2;
+
+        coop::SingleFlightStatus leaderStatus = coop::SingleFlightStatus::Completed;
+        bool do1Ok = false, do1Led = false, do1Shared = false;
+        int do1Sum = 0;
+        bool do2Ok = false, do2Led = true, do2Shared = false;
+        int do2Sum = 0;
+
+        ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* c)
+        {
+            coop::Coordinator park(c);
+            auto r = sf.DoKill(c, 7,
+                [&](coop::Context* lc) -> std::optional<NonDefaultValue>
+                {
+                    leaderEntered.Release(lc, false);
+                    auto w = coop::CoordinateWithKill(lc, &park);
+                    if (w.Killed())
+                    {
+                        return std::nullopt;
+                    }
+                    return NonDefaultValue(1, 2);
+                });
+            leaderStatus = r.Status();
+        }, &hLeader));
+
+        leaderEntered.Acquire(ctx);
+        leaderEntered.Release(ctx, false);
+
+        ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* c)
+        {
+            auto r = sf.Do(c, 7, [](coop::Context* lc)
+            {
+                EXPECT_TRUE(lc->IsKilled());
+                return NonDefaultValue(400, 20);
+            });
+            do1Ok = r.Ok();
+            do1Led = r.Led();
+            do1Shared = r.Shared();
+            if (r)
+            {
+                do1Sum = r->m_x + r->m_y;
+            }
+        }, &hDo1));
+
+        ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* c)
+        {
+            auto r = sf.Do(c, 7, [] { return NonDefaultValue(900, 99); });
+            do2Ok = r.Ok();
+            do2Led = r.Led();
+            do2Shared = r.Shared();
+            if (r)
+            {
+                do2Sum = r->m_x + r->m_y;
+            }
+        }, &hDo2));
+
+        while (ctx->GetCooperator()->YieldedCount() > 0)
+        {
+            ctx->Yield(true);
+        }
+
+        // Kill both unconditional Do() followers BEFORE killing the DoKill leader!
+        //
+        hDo1.Kill();
+        hDo2.Kill();
+        hLeader.Kill();
+        ctx->JoinChildren();
+
+        EXPECT_EQ(leaderStatus, coop::SingleFlightStatus::Cancelled);
+        EXPECT_TRUE(do1Ok);
+        EXPECT_TRUE(do1Led);
+        EXPECT_TRUE(do1Shared);
+        EXPECT_EQ(do1Sum, 420);
+        EXPECT_TRUE(do2Ok);
+        EXPECT_FALSE(do2Led);
+        EXPECT_TRUE(do2Shared);
+        EXPECT_EQ(do2Sum, 420);
+        EXPECT_EQ(sf.InFlight(), 0u);
+    });
+}
+
+TEST(WatchTest, UnconditionalWaitChangedCompletesDuringShutdownViaRemotePublishAndClose)
+{
+    // A subscriber parked in unconditional WaitChanged() on cooperator B must hold a registered
+    // cooperator B must hold a registered completion wait (preventing FailShutdownInvariant) and
+    // receive PostCompletionNotification wakes from remote Publish() and Close() after
+    // B.Shutdown() has already begun.
+    //
+    coop::chan::Watch<int> watch(1);
+    std::binary_semaphore subParked(0);
+    std::atomic<int> observedAfterShutdown{0};
+    std::atomic<bool> exitedCleanly{false};
+
+    {
+        coop::Cooperator subCoop;
+        coop::Thread subThread(&subCoop);
+
+        ASSERT_TRUE(subCoop.Submit([&](coop::Context* ctx)
+        {
+            coop::chan::WatchSubscriber<int> sub(watch, ctx);
+            subParked.release();
+
+            ASSERT_TRUE(sub.WaitChanged(ctx));
+            sub.Read([&](int const& v)
+            {
+                observedAfterShutdown.store(v, std::memory_order_release);
+            });
+
+            EXPECT_FALSE(sub.WaitChanged(ctx));
+            exitedCleanly.store(true, std::memory_order_release);
+        }));
+
+        subParked.acquire();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        // Begin shutdown on subCoop BEFORE publishing or closing the watch!
+        //
+        subCoop.Shutdown();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        watch.Publish(2026);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        watch.Close();
+    }
+
+    EXPECT_EQ(observedAfterShutdown.load(std::memory_order_acquire), 2026);
+    EXPECT_TRUE(exitedCleanly.load(std::memory_order_acquire));
+}
+
+TEST(WatchTest, PublishAndDestructionInsideOuterRcuGuardNeverPrematurelyQuiesceCaller)
+{
+    // In NDEBUG release builds, InNoYieldScope() is false even inside an active rcu::Guard.
+    // inside an active rcu::Guard. Calling Watch::Publish() or ~Watch() while holding an outer
+    // rcu::Guard on another RCU-protected pointer must NEVER call RcuQuiesce() or Synchronize(),
+    // which would allow a sibling cooperator to reclaim the outer RCU object mid-read.
+    //
+    struct OuterRcuObject : coop::rcu::RetireEntry
+    {
+        uint64_t m_magic{0x1122334455667788ULL};
+        std::atomic<bool>* m_reclaimed;
+
+        explicit OuterRcuObject(std::atomic<bool>* flag) noexcept : m_reclaimed(flag)
+        {
+            m_reclaim = [](coop::rcu::RetireEntry* base) noexcept
+            {
+                auto* self = static_cast<OuterRcuObject*>(base);
+                self->m_magic = 0xDEADDEADDEADDEADULL;
+                self->m_reclaimed->store(true, std::memory_order_release);
+                delete self;
+            };
+        }
+    };
+
+    std::atomic<bool> outerReclaimed{false};
+    std::atomic<OuterRcuObject*> outerRoot{new OuterRcuObject(&outerReclaimed)};
+    std::binary_semaphore guardEntered(0);
+    std::binary_semaphore writerRetired(0);
+    std::binary_semaphore guardExited(0);
+
+    coop::Cooperator readerCoop;
+    coop::Cooperator writerCoop;
+    coop::Thread readerThread(&readerCoop);
+    coop::Thread writerThread(&writerCoop);
+
+    auto innerWatch = std::make_unique<coop::chan::Watch<int>>(10);
+
+    ASSERT_TRUE(readerCoop.Submit([&](coop::Context*)
+    {
+        {
+            coop::rcu::Guard outerGuard;
+            OuterRcuObject const* snap = coop::rcu::Load(outerRoot, outerGuard);
+            ASSERT_NE(snap, nullptr);
+            EXPECT_EQ(snap->m_magic, 0x1122334455667788ULL);
+
+            guardEntered.release();
+            writerRetired.acquire();
+
+            // Execute Watch::Publish and ~Watch() WHILE holding outerGuard after writerCoop has
+            // already retired `snap`! If either call invoked RcuQuiesce(), writerCoop could
+            // immediately reclaim `snap` while outerGuard is still live!
+            //
+            innerWatch->Publish(20);
+            innerWatch->Publish(30);
+            innerWatch.reset();
+
+            // Give writerCoop's polling loop ample opportunity to reclaim if readerCoop's RCU
+            // slot had erroneously advanced.
+            //
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            EXPECT_FALSE(outerReclaimed.load(std::memory_order_acquire));
+            EXPECT_EQ(snap->m_magic, 0x1122334455667788ULL);
+        }
+        guardExited.release();
+    }));
+
+    ASSERT_TRUE(writerCoop.Submit([&](coop::Context* wCtx)
+    {
+        guardEntered.acquire();
+        auto* displaced = coop::rcu::Exchange(outerRoot, new OuterRcuObject(&outerReclaimed));
+        coop::rcu::Retire(displaced);
+        writerRetired.release();
+
+        while (!outerReclaimed.load(std::memory_order_acquire))
+        {
+            (void)coop::rcu::PollReclaim();
+            wCtx->Yield(true);
+        }
+    }));
+
+    guardExited.acquire();
+    // Force readerCoop through a real scheduler quiescent turn so writerCoop finishes reclaiming.
+    //
+    ASSERT_TRUE(readerCoop.SubmitSync([](coop::Context* c) { c->Yield(true); }));
+    while (!outerReclaimed.load(std::memory_order_acquire))
+    {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+
+    readerCoop.Shutdown();
+    writerCoop.Shutdown();
+    delete outerRoot.load(std::memory_order_relaxed);
+}
+
+TEST(WatchTest, SubscriberDestructionInsideInlineNotificationDrainsSiblingBatchWake)
+{
+    // Destroying a WatchSubscriber on its owner thread from an inline notification callback
+    // inline notification callback (Scheduled() == nullptr) while a cross-thread wake for that
+    // subscriber sits later in the same detached batch must pump DrainSubmissions() re-entrantly
+    // instead of sleeping forever on its own thread.
+    //
+    struct SubInlineDestroyer : coop::SubmissionEntry
+    {
+        std::unique_ptr<coop::chan::WatchSubscriber<int>>* m_sub;
+        std::binary_semaphore* m_done;
+
+        SubInlineDestroyer(
+            std::unique_ptr<coop::chan::WatchSubscriber<int>>* s,
+            std::binary_semaphore* d) noexcept
+        : m_sub(s)
+        , m_done(d)
+        {
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context* scheduled)
+            {
+                auto* self = static_cast<SubInlineDestroyer*>(e);
+                EXPECT_EQ(scheduled, nullptr);
+                EXPECT_FALSE(coop::CanYield());
+                self->m_sub->reset();
+                self->m_done->release();
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    coop::chan::Watch<int> watch(1);
+    coop::CooperatorConfiguration directCfg = coop::s_defaultCooperatorConfiguration;
+    directCfg.directYield = true;
+    directCfg.directYieldBudget = 64;
+    directCfg.ioPresentLimit = 0; // direct switches do not poll or drain submissions mid-turn
+
+    coop::Cooperator directOwner(directCfg);
+    coop::Thread directThread(&directOwner);
+    std::unique_ptr<coop::chan::WatchSubscriber<int>> directSub;
+
+    std::binary_semaphore step1SubArmed(0);
+    std::binary_semaphore step2ExternalPublished(0);
+    std::binary_semaphore step3SubFiberExited(0);
+    std::binary_semaphore step4BatchQueued(0);
+    std::binary_semaphore directDestroyDone(0);
+
+    SubInlineDestroyer directDestroyer(&directSub, &directDestroyDone);
+
+    ASSERT_TRUE(directOwner.Submit([&](coop::Context* root)
+    {
+        directSub = std::make_unique<coop::chan::WatchSubscriber<int>>(watch, root);
+        coop::Context::Handle waiterHandle;
+
+        ASSERT_TRUE(directOwner.Spawn([&](coop::Context* waiter)
+        {
+            (void)directSub->WaitChangedKill(waiter);
+        }, &waiterHandle));
+
+        // Direct-switch into waiter so waiter arms m_waiting = true and blocks back to root
+        // without running DrainSubmissions().
+        //
+        root->Yield(true);
+        step1SubArmed.release();
+
+        // Hold root on the OS thread while external thread posts [E1 = directDestroyer,
+        // E2 = watch.Publish] onto directOwner's submission stack in that FIFO order.
+        //
+        step2ExternalPublished.acquire();
+
+        // Cancel and join waiter via direct switches so no context remains parked on directSub
+        // when root returns to the scheduler loop's DrainSubmissions().
+        //
+        waiterHandle.Kill();
+        root->JoinChildren();
+        step3SubFiberExited.release();
+        step4BatchQueued.acquire();
+    }));
+
+    coop::Cooperator publisherCoop;
+    coop::Thread publisherThread(&publisherCoop);
+
+    step1SubArmed.acquire();
+    ASSERT_TRUE(directOwner.PostNotification(&directDestroyer));
+    // Publish from a peer cooperator (asynchronous rcu::Retire) so E2 (directSub->m_wakeEntry)
+    // is queued behind E1 (directDestroyer) while directOwner's OS thread is held on
+    // step2ExternalPublished; keep publisherCoop alive until directOwner resumes so
+    // ~Cooperator()'s RcuTeardown does not wait on the frozen directOwner thread.
+    //
+    ASSERT_TRUE(publisherCoop.SubmitSync([&](coop::Context*)
+    {
+        watch.Publish(99);
+    }));
+    step2ExternalPublished.release();
+
+    step3SubFiberExited.acquire();
+    step4BatchQueued.release();
+
+    directDestroyDone.acquire();
+    directOwner.Shutdown();
+    publisherCoop.Shutdown();
 }
 

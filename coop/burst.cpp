@@ -210,22 +210,17 @@ bool DetectAmx() noexcept
 //     extended vector state) back to INIT (XINUSE == 0) in one instruction without touching x87
 //     or XMM0..XMM15, preserving the thread's live MXCSR at offset 24 via stmxcsr.
 //
-__attribute__((noinline, target("xsave,avx512f")))
+__attribute__((noinline, no_sanitize("address"), target("xsave,avx512f")))
 void ScrubAvx512State() noexcept
 {
-    struct RawInitXSaveSlot
-    {
-        uint8_t raw[576 + 64]{};
-
-        uint8_t* Aligned() noexcept
-        {
-            uintptr_t const p = (reinterpret_cast<uintptr_t>(raw) + 63u) & ~uintptr_t(63u);
-            return reinterpret_cast<uint8_t*>(p);
-        }
-    };
-
-    static thread_local RawInitXSaveSlot s_initSlot{};
-    uint8_t* const area = s_initSlot.Aligned();
+    // Standard-form XRSTOR with XSTATE_BV == 0 and XCOMP_BV == 0 in the 64-byte XSAVE header
+    // (bytes 512..575) initializes every RFBM-selected component from hardware INIT state without
+    // reading extended bytes >= 576, reading only MXCSR (bytes 24..27) and the XSAVE header.
+    // Stack-allocate the 64-byte-aligned 576-byte frame so zero thread_local storage is used.
+    //
+    uint8_t raw[576 + 64]{};
+    uintptr_t const p = (reinterpret_cast<uintptr_t>(raw) + 63u) & ~uintptr_t(63u);
+    uint8_t* const area = reinterpret_cast<uint8_t*>(p);
     uint32_t const maskLo = 0xE4u;
     uint32_t const maskHi = 0u;
     __asm__ __volatile__(

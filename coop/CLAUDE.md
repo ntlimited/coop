@@ -22,7 +22,10 @@ stack memory.
 
 **2 MiB hugepage arena slabs & guard pages**: In uninstrumented debug builds, `guardPages`
 defaults on so every segment is surrounded by `PROT_NONE` guard pages. In release and ASan
-builds, `guardPages` defaults off and unguarded segments up to 256KB are sub-allocated out of
+builds, `guardPages` defaults off and unguarded segments allocate via aligned heap storage by
+default (`useHugepageSlabs = false`) so short-lived cooperators avoid 2 MiB THP page-zeroing
+latency. Long-lived cooperators can opt into `CooperatorConfiguration::useHugepageSlabs = true`
+(or `stackPool.useHugepageSlabs = true`) to sub-allocate unguarded segments up to 256KB out of
 lazily mapped 2 MiB-aligned `MADV_HUGEPAGE` slabs (`Slab` metadata lives out-of-line so the
 hugepage itself stays clean and aligned). Slab carving per bucket is bounded to twice its
 retention cap so steady-state working sets share contiguous 2 MiB hugepage TLB entries while

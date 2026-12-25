@@ -12,8 +12,10 @@ namespace coop
 //
 // In uninstrumented debug builds, every stack segment is surrounded by PROT_NONE guard pages
 // by default so stack overflow traps at the exact offending instruction. In release and
-// AddressSanitizer builds, guard pages default off so hot stacks up to 256 KiB pack into
-// 2 MiB-aligned MADV_HUGEPAGE slabs for DTLB locality without per-segment VMA fragmentation.
+// AddressSanitizer builds, guard pages default off and unguarded segments allocate via aligned
+// heap blocks by default so short-lived Cooperator instances never pay 2 MiB THP page-zeroing
+// faults. Long-lived server/engine cooperators can opt into 2 MiB-aligned MADV_HUGEPAGE slabs
+// (useHugepageSlabs = true) for DTLB locality without per-segment VMA fragmentation.
 // Release deployments with variable or deep call chains can opt all stacks (guardPages = true)
 // or only large stacks (guardPageMinStackSize > 0) back into PROT_NONE guard pages, and scale
 // per-bucket idle retention up or down to match workload concurrency.
@@ -49,6 +51,12 @@ struct StackPoolConfiguration
     // within (maxRetainedBytesPerBucket << retentionShift), bounded by MAX_RING_CAPACITY.
     //
     size_t maxRetainedBytesPerBucket = 0;
+
+    // Sub-allocate unguarded stack segments (up to 256 KiB) out of lazily-mapped 2 MiB-aligned
+    // MADV_HUGEPAGE arena slabs. Opt-in (false by default) so short-lived cooperators avoid
+    // 2 MiB THP first-touch page-zeroing latency; enable for long-lived server cooperators.
+    //
+    bool useHugepageSlabs = false;
 };
 
 // A size-class allocator for context stack segments, owned by Cooperator (single-threaded, no

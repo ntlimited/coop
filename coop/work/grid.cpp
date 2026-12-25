@@ -94,26 +94,63 @@ void Participation::FinishContextWakeCycle(bool spawnAllowed) noexcept
     }
 }
 
-Grid::~Grid()
+void Grid::DrainShardErgs(int shard) noexcept
 {
-    if (m_parts)
+    static constexpr size_t kDrainBatch = 16;
+    Erg* batch[kDrainBatch];
+    uint64_t callerPulls = 0;
+
+    while (const size_t n = m_shards.DrainBatch(shard, batch, kDrainBatch))
     {
-        for (int i = 0; i < m_n; ++i)
+        for (size_t i = 0; i < n; ++i)
         {
-            m_parts[i].CancelContextInbox();
+            Erg* e = batch[i];
+            if (!e->m_stealerOwned)
+            {
+                try
+                {
+                    RunErg(e);
+                }
+                catch (...)
+                {
+                    ::coop::detail::ReportUnhandledException("grid work item");
+                }
+                ++callerPulls;
+            }
+            else
+            {
+                detail::DestroyErg(e, e->m_poolClass);
+            }
         }
     }
+
+    if (callerPulls != 0 && m_stats)
+    {
+        m_stats[shard].pulls.fetch_add(callerPulls, std::memory_order_relaxed);
+    }
+}
+
+void Grid::DrainAllShards() noexcept
+{
+    if (!m_parts)
+    {
+        return;
+    }
+    for (int i = 0; i < m_n; ++i)
+    {
+        m_parts[i].CancelContextInbox();
+        DrainShardErgs(i);
+    }
+}
+
+Grid::~Grid()
+{
+    DrainAllShards();
 }
 
 void Grid::Init(int n, time::Interval recheckMin, time::Interval recheckMax, int idleGrowAfter)
 {
-    if (m_parts)
-    {
-        for (int i = 0; i < m_n; ++i)
-        {
-            m_parts[i].CancelContextInbox();
-        }
-    }
+    DrainAllShards();
     m_recheckMin = recheckMin;
     m_recheckMax = recheckMax;
     m_idleGrowAfter = idleGrowAfter;
@@ -206,6 +243,7 @@ void Grid::Join(Cooperator* co)
         part->numaNode.store(owner->NumaNode(), std::memory_order_relaxed);
         part->llcId.store(GetTopology().LlcForCpu(owner->CpuId()), std::memory_order_relaxed);
         owner->m_participation = part;
+        part->stealerActive.store(true, std::memory_order_release);
         self->m_ready.fetch_add(1, std::memory_order_release);
         static constexpr SpawnConfiguration daemonConfig = {
             .priority = 0,
@@ -214,10 +252,13 @@ void Grid::Join(Cooperator* co)
             .defer = false,
             .detached = true,
         };
-        owner->Spawn(daemonConfig, [self, sIdx](Context* s)
+        if (!owner->Spawn(daemonConfig, [self, sIdx](Context* s)
         {
             self->StealerLoop(s, sIdx);
-        });
+        }))
+        {
+            part->stealerActive.store(false, std::memory_order_release);
+        }
     };
     p->joinEntry.m_destroy = [](SubmissionEntry*) {};
 
@@ -730,6 +771,13 @@ void Grid::StealerLoop(Context* ctx, int shard)
     {
         m_parkedMask.fetch_and(~myBit, std::memory_order_relaxed);
     }
+
+    // Drain remaining Ergs queued on this shard before exiting: caller-owned Ergs (ParallelFor,
+    // Ask, reusable pipelines) must run so unconditional CountdownLatches never hang during
+    // shutdown, and stealer-owned Shed closures must destroy/recycle cleanly without leaking.
+    //
+    m_parts[shard].stealerActive.store(false, std::memory_order_release);
+    DrainShardErgs(shard);
 }
 
 } // end namespace work

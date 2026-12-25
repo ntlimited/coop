@@ -1378,3 +1378,278 @@ TEST(GuardedPassageTest, ImmediateDestructionWhileWakeNotificationInFlightIsSafe
     EXPECT_GT(observedInFlightOnDestroy.load(std::memory_order_acquire), 0u);
 }
 
+TEST(GuardedPassageTest, ForcedMembarrierFallbackPreEnablesWakeAndDeliversAllWakes)
+{
+    struct FallbackGuard
+    {
+        FallbackGuard() noexcept
+        {
+            coop::chan::detail::SetForceMembarrierUnavailableForTesting(true);
+        }
+        ~FallbackGuard() noexcept
+        {
+            coop::chan::detail::SetForceMembarrierUnavailableForTesting(false);
+        }
+    } fallbackGuard;
+
+    EXPECT_FALSE(coop::chan::detail::MembarrierAvailable());
+
+    FixedGuardedPassage<int, 2> passage;
+    EXPECT_TRUE(passage.IsWakeEnabled());
+
+    RecvSide<int> recv(passage);
+    SendSide<int> send(passage);
+
+    std::atomic<int> receivedSum{0};
+    constexpr int kCount = 128;
+
+    {
+        coop::Cooperator prodCoop;
+        coop::Cooperator consCoop;
+        coop::Thread prodThread(&prodCoop);
+        coop::Thread consThread(&consCoop);
+
+        consCoop.Submit([&, recv = std::move(recv)](coop::Context* cCtx) mutable
+        {
+            {
+                auto localRecv = std::move(recv);
+                int sum = 0;
+                int v = 0;
+                while (localRecv.Pop(cCtx, v))
+                {
+                    sum += v;
+                }
+                receivedSum.store(sum, std::memory_order_release);
+            }
+            cCtx->GetCooperator()->Shutdown();
+        });
+
+        prodCoop.Submit([&, send = std::move(send)](coop::Context* pCtx) mutable
+        {
+            {
+                auto localSend = std::move(send);
+                for (int i = 1; i <= kCount; ++i)
+                {
+                    ASSERT_TRUE(localSend.Push(pCtx, i));
+                    if ((i & 3) == 0)
+                    {
+                        pCtx->Yield(true);
+                    }
+                }
+            }
+            pCtx->GetCooperator()->Shutdown();
+        });
+    }
+
+    EXPECT_EQ(receivedSum.load(std::memory_order_acquire), kCount * (kCount + 1) / 2);
+}
+
+TEST(GuardedPassageTest, UnconditionalPopAndPushCompleteCleanlyDuringTargetCooperatorShutdown)
+{
+    // An unconditional Pop or Push entered during (or prior to) Cooperator::Shutdown() must
+    // Cooperator::Shutdown() must register a completion wait (preventing FailShutdownInvariant)
+    // and still receive remote PostCompletionNotification wakes from peer data or teardown.
+    //
+    {
+        FixedGuardedPassage<int, 2> passage;
+        RecvSide<int> recv(passage);
+        SendSide<int> send(passage);
+
+        std::binary_semaphore consumerParked(0);
+        std::atomic<int> poppedValue{-1};
+        std::atomic<bool> observedEof{false};
+
+        coop::Cooperator consCoop;
+        coop::Thread consThread(&consCoop);
+
+        ASSERT_TRUE(consCoop.Submit([&, recv = std::move(recv)](coop::Context* cCtx) mutable
+        {
+            auto localRecv = std::move(recv);
+            consumerParked.release();
+            int v = 0;
+            ASSERT_TRUE(localRecv.Pop(cCtx, v));
+            poppedValue.store(v, std::memory_order_release);
+            EXPECT_FALSE(localRecv.Pop(cCtx, v));
+            observedEof.store(true, std::memory_order_release);
+        }));
+
+        consumerParked.acquire();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        // Request Shutdown() on consCoop BEFORE remote peer pushes or tears down SendSide!
+        //
+        consCoop.Shutdown();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        {
+            auto localSend = std::move(send);
+            ASSERT_TRUE(localSend.TryPush(777));
+            // ~SendSide tears down and posts EOF completion wake to shutting-down consCoop.
+        }
+    }
+
+    // Symmetric full-ring SendSide::Push satisfied by remote RecvSide teardown after
+    // prodCoop.Shutdown() is requested.
+    //
+    {
+        FixedGuardedPassage<int, 1> passage;
+        RecvSide<int> recv(passage);
+        SendSide<int> send(passage);
+        ASSERT_TRUE(send.TryPush(1));
+
+        std::binary_semaphore producerParked(0);
+        std::atomic<bool> pushReturnedFalse{false};
+
+        coop::Cooperator prodCoop;
+        coop::Thread prodThread(&prodCoop);
+
+        ASSERT_TRUE(prodCoop.Submit([&, send = std::move(send)](coop::Context* pCtx) mutable
+        {
+            auto localSend = std::move(send);
+            producerParked.release();
+            bool const ok = localSend.Push(pCtx, 2);
+            pushReturnedFalse.store(!ok, std::memory_order_release);
+        }));
+
+        producerParked.acquire();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        prodCoop.Shutdown();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+        {
+            auto localRecv = std::move(recv);
+        }
+        // ~Thread joins prodCoop cleanly once remote ~RecvSide wakes the unconditional Push.
+    }
+}
+
+TEST(GuardedPassageTest, InlineNotificationTeardownAndCancelWakePreventDanglingDoorbellAccess)
+{
+    // Part 1: destroy FixedGuardedPassage inside an inline notification callback on the bare
+    // the bare scheduler stack (Scheduled() == nullptr) while the passage's own wake entry sits
+    // later in the very same detached submission batch. Re-entrant DrainSubmissions() must drain
+    // the wake immediately without hitting the 5-second destructor timeout.
+    //
+    {
+        coop::Cooperator owner;
+        coop::Thread ownerThread(&owner);
+        ASSERT_TRUE(owner.SubmitSync([](coop::Context*) {}));
+
+        std::binary_semaphore holdOwner(0);
+        std::binary_semaphore ownerHeld(0);
+        ASSERT_TRUE(owner.Submit([&](coop::Context*)
+        {
+            ownerHeld.release();
+            holdOwner.acquire();
+        }));
+        ownerHeld.acquire();
+
+        auto passage = std::make_unique<FixedGuardedPassage<int, 2>>();
+        auto recv = std::make_unique<RecvSide<int>>(*passage);
+        auto send = std::make_unique<SendSide<int>>(*passage);
+
+        ASSERT_TRUE(owner.Submit([&](coop::Context*) {}));
+
+        // Bind and arm on owner first? Even better: construct & arm on owner before holding owner!
+        //
+        holdOwner.release();
+        ASSERT_TRUE(owner.SubmitSync([&](coop::Context* ctx)
+        {
+            static coop::Coordinator persistentDoorbell;
+            recv->BindWake(ctx, &persistentDoorbell);
+            ASSERT_FALSE(recv->ArmWake());
+        }));
+
+        // Now hold owner's OS thread so both our inline destroyer notification (E1) and the
+        // passage's cross-thread wake notification (E2) accumulate in the SAME detached batch!
+        //
+        std::binary_semaphore holdBatch(0);
+        std::binary_semaphore batchReady(0);
+        ASSERT_TRUE(owner.Submit([&](coop::Context*)
+        {
+            batchReady.release();
+            holdBatch.acquire();
+        }));
+        batchReady.acquire();
+
+        std::binary_semaphore destroyedDone(0);
+        struct InlineDestroyer : coop::SubmissionEntry
+        {
+            std::unique_ptr<RecvSide<int>>* m_recv;
+            std::unique_ptr<FixedGuardedPassage<int, 2>>* m_passage;
+            std::binary_semaphore* m_done;
+
+            InlineDestroyer(
+                std::unique_ptr<RecvSide<int>>* r,
+                std::unique_ptr<FixedGuardedPassage<int, 2>>* p,
+                std::binary_semaphore* d) noexcept
+            : m_recv(r)
+            , m_passage(p)
+            , m_done(d)
+            {
+                m_inline = true;
+                m_invoke = [](coop::SubmissionEntry* e, coop::Context* scheduled)
+                {
+                    auto* self = static_cast<InlineDestroyer*>(e);
+                    EXPECT_EQ(scheduled, nullptr);
+                    EXPECT_FALSE(coop::CanYield());
+                    self->m_recv->reset();
+                    self->m_passage->reset();
+                    self->m_done->release();
+                };
+                m_destroy = [](coop::SubmissionEntry*) {};
+            }
+        } destroyer(&recv, &passage, &destroyedDone);
+
+        // Enqueue E1 first, then push & close SendSide from this external thread to enqueue E2
+        // behind E1 in the same submission batch!
+        //
+        ASSERT_TRUE(owner.PostNotification(&destroyer));
+        ASSERT_TRUE(send->TryPush(42));
+        send.reset();
+
+        holdBatch.release();
+        destroyedDone.acquire();
+        owner.Shutdown();
+    }
+
+    // Part 2: CancelWake() disarms a bound stack Coordinator doorbell so a queued cross-thread
+    // cross-thread wake callback running after that stack Coordinator has been destroyed never
+    // dereferences the cancelled doorbell pointer.
+    //
+    {
+        FixedGuardedPassage<int, 2> passage;
+        RecvSide<int> recv(passage);
+        SendSide<int> send(passage);
+
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            {
+                auto heapDoorbell = std::make_unique<coop::Coordinator>(ctx);
+                recv.BindWake(ctx, heapDoorbell.get());
+                ASSERT_FALSE(recv.ArmWake());
+
+                std::thread remotePusher([&]
+                {
+                    EXPECT_TRUE(send.TryPush(99));
+                });
+                remotePusher.join();
+
+                // CancelWake() without UnbindWake(), then immediately free heapDoorbell BEFORE
+                // yielding to DrainSubmissions(): under ASan, touching heapDoorbell inside
+                // InvokeConsumerWake would immediately trigger heap-use-after-free!
+                //
+                recv.CancelWake();
+                heapDoorbell.reset();
+            }
+
+            ctx->Yield(true);
+            int val = 0;
+            EXPECT_TRUE(recv.TryPop(val));
+            EXPECT_EQ(val, 99);
+            recv.UnbindWake();
+        });
+    }
+}
+

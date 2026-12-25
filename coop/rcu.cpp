@@ -279,6 +279,20 @@ void Cooperator::RcuOnline() noexcept
     std::atomic_thread_fence(std::memory_order_seq_cst);
 }
 
+void Cooperator::RcuReclaimCompleted() noexcept
+{
+    if (m_rcuRetireHead == nullptr)
+    {
+        return;
+    }
+    uint64_t const completed = ComputeCompletedGraceEpoch();
+    if (m_rcuRetireHead->m_graceEpoch <= completed)
+    {
+        (void)ReclaimEligibleEntries(
+            m_rcuRetireHead, m_rcuRetireTail, m_rcuRetireCount, completed);
+    }
+}
+
 void Cooperator::RcuTeardown() noexcept
 {
     if (m_rcuSlot >= 0)
@@ -286,14 +300,62 @@ void Cooperator::RcuTeardown() noexcept
         RcuUnregister();
     }
 
+    Cooperator* const caller = Cooperator::thread_cooperator;
     while (m_rcuRetireHead != nullptr)
     {
+        // When ~Cooperator() of `this` runs ON another live cooperator `caller`, `caller`'s own
+        // RCU slot may still predate `this`'s final retirements. Advance `caller` cooperatively
+        // instead of sleeping its OS thread in a non-quiescing loop that would self-deadlock.
+        //
+        if (caller != nullptr && caller != this)
+        {
+            if (coop::CanYield())
+            {
+                caller->Scheduled()->Yield(true);
+            }
+            else if (caller->Scheduled() == nullptr &&
+                     caller->NoYieldDepth() == 0 &&
+                     !detail::InThunk())
+            {
+                caller->RcuQuiesce();
+            }
+        }
+
         uint64_t const completed = ComputeCompletedGraceEpoch();
         (void)ReclaimEligibleEntries(
             m_rcuRetireHead, m_rcuRetireTail, m_rcuRetireCount, completed);
         if (m_rcuRetireHead != nullptr)
         {
-            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            constexpr auto kBackoff = std::chrono::microseconds(50);
+            if (caller != nullptr && caller != this && coop::CanYield())
+            {
+                Context* callerCtx = caller->Scheduled();
+                if (!callerCtx->IsKilled())
+                {
+                    (void)time::Sleep(callerCtx, kBackoff);
+                }
+                else if (caller->VirtualTime())
+                {
+                    callerCtx->Yield(true);
+                }
+                else
+                {
+                    Coordinator timerCoord;
+                    io::Handle timerHandle(callerCtx, caller->GetUring(), &timerCoord);
+                    if (io::Timeout(timerHandle, kBackoff))
+                    {
+                        (void)timerHandle.Wait();
+                    }
+                    else
+                    {
+                        callerCtx->Yield(true);
+                    }
+                }
+            }
+            else
+            {
+                std::this_thread::sleep_for(kBackoff);
+            }
         }
     }
 }
@@ -373,6 +435,23 @@ size_t PollReclaim() noexcept
     }
 
     uint64_t const completed = ComputeCompletedGraceEpoch();
+    return ReclaimEligibleEntries(
+        co->m_rcuRetireHead, co->m_rcuRetireTail, co->m_rcuRetireCount, completed);
+}
+
+size_t ReclaimCompleted() noexcept
+{
+    Cooperator* co = Cooperator::thread_cooperator;
+    if (co == nullptr || co->m_rcuRetireHead == nullptr)
+    {
+        return 0;
+    }
+
+    uint64_t const completed = ComputeCompletedGraceEpoch();
+    if (co->m_rcuRetireHead->m_graceEpoch > completed)
+    {
+        return 0;
+    }
     return ReclaimEligibleEntries(
         co->m_rcuRetireHead, co->m_rcuRetireTail, co->m_rcuRetireCount, completed);
 }

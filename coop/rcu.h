@@ -170,6 +170,13 @@ inline void Retire(T* ptr, void (*deleter)(T*) noexcept = nullptr)
 //
 size_t PollReclaim() noexcept;
 
+// Passive non-quiescing reclamation poll on the current cooperator. Reclaims only retired entries
+// whose grace period has already completed across all online cooperators WITHOUT advancing the
+// calling cooperator's own RCU quiescent state, making it safe even when nested inside an outer
+// rcu::Guard / NoYieldScope in release builds.
+//
+size_t ReclaimCompleted() noexcept;
+
 // Number of retired entries awaiting reclamation on the current cooperator.
 //
 size_t PendingCount() noexcept;

@@ -295,6 +295,8 @@ template<
 struct SingleFlight
 {
     static_assert(!std::is_reference_v<T>, "SingleFlight T must be a value type or void");
+    static_assert(std::is_void_v<T> || std::is_copy_constructible_v<T>,
+        "SingleFlight T must be void or copy-constructible so results can be shared with followers");
 
     explicit SingleFlight(size_t initialCapacity = 0)
     : m_owner(Cooperator::thread_cooperator)
@@ -378,7 +380,7 @@ struct SingleFlight
         assert(ctx != nullptr);
         BindOrAssertOwner(ctx);
 
-        FlightNode node(ctx);
+        FlightNode node(ctx, /*killable=*/false);
         uint64_t const hash = ComputeHash(key);
         FlightNode* activeLeader = FindOrInsertLeader(key, hash, &node);
 
@@ -426,7 +428,7 @@ struct SingleFlight
             return SingleFlightResult<T>(SingleFlightStatus::Cancelled);
         }
 
-        FlightNode node(ctx);
+        FlightNode node(ctx, /*killable=*/true);
         uint64_t const hash = ComputeHash(key);
         FlightNode* activeLeader = FindOrInsertLeader(key, hash, &node);
 
@@ -460,7 +462,7 @@ struct SingleFlight
             return SingleFlightResult<T>(SingleFlightStatus::Cancelled);
         }
 
-        FlightNode node(ctx);
+        FlightNode node(ctx, /*killable=*/true);
         uint64_t const hash = ComputeHash(key);
         FlightNode* activeLeader = FindOrInsertLeader(key, hash, &node);
 
@@ -495,9 +497,10 @@ struct SingleFlight
 
     struct FlightNode : EmbeddedListHookups<FlightNode>
     {
-        explicit FlightNode(Context* ctx) noexcept
+        explicit FlightNode(Context* ctx, bool killable) noexcept
         : m_ctx(ctx)
         , m_coord(ctx) // starts held for follower blocking
+        , m_killable(killable)
         {
         }
 
@@ -539,6 +542,7 @@ struct SingleFlight
         std::exception_ptr                  m_exception;
         size_t                              m_bucketIndex{kInvalidBucket};
         NodeState                           m_state{NodeState::Leading};
+        bool                                m_killable{false};
         bool                                m_forgotten{false};
         bool                                m_shared{false};
     };
@@ -802,21 +806,13 @@ struct SingleFlight
             }
             else if constexpr (!std::is_void_v<T>)
             {
-                if constexpr (std::is_copy_constructible_v<T>)
+                try
                 {
-                    try
-                    {
-                        w->m_result.Construct(static_cast<T const&>(leader.m_result.Ref()));
-                    }
-                    catch (...)
-                    {
-                        w->m_exception = std::current_exception();
-                    }
+                    w->m_result.Construct(static_cast<T const&>(leader.m_result.Ref()));
                 }
-                else
+                catch (...)
                 {
-                    assert(false &&
-                           "Move-only SingleFlight result T cannot be shared across followers");
+                    w->m_exception = std::current_exception();
                 }
             }
             else
@@ -838,15 +834,16 @@ struct SingleFlight
     }
 
     // When a DoKill leader is cancelled mid-flight, transfer leadership and all remaining waiters
-    // directly to the first live unkilled follower's stack FlightNode so zero pointers to the
-    // outgoing leader's stack survive after return.
+    // directly to the first promotable follower's stack FlightNode so zero pointers to the
+    // outgoing leader's stack survive after return. Unconditional Do() followers (!m_killable)
+    // must always complete and are unconditionally promotable even when their Context is killed.
     //
     void HandoffOrAbortOnLeaderCancel(Context* ctx, FlightNode& cancelledLeader) noexcept
     {
         FlightNode* promoted = nullptr;
         for (FlightNode* w : cancelledLeader.m_waiters)
         {
-            if (!w->m_ctx->IsKilled())
+            if (!w->m_killable || !detail::KillAwareWaitCancelled(w->m_ctx))
             {
                 promoted = w;
                 break;

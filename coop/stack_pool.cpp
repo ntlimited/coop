@@ -508,7 +508,7 @@ void* StackPool::RawAllocate(int bucketIdx, size_t stackSize)
         return AllocateGuarded(stackSize);
     }
 
-    if (bucketIdx >= 0 && stackSize <= MAX_SLAB_STACK_SIZE)
+    if (m_config.useHugepageSlabs && bucketIdx >= 0 && stackSize <= MAX_SLAB_STACK_SIZE)
     {
         if (void* slabPtr = AllocateFromSlab(bucketIdx, stackSize))
         {

@@ -51,6 +51,9 @@ class CooperateSubmission;
 namespace work { class Grid; struct Participation; }
 namespace detail
 {
+    bool EnterThunk() noexcept;
+    void ExitThunk(bool prev) noexcept;
+    bool InThunk() noexcept;
     void EnterNoYield(char const* site) noexcept;
     void ExitNoYield() noexcept;
     [[noreturn]] void FailNoYieldViolation(Cooperator const* co, char const* action) noexcept;
@@ -61,6 +64,7 @@ namespace rcu
     void Retire(RetireEntry* entry) noexcept;
     void RetireBatch(RetireEntry* head, RetireEntry* tail, size_t count) noexcept;
     size_t PollReclaim() noexcept;
+    size_t ReclaimCompleted() noexcept;
     namespace detail
     {
         alignas(64) extern std::atomic<uint64_t> g_rcuGlobalEpoch;
@@ -85,7 +89,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     Cooperator(CooperatorConfiguration const& config = s_defaultCooperatorConfiguration);
     ~Cooperator();
 
-    Context* Scheduled()
+    Context* Scheduled() const noexcept
     {
         return m_scheduled;
     }
@@ -102,9 +106,15 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // Live runtime-owned wake contexts, read on the owner thread or after join.
     // Application drain/checkpoint censuses exclude these, independently of parentage.
     size_t WakeContextCount() const { return m_wakeContext ? 1 : 0; }
-    bool IsWakeContext(Context const* context) const
+    bool IsWakeContext(Context const* context) const noexcept
     {
         return context && context == m_wakeContext;
+    }
+    bool InNotification() const noexcept { return m_inNotification; }
+    bool CanPumpSubmissionsInline() const noexcept
+    {
+        return (m_scheduled == nullptr || IsWakeContext(m_scheduled) || m_inNotification) &&
+               m_noYieldDepth == 0;
     }
     bool WakeUsesMsgRing() const { return m_wakeUsesMsgRing; }
     uint64_t WakeCount(detail::WakeTier tier) const { return m_wakeCounts[uint64_t(tier)].load(); }
@@ -222,6 +232,17 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     bool PostNotification(SubmissionEntry* entry);
 
+    // Queue a caller-owned inline completion/wake notification (entry->m_inline == true) that
+    // satisfies an already-admitted wait (such as GuardedPassage, WatchSubscriber, or
+    // CountdownLatch). Remains admissible after Shutdown() has been requested so unconditional
+    // waits and cleanup paths can complete; refused only after the submission queue is sealed.
+    //
+    bool PostCompletionNotification(SubmissionEntry* entry);
+
+    void BeginCompletionWait();
+    void EndCompletionWait();
+    void DrainSubmissions();
+
     // The scheduler's single "which runnable context runs next" decision. Every site that takes a
     // context off the runnable list goes through here, so the selection policy lives in exactly one
     // place.
@@ -300,12 +321,11 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
         m_continuationPool.Free(p, n);
     }
 
-#ifndef NDEBUG
-    // Debug-only: set (via detail::ThunkScope) while a Thunk -- a Continuation or an Erg -- runs, so
-    // that suspending operations can assert at the misuse site. Compiled out in release. See thunk.h.
+    // Set (via detail::ThunkScope) while a Thunk -- a Continuation, an Erg, or a Dispatch thunk
+    // -- runs on this cooperator so coop::CanYield() reports false in all builds and suspending
+    // operations assert at the misuse site in debug builds. See thunk.h.
     //
     bool m_inThunk = false;
-#endif
 
     // Opt-in work-sharing participation: null unless this cooperator has joined a work::Grid. Shed()
     // reads it -- with a Grid it sheds a balanced Erg, without one it falls back to Spawn (the
@@ -737,17 +757,22 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     friend class CountdownLatch;
     friend class CooperateSubmission;
     friend struct CooperateSubmissionTestAccess;
-    void BeginCompletionWait();
-    void EndCompletionWait();
     size_t m_completionWaits{0};
     Context* m_wakeContext{nullptr};
     bool m_shutdownKillDone{false};
+    bool m_inNotification{false};
+    bool m_inFinalSubmissionDrain{false};
+    SubmissionEntry* m_drainingSubmissionsHead{nullptr};
     static SubmissionEntry* ClosedSubmissions() noexcept
     {
         return reinterpret_cast<SubmissionEntry*>(uintptr_t{1});
     }
     bool HasSubmissions(std::memory_order order = std::memory_order_acquire) const noexcept
     {
+        if (m_drainingSubmissionsHead != nullptr)
+        {
+            return true;
+        }
         SubmissionEntry* const head = m_submissionStack.load(order);
         return head != nullptr && head != ClosedSubmissions();
     }
@@ -756,7 +781,6 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     bool PushSubmission(SubmissionEntry* entry, bool completionNotification = false);
     void WakeCooperator(char const* site = "Cooperator::WakeCooperator",
                         bool preCountedEventfd = false);
-    void DrainSubmissions();
     void InvokeNotification(SubmissionEntry* entry);
     void RefuseSubmission(SubmissionEntry* entry);
     void SpawnFromSubmission(SubmissionEntry* entry);
@@ -841,6 +865,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     void RcuQuiesceSlow(uint64_t observedHint) noexcept;
     void RcuOffline() noexcept;
     void RcuOnline() noexcept;
+    void RcuReclaimCompleted() noexcept;
     void RcuTeardown() noexcept;
 
     uint8_t                             m_dirtyXState{0};
@@ -863,6 +888,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     friend void rcu::RetireBatch(
         rcu::RetireEntry* head, rcu::RetireEntry* tail, size_t count) noexcept;
     friend size_t rcu::PollReclaim() noexcept;
+    friend size_t rcu::ReclaimCompleted() noexcept;
 
     // TODO this is a super dirty thing where the context removes itself from the
     // contexts list when it destructs.
@@ -884,7 +910,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // Large owner-thread pools live in the cold tail ahead of m_localStorage so the scheduler's
     // hot control fields stay compact near the base of Cooperator.
     //
-    StackPool                   m_stackPool{m_config.stackPool};
+    StackPool                   m_stackPool{detail::EffectiveStackPoolConfig(m_config)};
     ContinuationPool            m_continuationPool;
 
     // Per-cooperator extensible storage for higher layers without
@@ -898,9 +924,54 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     static RegistryList      s_registry;
 };
 
+namespace detail
+{
+
+struct CompletionWaitGuard
+{
+    Cooperator* m_co;
+
+    explicit CompletionWaitGuard(Cooperator* co) noexcept : m_co(co)
+    {
+        assert(m_co != nullptr);
+        m_co->BeginCompletionWait();
+    }
+
+    ~CompletionWaitGuard()
+    {
+        m_co->EndCompletionWait();
+    }
+
+    CompletionWaitGuard(CompletionWaitGuard const&) = delete;
+    CompletionWaitGuard& operator=(CompletionWaitGuard const&) = delete;
+};
+
+template<bool Active>
+struct ConditionalCompletionWaitGuard
+{
+    explicit constexpr ConditionalCompletionWaitGuard(Cooperator*) noexcept {}
+};
+
+template<>
+struct ConditionalCompletionWaitGuard<true> : CompletionWaitGuard
+{
+    using CompletionWaitGuard::CompletionWaitGuard;
+};
+
+} // end namespace detail
+
 inline Context* Self()
 {
     return Cooperator::thread_cooperator->Scheduled();
+}
+
+inline bool CanYield() noexcept
+{
+    Cooperator const* co = Cooperator::thread_cooperator;
+    return co != nullptr && co->Scheduled() != nullptr &&
+           !co->IsWakeContext(co->Scheduled()) &&
+           !co->InNotification() &&
+           !detail::InThunk() && co->NoYieldDepth() == 0;
 }
 
 inline bool Yield()

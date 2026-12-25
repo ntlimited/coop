@@ -511,11 +511,18 @@ struct [[maybe_unused]] FpModeLease
     ~FpModeLease() noexcept
     {
         // Member destructors run after this body, so MXCSR / FPCR is restored before
-        // ~NoYieldScope() can trigger a debug adversarial SchedulingCheckpoint().
+        // ~NoYieldScope() can trigger a debug adversarial SchedulingCheckpoint(). On x86-64,
+        // merge live sticky exception status flags (MXCSR bits 5:0) with the saved control/mask
+        // bits so IEEE-754 exceptions raised during the lease survive scope exit.
         //
         if (m_changed)
         {
+#if defined(__x86_64__)
+            uint32_t const liveStatus = detail::ReadFpControl() & ~kFpControlBitsMask;
+            detail::WriteFpControl((m_saved & kFpControlBitsMask) | liveStatus);
+#else
             detail::WriteFpControl(m_saved);
+#endif
         }
     }
 

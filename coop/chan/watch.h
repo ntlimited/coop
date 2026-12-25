@@ -134,26 +134,14 @@ struct Watch
         Cooperator* co = Cooperator::thread_cooperator;
         if (detail::IsRcuOnlineCooperator(co))
         {
-            if (!coop::InNoYieldScope())
-            {
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                uint64_t const target =
-                    coop::rcu::detail::g_rcuGlobalEpoch.fetch_add(2, std::memory_order_acq_rel) + 2;
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                co->RcuQuiesce();
-                if (coop::rcu::CompletedEpoch() >= target)
-                {
-                    finalNode->m_reclaim(finalNode);
-                    return;
-                }
-                if (Context* ctx = Self(); ctx != nullptr)
-                {
-                    coop::rcu::Synchronize(ctx);
-                    finalNode->m_reclaim(finalNode);
-                    return;
-                }
-            }
+            // Never call RcuQuiesce() or Synchronize() here: in NDEBUG release builds NoYieldScope
+            // is zero-cost (InNoYieldScope() == false), so ~Watch() could be nested inside a
+            // caller's outer rcu::Guard. Node is heap-allocated and independent of Watch, so
+            // retiring it onto co's RCU retire list safely defers deletion until a real scheduler
+            // quiescent boundary.
+            //
             coop::rcu::Retire(finalNode);
+            (void)coop::rcu::ReclaimCompleted();
             return;
         }
 
@@ -168,6 +156,8 @@ struct Watch
     template<typename Fn>
     decltype(auto) Read(Fn&& fn) const
     {
+        assert(detail::IsRcuOnlineCooperator(Cooperator::thread_cooperator) &&
+               "Watch::Read requires an active RCU-online Cooperator thread (use GetCopy() off-cooperator)");
         coop::rcu::Guard guard;
         Node const* n = coop::rcu::Load(m_current, guard);
         assert(n != nullptr);
@@ -226,10 +216,6 @@ struct Watch
     {
         Cooperator* const co = Cooperator::thread_cooperator;
         bool const rcuOnline = detail::IsRcuOnlineCooperator(co);
-        if (rcuOnline)
-        {
-            coop::detail::AssertYieldAllowed(co, "Watch::Publish");
-        }
 
         auto nextOwner = std::make_unique<Node>(0, std::forward<Args>(args)...);
         Node* nextNode = nullptr;
@@ -256,8 +242,13 @@ struct Watch
 
         if (rcuOnline)
         {
+            // Never call PollReclaim() (which calls RcuQuiesce()) here: Publish/Emplace may run
+            // inside an outer rcu::Guard in NDEBUG release builds. ReclaimCompleted() passively
+            // frees only snapshots whose grace period has already completed without advancing the
+            // calling cooperator's own RCU slot.
+            //
             coop::rcu::Retire(oldNode);
-            (void)coop::rcu::PollReclaim();
+            (void)coop::rcu::ReclaimCompleted();
         }
         else
         {
@@ -371,7 +362,7 @@ struct WatchSubscriber : EmbeddedListHookups<WatchSubscriber<T>>
         {
             Cooperator* const local = Cooperator::thread_cooperator;
             Context* const ctx = (local == m_owner) ? Self() : nullptr;
-            if (ctx != nullptr && !coop::InNoYieldScope())
+            if (ctx != nullptr && coop::CanYield())
             {
                 CountdownLatch latch(1);
                 m_teardownLatch.store(&latch, std::memory_order_release);
@@ -386,6 +377,15 @@ struct WatchSubscriber : EmbeddedListHookups<WatchSubscriber<T>>
             {
                 while ((m_wakesInFlight.load(std::memory_order_acquire) & ~kTeardownWaitBit) != 0)
                 {
+                    if (local == m_owner && local->CanPumpSubmissionsInline())
+                    {
+                        local->DrainSubmissions();
+                        if ((m_wakesInFlight.load(std::memory_order_acquire) &
+                             ~kTeardownWaitBit) == 0)
+                        {
+                            break;
+                        }
+                    }
                     std::this_thread::sleep_for(std::chrono::microseconds(25));
                 }
             }
@@ -463,6 +463,21 @@ struct WatchSubscriber : EmbeddedListHookups<WatchSubscriber<T>>
         assert(ctx != nullptr && ctx->GetCooperator() == m_owner);
         assert(Cooperator::thread_cooperator == m_owner);
 
+        bool const initialClosed = m_watch->IsClosed();
+        uint64_t const initialCur = m_watch->Version();
+        if (initialCur != m_seenVersion)
+        {
+            m_waiting.store(false, std::memory_order_relaxed);
+            m_seenVersion = initialCur;
+            return true;
+        }
+        if (initialClosed)
+        {
+            m_waiting.store(false, std::memory_order_relaxed);
+            return false;
+        }
+
+        coop::detail::CompletionWaitGuard completionWait(m_owner);
         while (true)
         {
             bool const closed = m_watch->IsClosed();
@@ -651,7 +666,8 @@ struct WatchSubscriber : EmbeddedListHookups<WatchSubscriber<T>>
             assert(held);
             (void)held;
         }
-        m_waiting.store(true, std::memory_order_seq_cst);
+        m_waiting.store(true, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
     // Invoked under Watch<T>::m_lock from Publish(), Emplace(), or Close().
@@ -684,7 +700,7 @@ struct WatchSubscriber : EmbeddedListHookups<WatchSubscriber<T>>
                         std::memory_order_acquire))
                 {
                     m_wakesInFlight.fetch_add(1, std::memory_order_acq_rel);
-                    if (!m_owner->PostNotification(&m_wakeEntry))
+                    if (!m_owner->PostCompletionNotification(&m_wakeEntry))
                     {
                         m_wakeState.store(kWakeIdle, std::memory_order_release);
                         m_wakesInFlight.fetch_sub(1, std::memory_order_acq_rel);

@@ -191,9 +191,15 @@ struct CooperatorConfiguration
     //
     uint64_t schedulingSeed = 0;
 
-    // Context stack segment pooling, 2 MiB hugepage slab backing, and optional guard pages.
+    // Context stack segment pooling, optional 2 MiB hugepage slab backing, and guard pages.
     //
     StackPoolConfiguration stackPool = {};
+
+    // Opt unguarded context stack segments (up to 256 KiB) into 2 MiB-aligned MADV_HUGEPAGE
+    // arena slabs (alias OR'd with stackPool.useHugepageSlabs). Off by default so short-lived
+    // cooperators avoid 2 MiB THP first-touch page zeroing; enable on long-lived cooperators.
+    //
+    bool useHugepageSlabs = false;
 
     // Capacity in bytes of the lazily-allocated per-cooperator 64B-aligned L1 burst scratchpad
     // (BurstScratchLease). Allocated on first use only, so cooperators that never acquire a
@@ -215,7 +221,22 @@ static const CooperatorConfiguration s_defaultCooperatorConfiguration = {
     .yieldPolicy = YieldPolicy::Fifo,
     .schedulingSeed = 0,
     .stackPool = {},
+    .useHugepageSlabs = false,
     .burstScratchBytes = 65536,
 };
+
+namespace detail
+{
+    inline StackPoolConfiguration EffectiveStackPoolConfig(
+        CooperatorConfiguration const& cfg) noexcept
+    {
+        StackPoolConfiguration out = cfg.stackPool;
+        if (cfg.useHugepageSlabs)
+        {
+            out.useHugepageSlabs = true;
+        }
+        return out;
+    }
+} // end namespace detail
 
 } // end namespace coop

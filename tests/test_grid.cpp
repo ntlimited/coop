@@ -1076,6 +1076,11 @@ TEST(GridTest, StealerParksOnUserspaceQueueWithoutPrivateHandleTimeouts)
         //
         const uint64_t parksBefore = grid.Parks();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto tickDeadline = Clock::now() + std::chrono::milliseconds(250);
+        while (grid.Parks() <= parksBefore && Clock::now() < tickDeadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         EXPECT_GT(grid.Parks(), parksBefore);
 
         ASSERT_TRUE(co.SubmitSync([&](Context*)
@@ -1401,17 +1406,14 @@ TEST(GridTest, BatchStealDrainsClaimedItemsAcrossYieldAndShutdown)
     coops.clear();
 
     const int claimed = wave2ClaimedAndRan.load(std::memory_order_acquire);
-    EXPECT_EQ(wave2Destroyed.load(std::memory_order_acquire), claimed)
-        << "every claimed Erg must retire and destroy before StealerLoop exits";
+    EXPECT_EQ(wave2Destroyed.load(std::memory_order_acquire), 128)
+        << "all claimed and remaining stealer-owned Ergs must destroy cleanly on shutdown";
     EXPECT_EQ(grid.Pulls(), static_cast<uint64_t>(kTotal + claimed))
         << "every Erg claimed into a stealer batch must run before StealerLoop exits on kill";
 
     for (size_t i = 0; i < 128; ++i)
     {
-        if (!slotDestroyed[i].load(std::memory_order_acquire))
-        {
-            delete wave2Allocs[i];
-        }
+        EXPECT_TRUE(slotDestroyed[i].load(std::memory_order_acquire)) << "slot " << i;
     }
 
     EXPECT_EQ(live.load(), 0);
@@ -1839,4 +1841,98 @@ TEST(GridTest, AskValueMoveOnlyVoidExceptionAndZeroAlloc)
     for (int m = 0; m < M; ++m) coops[m]->Shutdown();
     threads.clear();
     coops.clear();
+}
+
+TEST(GridTest, ParallelForAndAskCompleteDuringConcurrentShutdownAndGridDestructorFreesUnpulledErgs)
+{
+    // Part 1: ParallelFor and Ask must never hang on their unconditional CountdownLatches when
+    // CountdownLatches when Grid cooperators enter Shutdown() while worker Ergs are queued.
+    // Also verify coop::CanYield() is false inside ParallelFor / Shed Ergs and true on the
+    // calling fiber outside them.
+    //
+    for (int round = 0; round < 16; ++round)
+    {
+        constexpr int M = 4;
+        work::Grid grid;
+        grid.Init(M);
+
+        std::vector<std::unique_ptr<Cooperator>> coops(M);
+        std::vector<std::unique_ptr<Thread>> threads(M);
+        for (int m = 0; m < M; ++m)
+        {
+            coops[m] = std::make_unique<Cooperator>();
+            threads[m] = std::make_unique<Thread>(coops[m].get());
+            grid.Join(coops[m].get());
+        }
+        for (int m = 0; m < M; ++m)
+        {
+            ASSERT_TRUE(coops[m]->SubmitSync([](Context*) {}));
+        }
+
+        std::atomic<bool> loopEntered{false};
+        std::atomic<size_t> totalProcessed{0};
+        std::atomic<bool> sawYieldableInSlice{false};
+        std::atomic<int> askResult{0};
+
+        ASSERT_TRUE(coops[0]->Submit([&](Context* ctx)
+        {
+            EXPECT_TRUE(coop::CanYield());
+            work::ParallelFor(ctx, 0, 512, 4, [&](size_t b, size_t e)
+            {
+                if (coop::CanYield())
+                {
+                    sawYieldableInSlice.store(true, std::memory_order_relaxed);
+                }
+                loopEntered.store(true, std::memory_order_release);
+                BusyFor(5000);
+                totalProcessed.fetch_add(e - b, std::memory_order_acq_rel);
+            });
+            EXPECT_TRUE(coop::CanYield());
+
+            int const r = work::Ask<int>(ctx, [&]
+            {
+                if (coop::CanYield())
+                {
+                    sawYieldableInSlice.store(true, std::memory_order_relaxed);
+                }
+                return 12345;
+            });
+            askResult.store(r, std::memory_order_release);
+        }));
+
+        while (!loopEntered.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+        for (int m = 0; m < M; ++m)
+        {
+            coops[m]->Shutdown();
+        }
+        threads.clear();
+        coops.clear();
+
+        EXPECT_FALSE(sawYieldableInSlice.load(std::memory_order_acquire));
+        EXPECT_EQ(totalProcessed.load(std::memory_order_acquire), 512u);
+        EXPECT_EQ(askResult.load(std::memory_order_acquire), 12345);
+    }
+
+    // Part 2: ~Grid() must destroy any stealer-owned Ergs still sitting unpulled in shard deques
+    // (e.g. pushed directly via ShedErg onto an unlaunched or already-stopped shard) with zero
+    // leaks under ASan/LSan.
+    //
+    std::atomic<int> live{0};
+    std::atomic<int> destroyed{0};
+    {
+        work::Grid grid;
+        grid.Init(2);
+        for (int i = 0; i < 32; ++i)
+        {
+            work::Erg* unpooled = work::MakeErg(
+                [cap = TrackedCapture(&live, &destroyed)] { (void)cap; });
+            ASSERT_TRUE(grid.ShedErg(i & 1, unpooled));
+        }
+        EXPECT_EQ(live.load(std::memory_order_acquire), 32);
+    }
+    EXPECT_EQ(live.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(destroyed.load(std::memory_order_acquire), 32);
 }

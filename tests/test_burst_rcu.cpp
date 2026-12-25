@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cfenv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -436,6 +437,37 @@ TEST(BurstRegTest, FpModeLeaseFlushDenormalsAndSiblingIsolation)
 
         stopSibling.store(true, std::memory_order_relaxed);
         ctx->JoinChildren();
+    });
+}
+
+TEST(BurstRegTest, FpModeLeasePreservesStickyExceptionFlagsWhileRestoringControlBits)
+{
+    test::RunInCooperator([](coop::Context*)
+    {
+        std::feclearexcept(FE_ALL_EXCEPT);
+        uint32_t const baselineCtrl =
+            coop::reg::ReadFpControl() & coop::reg::kFpControlBitsMask;
+
+        {
+            coop::reg::FpModeLease lease(
+                coop::reg::FpMode::FlushDenormals | coop::reg::FpMode::RoundTowardZero);
+            ASSERT_TRUE(lease.Changed());
+
+            // Raise IEEE-754 FE_INVALID (0.0f / 0.0f -> NaN) inside the lease.
+            //
+            float const nanVal = OpaqueFloat(0.0f) / OpaqueFloat(0.0f);
+            EXPECT_TRUE(std::isnan(nanVal));
+            EXPECT_NE(std::fetestexcept(FE_INVALID), 0);
+        }
+
+        // Control bits (FTZ/DAZ/rounding) must be restored while FE_INVALID remains set.
+        //
+        EXPECT_EQ(coop::reg::ReadFpControl() & coop::reg::kFpControlBitsMask, baselineCtrl);
+        EXPECT_NE(std::fetestexcept(FE_INVALID), 0);
+#if defined(__x86_64__)
+        EXPECT_NE(coop::reg::ReadFpControl() & 0x01u, 0u);
+#endif
+        std::feclearexcept(FE_ALL_EXCEPT);
     });
 }
 
@@ -1027,4 +1059,125 @@ TEST(RcuTest, SynchronizeWorksUnconditionallyOnKilledContext)
     }
 
     delete shared.load(std::memory_order_relaxed);
+}
+
+TEST(RcuTest, DestroyingCooperatorWithPendingRcuRetireFromAnotherLiveCooperatorDoesNotDeadlock)
+{
+    // Cooperator A retires an RCU snapshot shortly before exiting, and a context running on live
+    // exiting, and a context running on live cooperator B joins A's OS thread and destroys A
+    // before B has yielded since A's retirement. A's RcuTeardown() must cooperatively advance B
+    // via Yield() rather than sleeping B's OS thread forever waiting for B's RCU slot.
+    //
+    std::atomic<size_t> reclaimed{0};
+    std::atomic<RcuSnapshot*> shared{new RcuSnapshot(100, 200, &reclaimed)};
+
+    coop::Cooperator coopB;
+    coop::Thread threadB(&coopB);
+
+    bool finished = coopB.SubmitSync([&](coop::Context* ctxB)
+    {
+        auto coopA = std::make_unique<coop::Cooperator>();
+        auto threadA = std::make_unique<coop::Thread>(coopA.get());
+
+        // Ensure B is RCU-online at the current epoch before A retires a newer epoch.
+        //
+        {
+            coop::rcu::Guard g;
+            auto const* s = coop::rcu::Load(shared, g);
+            EXPECT_EQ(s->sum, 300u);
+        }
+
+        std::binary_semaphore aRetired{0};
+        ASSERT_TRUE(coopA->Submit([&](coop::Context* ctxA)
+        {
+            auto* old = coop::rcu::Exchange(shared, new RcuSnapshot(300, 400, &reclaimed));
+            coop::rcu::Retire(old);
+            aRetired.release();
+            ctxA->GetCooperator()->Shutdown();
+        }));
+
+        // Block without yielding on B until A has retired `old` and exited Launch(), leaving B's
+        // RCU slot strictly older than `old->m_graceEpoch` when `coopA.reset()` runs RcuTeardown!
+        //
+        aRetired.acquire();
+        threadA.reset();
+        coopA.reset();
+
+        EXPECT_EQ(reclaimed.load(std::memory_order_acquire), 1u);
+        (void)ctxB;
+    });
+
+    EXPECT_TRUE(finished);
+    coopB.Shutdown();
+    delete shared.load(std::memory_order_relaxed);
+}
+
+TEST(BurstTest, CanYieldReflectsOffThreadContextBareStackThunkAndNoYieldScopes)
+{
+    // Off-cooperator plain thread: false.
+    //
+    EXPECT_FALSE(coop::CanYield());
+
+    std::atomic<bool> bareStackCanYield{true};
+    struct BareStackProbe : coop::SubmissionEntry
+    {
+        std::atomic<bool>* m_out;
+        std::binary_semaphore* m_done;
+
+        BareStackProbe(std::atomic<bool>* out, std::binary_semaphore* done) noexcept
+        : m_out(out)
+        , m_done(done)
+        {
+            m_inline = true;
+            m_invoke = [](coop::SubmissionEntry* e, coop::Context* scheduled)
+            {
+                auto* self = static_cast<BareStackProbe*>(e);
+                if (scheduled == nullptr)
+                {
+                    self->m_out->store(coop::CanYield(), std::memory_order_release);
+                }
+                else
+                {
+                    self->m_out->store(false, std::memory_order_release);
+                }
+                self->m_done->release();
+            };
+            m_destroy = [](coop::SubmissionEntry*) {};
+        }
+    };
+
+    coop::Cooperator co;
+    coop::Thread thread(&co);
+    ASSERT_TRUE(co.SubmitSync([](coop::Context*) {}));
+
+    std::binary_semaphore probeDone{0};
+    BareStackProbe probe(&bareStackCanYield, &probeDone);
+    ASSERT_TRUE(co.PostNotification(&probe));
+    probeDone.acquire();
+    EXPECT_FALSE(bareStackCanYield.load(std::memory_order_acquire));
+
+    ASSERT_TRUE(co.SubmitSync([](coop::Context*)
+    {
+        EXPECT_TRUE(coop::CanYield());
+
+        {
+            coop::detail::ThunkScope thunk;
+            EXPECT_FALSE(coop::CanYield());
+        }
+        EXPECT_TRUE(coop::CanYield());
+
+#if COOP_BURST_CHECKS_ACTIVE
+        {
+            coop::NoYieldScope burst("can_yield_test");
+            EXPECT_FALSE(coop::CanYield());
+        }
+        {
+            coop::rcu::Guard guard("can_yield_rcu_test");
+            EXPECT_FALSE(coop::CanYield());
+        }
+        EXPECT_TRUE(coop::CanYield());
+#endif
+    }));
+
+    co.Shutdown();
 }

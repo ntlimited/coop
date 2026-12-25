@@ -210,8 +210,15 @@ inline void ParallelFor(Context* ctx, size_t begin, size_t end, size_t grain, Fn
     Cooperator* co = ctx->GetCooperator();
     Participation* part = co->m_participation;
     Grid* grid = part ? part->grid : nullptr;
-    if (count <= grain || !grid || grid->Size() <= 1)
+    if (!grid)
     {
+        fn(begin, end);
+        return;
+    }
+    if (count <= grain || grid->Size() <= 1 ||
+        co->IsShuttingDown() || !part->stealerActive.load(std::memory_order_acquire))
+    {
+        coop::detail::ThunkScope inThunk;
         fn(begin, end);
         return;
     }
@@ -313,26 +320,47 @@ inline void ParallelContexts(
     CountdownLatch latch(static_cast<uint32_t>(count - 1));
     detail::ExceptionBox exceptions{};
     auto* fnPtr = &fn;
+    size_t launched = 0;
 
     for (size_t i = 1; i < count; ++i)
     {
-        ShedContext(config,
-            [fnPtr, &exceptions, i, guard = detail::LatchArrivalGuard(&latch)](Context* w)
+        bool guardConstructed = false;
+        try
+        {
+            detail::LatchArrivalGuard pendingGuard(&latch);
+            guardConstructed = true;
+            ShedContext(config,
+                [fnPtr, &exceptions, i, guard = std::move(pendingGuard)](Context* w)
+                {
+                    (void)guard;
+                    if (exceptions.hasException.load(std::memory_order_acquire))
+                    {
+                        return;
+                    }
+                    try
+                    {
+                        (*fnPtr)(w, i);
+                    }
+                    catch (...)
+                    {
+                        exceptions.Record(std::current_exception());
+                    }
+                });
+            ++launched;
+        }
+        catch (...)
+        {
+            exceptions.Record(std::current_exception());
+            if (!guardConstructed)
             {
-                (void)guard;
-                if (exceptions.hasException.load(std::memory_order_acquire))
-                {
-                    return;
-                }
-                try
-                {
-                    (*fnPtr)(w, i);
-                }
-                catch (...)
-                {
-                    exceptions.Record(std::current_exception());
-                }
-            });
+                latch.Arrive();
+            }
+            for (size_t rem = i + 1; rem < count; ++rem)
+            {
+                latch.Arrive();
+            }
+            break;
+        }
     }
 
     // Wake additional idle peers immediately when multiple context launchers were just shed onto
@@ -340,9 +368,9 @@ inline void ParallelContexts(
     //
     if (Participation* part = ctx->GetCooperator()->m_participation)
     {
-        if (count > 2)
+        if (launched > 1)
         {
-            part->grid->WakeIdlePeers(part->shard, count - 1);
+            part->grid->WakeIdlePeers(part->shard, launched);
         }
     }
 
@@ -400,6 +428,19 @@ inline auto Ask(Context* ctx, Fn&& fn)
     Participation* part = co->m_participation;
     if (!part)
     {
+        if constexpr (std::is_void_v<Result>)
+        {
+            fn();
+            return;
+        }
+        else
+        {
+            return static_cast<Result>(fn());
+        }
+    }
+    if (co->IsShuttingDown() || !part->stealerActive.load(std::memory_order_acquire))
+    {
+        coop::detail::ThunkScope inThunk;
         if constexpr (std::is_void_v<Result>)
         {
             fn();

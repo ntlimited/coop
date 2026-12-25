@@ -16,6 +16,8 @@ namespace io { struct Uring; }
 //
 inline Context* Self();
 
+inline bool CanYield() noexcept;
+
 inline bool Yield();
 
 inline bool IsKilled();

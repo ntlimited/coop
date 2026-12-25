@@ -136,6 +136,8 @@ class Grid
     };
 
     void StealerLoop(Context* ctx, int shard);
+    void DrainShardErgs(int shard) noexcept;
+    void DrainAllShards() noexcept;
     void PopulatePeerTierMasks(int shard);
     void WakePeerShard(int peerShard);
 

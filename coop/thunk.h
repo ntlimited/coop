@@ -25,40 +25,36 @@ struct Thunk
 namespace detail
 {
 
-// Debug-only "running inside a Thunk" tracking. While a Thunk executes it borrows a host context
-// (the cooperator's green thread for a Continuation drain, or a stealer for an Erg), so suspending
-// operations -- Yield, Block, and the blocking IO/Coordinate paths that funnel through them -- would
-// stall the host rather than the (stackless, non-suspending) Thunk. The guard lets those operations
-// assert at the misuse site instead of corrupting the host. Zero-cost in release: the scope and the
-// assert compile away entirely.
+// "Running inside a Thunk" tracking. While a Thunk executes it borrows a host context (the
+// cooperator's green thread for a Continuation drain, or a stealer for an Erg), so suspending
+// operations -- Yield, Block, and the blocking IO/Coordinate paths that funnel through them --
+// would stall the host rather than the (stackless, non-suspending) Thunk. Keeping the lightweight
+// per-cooperator boolean live in all builds lets coop::CanYield() report false inside Grid Ergs,
+// ParallelFor slices, Dispatch thunks, and Continuations in release as well as debug, while
+// AssertNotInThunk() compiles away in release.
 //
-#ifndef NDEBUG
-
-// Defined in cooperator.cpp. All null-safe: with no current cooperator (e.g. a raw thread) there is
-// no flag, so EnterThunk is a no-op and InThunk is false.
+// Defined in cooperator.cpp. All null-safe: with no current cooperator (e.g. a raw thread) there
+// is no flag, so EnterThunk is a no-op and InThunk is false.
 //
-bool EnterThunk();         // set the current cooperator's flag; returns its previous value
-void ExitThunk(bool prev); // restore the previous value
-bool InThunk();            // current flag (false if no cooperator)
+bool EnterThunk() noexcept;         // set the current cooperator's flag; returns previous value
+void ExitThunk(bool prev) noexcept; // restore the previous value
+bool InThunk() noexcept;            // current flag (false if no cooperator)
 
-struct ThunkScope          // RAII: set on enter, restore on exit (nests correctly)
+struct ThunkScope                   // RAII: set on enter, restore on exit (nests correctly)
 {
     bool m_prev;
-    ThunkScope()  { m_prev = EnterThunk(); }
-    ~ThunkScope() { ExitThunk(m_prev); }
+    ThunkScope() noexcept  { m_prev = EnterThunk(); }
+    ~ThunkScope() noexcept { ExitThunk(m_prev); }
 };
 
+#ifndef NDEBUG
 inline void AssertNotInThunk()
 {
     assert(!InThunk() &&
         "forbidden inside a Thunk (Continuation/Erg): run-to-completion units must not suspend");
 }
-
 #else
-
-struct ThunkScope { ThunkScope() {} };
-inline void AssertNotInThunk() {}
-
+inline void AssertNotInThunk() noexcept {}
 #endif
 
 } // end namespace detail

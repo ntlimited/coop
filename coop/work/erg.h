@@ -58,6 +58,7 @@ struct alignas(64) Participation
     RemoteWake               remoteWakeEntry{};
     RemoteWake               contextWakeEntry{};
     std::atomic<bool>        wakeInFlight{false};
+    std::atomic<bool>        stealerActive{false};
     std::atomic<uint32_t>    contextWakeState{0};
     std::atomic<ContextErg*> contextInbox{nullptr};
     detail::ErgPool          ergPool;

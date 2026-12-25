@@ -269,14 +269,15 @@ inline void InvokeIndexedDispatch(IndexedFn& fn, size_t index, Cooperator* targe
 template<typename Fn>
 struct CoopDispatchSlot : SubmissionEntry
 {
+    using Callable = std::remove_reference_t<Fn>;
     using R = DispatchReturn<Fn>;
 
     Cooperator* m_target;
-    Fn* m_fn;
+    Callable* m_fn;
     CountdownLatch* m_latch;
     DispatchOutcome<Fn> m_outcome{};
 
-    CoopDispatchSlot(Cooperator* target, Fn& fn, CountdownLatch* latch) noexcept
+    CoopDispatchSlot(Cooperator* target, Callable& fn, CountdownLatch* latch) noexcept
     : m_target(target)
     , m_fn(&fn)
     , m_latch(latch)
@@ -314,15 +315,16 @@ struct CoopDispatchSlot : SubmissionEntry
 template<typename Fn>
 struct CoopDispatchKillSlot : SubmissionEntry
 {
+    using Callable = std::remove_reference_t<Fn>;
     using R = DispatchReturn<Fn>;
 
     Cooperator* m_target;
-    Fn* m_fn;
+    Callable* m_fn;
     CountdownLatch* m_latch;
     std::atomic<bool> m_cancelled{false};
     DispatchKillOutcome<Fn> m_outcome{DispatchStatus::Refused};
 
-    CoopDispatchKillSlot(Cooperator* target, Fn& fn, CountdownLatch* latch) noexcept
+    CoopDispatchKillSlot(Cooperator* target, Callable& fn, CountdownLatch* latch) noexcept
     : m_target(target)
     , m_fn(&fn)
     , m_latch(latch)
@@ -389,14 +391,15 @@ struct CoopDispatchKillSlot : SubmissionEntry
 template<typename Fn>
 struct ThreadDispatchSlot : SubmissionEntry
 {
+    using Callable = std::remove_reference_t<Fn>;
     using R = DispatchReturn<Fn>;
 
     Cooperator* m_target;
-    Fn* m_fn;
+    Callable* m_fn;
     std::binary_semaphore* m_done;
     DispatchOutcome<Fn> m_outcome{};
 
-    ThreadDispatchSlot(Cooperator* target, Fn& fn, std::binary_semaphore* done) noexcept
+    ThreadDispatchSlot(Cooperator* target, Callable& fn, std::binary_semaphore* done) noexcept
     : m_target(target)
     , m_fn(&fn)
     , m_done(done)
@@ -434,8 +437,10 @@ struct ThreadDispatchSlot : SubmissionEntry
 template<typename IndexedFn>
 struct CoopFanoutSlot : SubmissionEntry
 {
+    using Callable = std::remove_reference_t<IndexedFn>;
+
     Cooperator* m_target{nullptr};
-    IndexedFn* m_fn{nullptr};
+    Callable* m_fn{nullptr};
     size_t m_index{0};
     CountdownLatch* m_latch{nullptr};
     std::atomic<bool>* m_cancelled{nullptr};
@@ -443,7 +448,7 @@ struct CoopFanoutSlot : SubmissionEntry
     std::atomic<uint32_t>* m_refusedCount{nullptr};
 
     void Init(Cooperator* target,
-              IndexedFn& fn,
+              Callable& fn,
               size_t index,
               CountdownLatch* latch,
               std::atomic<bool>* cancelled,
@@ -492,15 +497,17 @@ struct CoopFanoutSlot : SubmissionEntry
 template<typename IndexedFn>
 struct ThreadFanoutSlot : SubmissionEntry
 {
+    using Callable = std::remove_reference_t<IndexedFn>;
+
     Cooperator* m_target{nullptr};
-    IndexedFn* m_fn{nullptr};
+    Callable* m_fn{nullptr};
     size_t m_index{0};
     std::atomic<uint32_t>* m_remaining{nullptr};
     std::binary_semaphore* m_done{nullptr};
     std::atomic<uint32_t>* m_refusedCount{nullptr};
 
     void Init(Cooperator* target,
-              IndexedFn& fn,
+              Callable& fn,
               size_t index,
               std::atomic<uint32_t>* remaining,
               std::binary_semaphore* done,

@@ -15,7 +15,7 @@
 
 TEST(StackPoolArenaTest, HugepageSlabResidencyAnd2MiBAlignment)
 {
-    coop::StackPool pool({.guardPages = false});
+    coop::StackPool pool({.guardPages = false, .useHugepageSlabs = true});
 
     constexpr size_t kSlabSizes[] = {4096, 8192, 16384, 32768, 65536, 131072, 262144};
     for (size_t size : kSlabSizes)
@@ -67,7 +67,7 @@ TEST(StackPoolArenaTest, HugepageSlabResidencyAnd2MiBAlignment)
 
 TEST(StackPoolArenaTest, MixedSmallSizesShareSingle2MiBHugepageSlab)
 {
-    coop::StackPool pool({.guardPages = false});
+    coop::StackPool pool({.guardPages = false, .useHugepageSlabs = true});
 
     void* p4k  = pool.Allocate(4096);
     void* p16k = pool.Allocate(16384);
@@ -106,7 +106,7 @@ TEST(StackPoolArenaTest, BurstOverflowSpillsToHeapAndUnmapsDrainedSlabs)
     //    working set resident in a single arena while freeing all 936 overflow segments.
     //
     {
-        coop::StackPool pool({.guardPages = false});
+        coop::StackPool pool({.guardPages = false, .useHugepageSlabs = true});
         uint32_t const cap = pool.GetBucketCap(kStackSize);
         ASSERT_EQ(cap, 32u);
 
@@ -150,7 +150,7 @@ TEST(StackPoolArenaTest, BurstOverflowSpillsToHeapAndUnmapsDrainedSlabs)
     //    slab segments are evicted, the 2 MiB slab unmaps immediately even before Drain().
     //
     {
-        coop::StackPool pool({.guardPages = false});
+        coop::StackPool pool({.guardPages = false, .useHugepageSlabs = true});
         std::vector<void*> burst(kBurstCount, nullptr);
         for (size_t i = 0; i < kBurstCount; i++)
         {
@@ -181,7 +181,7 @@ TEST(StackPoolArenaTest, BurstOverflowSpillsToHeapAndUnmapsDrainedSlabs)
     //    slabs back to <= 3 (the 16 retained segments).
     //
     {
-        coop::StackPool pool({.guardPages = false});
+        coop::StackPool pool({.guardPages = false, .useHugepageSlabs = true});
         constexpr size_t kLargeSlabSize = 262144;
         std::vector<void*> burst(80, nullptr);
         for (void*& p : burst)
@@ -208,7 +208,7 @@ TEST(StackPoolArenaTest, BurstOverflowSpillsToHeapAndUnmapsDrainedSlabs)
 
 TEST(StackPoolArenaTest, MidFlightDrainPreservesCheckedOutSlabSegments)
 {
-    coop::StackPool pool({.guardPages = false});
+    coop::StackPool pool({.guardPages = false, .useHugepageSlabs = true});
 
     void* checkedOut = pool.Allocate(16384);
     void* cached = pool.Allocate(16384);
@@ -245,6 +245,7 @@ TEST(StackPoolArenaTest, ThresholdAndFullGuardPageConfiguration)
     coop::StackPool thresholdPool({
         .guardPages = false,
         .guardPageMinStackSize = 262144,
+        .useHugepageSlabs = true,
     });
 
     EXPECT_FALSE(thresholdPool.UsesGuardPages(16384));
@@ -383,7 +384,7 @@ TEST(StackPoolArenaTest, CustomRetentionShiftAndByteBudgets)
 
 TEST(StackPoolArenaTest, FailNextAllocationForTestingInjectsSingleFailure)
 {
-    coop::StackPool pool({.guardPages = false});
+    coop::StackPool pool({.guardPages = false, .useHugepageSlabs = true});
     pool.FailNextAllocationForTesting();
 
     errno = 0;
@@ -429,4 +430,28 @@ TEST(StackPoolArenaTest, CooperatorConfigurationPlumbsStackPoolSettings)
     });
     EXPECT_TRUE(ok);
     cooperator.Shutdown();
+}
+
+TEST(StackPoolArenaTest, HugepageSlabsAreOptInByDefaultAndViaCooperatorConfig)
+{
+    EXPECT_FALSE(coop::s_defaultCooperatorConfiguration.useHugepageSlabs);
+    EXPECT_FALSE(coop::s_defaultCooperatorConfiguration.stackPool.useHugepageSlabs);
+
+    // Default unguarded StackPool allocates heap segments without mapping 2 MiB hugepage slabs.
+    //
+    {
+        coop::StackPool defaultPool({.guardPages = false});
+        void* seg = defaultPool.Allocate(16384);
+        ASSERT_NE(seg, nullptr);
+        EXPECT_FALSE(defaultPool.IsSlabBacked(seg));
+        EXPECT_EQ(defaultPool.GetStats().activeSlabs, 0u);
+        defaultPool.Free(seg, 16384);
+    }
+
+    // Top-level CooperatorConfiguration::useHugepageSlabs forwards into EffectiveStackPoolConfig.
+    //
+    coop::CooperatorConfiguration cfg = coop::s_defaultCooperatorConfiguration;
+    cfg.stackPool.guardPages = false;
+    cfg.useHugepageSlabs = true;
+    EXPECT_TRUE(coop::detail::EffectiveStackPoolConfig(cfg).useHugepageSlabs);
 }

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "coop/chan/channel.h"
+#include "coop/chan/guarded_passage.h"
 #include "coop/chan/passage.h"
 #include "coop/context.h"
 #include "coop/cooperator.h"
@@ -981,3 +982,245 @@ static void BM_Dispatch_MpscContention(benchmark::State& state)
     state.SetItemsProcessed(totalDispatches);
 }
 BENCHMARK(BM_Dispatch_MpscContention)->Arg(1)->Arg(2)->Arg(4)->Arg(8)->UseRealTime();
+
+// ---------------------------------------------------------------------------
+// GuardedPassage benchmarks — zero-indirection SPSC park/wake & N:1 fan-in
+// ---------------------------------------------------------------------------
+
+static void BM_GuardedPassage_PingPong(benchmark::State& state)
+{
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        coop::chan::FixedGuardedPassage<int, 1> ping;
+        coop::chan::FixedGuardedPassage<int, 1> pong;
+
+        auto pingRecv = std::make_unique<coop::chan::RecvSide<int>>(ping);
+        auto pingSend = std::make_unique<coop::chan::SendSide<int>>(ping);
+        auto pongRecv = std::make_unique<coop::chan::RecvSide<int>>(pong);
+        auto pongSend = std::make_unique<coop::chan::SendSide<int>>(pong);
+
+        {
+            coop::Cooperator peerCoop;
+            coop::Thread peerThread(&peerCoop);
+            peerCoop.Submit(
+                [pRecv = std::move(pingRecv), pSend = std::move(pongSend)](
+                    coop::Context* pCtx) mutable
+                {
+                    {
+                        auto localRecv = std::move(pRecv);
+                        auto localSend = std::move(pSend);
+                        int v = 0;
+                        while (localRecv->Pop(pCtx, v))
+                        {
+                            if (!localSend->Push(pCtx, v + 1))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    pCtx->GetCooperator()->Shutdown();
+                });
+
+            int reply = 0;
+            for (auto _ : state)
+            {
+                pingSend->Push(ctx, 1);
+                pongRecv->Pop(ctx, reply);
+                benchmark::DoNotOptimize(reply);
+            }
+
+            // Tear down local endpoints so peer wakes from Pop/Push and exits cleanly.
+            pingSend.reset();
+            pongRecv.reset();
+        }
+    });
+}
+BENCHMARK(BM_GuardedPassage_PingPong);
+
+static void BM_GuardedPassage_Streaming(benchmark::State& state)
+{
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        constexpr size_t RING = 256;
+        int const batch = static_cast<int>(state.range(0));
+
+        coop::chan::FixedGuardedPassage<int, RING> passage;
+        auto recv = std::make_unique<coop::chan::RecvSide<int>>(passage);
+        auto send = std::make_unique<coop::chan::SendSide<int>>(passage);
+        std::atomic<bool> stop{false};
+        int64_t totalItems = 0;
+
+        {
+            coop::Cooperator senderCoop;
+            coop::Thread senderThread(&senderCoop);
+            senderCoop.Submit([&stop, batch, s = std::move(send)](coop::Context* sCtx) mutable
+            {
+                {
+                    auto localSend = std::move(s);
+                    while (!stop.load(std::memory_order_relaxed))
+                    {
+                        for (int i = 0; i < batch; ++i)
+                        {
+                            if (stop.load(std::memory_order_relaxed))
+                            {
+                                break;
+                            }
+                            if (!localSend->Push(sCtx, i))
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                sCtx->GetCooperator()->Shutdown();
+            });
+
+            for (auto _ : state)
+            {
+                for (int i = 0; i < batch; ++i)
+                {
+                    int v = 0;
+                    recv->Pop(ctx, v);
+                    benchmark::DoNotOptimize(v);
+                }
+                totalItems += batch;
+            }
+
+            stop.store(true, std::memory_order_release);
+            // Destroying RecvSide transitions to RecvShutdown and wakes sender if parked in Push.
+            recv.reset();
+        }
+
+        state.SetItemsProcessed(totalItems);
+    });
+}
+BENCHMARK(BM_GuardedPassage_Streaming)->Arg(64)->Arg(256)->Arg(1024);
+
+static void BM_GuardedPassage_FanIn(benchmark::State& state)
+{
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        size_t const kSenders = static_cast<size_t>(state.range(0));
+        constexpr size_t RING = 256;
+        constexpr int BATCH_PER_ITER = 1024;
+
+        std::vector<std::unique_ptr<coop::chan::FixedGuardedPassage<int, RING>>> passages;
+        std::vector<coop::chan::RecvSide<int>> recvs;
+        std::vector<coop::chan::SendSide<int>> sends;
+        passages.reserve(kSenders);
+        recvs.reserve(kSenders);
+        sends.reserve(kSenders);
+
+        for (size_t i = 0; i < kSenders; ++i)
+        {
+            passages.push_back(
+                std::make_unique<coop::chan::FixedGuardedPassage<int, RING>>());
+            recvs.emplace_back(*passages.back());
+            sends.emplace_back(*passages.back());
+        }
+
+        std::atomic<bool> stop{false};
+        int64_t totalItems = 0;
+
+        {
+            struct SenderPeer
+            {
+                coop::Cooperator coop;
+                coop::Thread thread;
+                SenderPeer() : coop(), thread(&coop) {}
+            };
+
+            std::vector<std::unique_ptr<SenderPeer>> peers;
+            peers.reserve(kSenders);
+            for (size_t i = 0; i < kSenders; ++i)
+            {
+                peers.push_back(std::make_unique<SenderPeer>());
+                peers.back()->coop.Submit(
+                    [&stop, send = std::move(sends[i])](coop::Context* sCtx) mutable
+                    {
+                        {
+                            auto localSend = std::move(send);
+                            int seq = 0;
+                            while (!stop.load(std::memory_order_relaxed))
+                            {
+                                if (!localSend.Push(sCtx, seq++))
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        sCtx->GetCooperator()->Shutdown();
+                    });
+            }
+
+            coop::Coordinator sharedDoorbell(ctx);
+            for (size_t i = 0; i < kSenders; ++i)
+            {
+                recvs[i].BindWake(ctx->GetCooperator(), &sharedDoorbell);
+            }
+
+            size_t cursor = 0;
+
+            for (auto _ : state)
+            {
+                int drained = 0;
+                while (drained < BATCH_PER_ITER)
+                {
+                    bool poppedAny = false;
+                    for (size_t step = 0; step < kSenders && drained < BATCH_PER_ITER; ++step)
+                    {
+                        size_t const idx = (cursor + step) % kSenders;
+                        int v = 0;
+                        while (drained < BATCH_PER_ITER && recvs[idx].TryPop(v))
+                        {
+                            benchmark::DoNotOptimize(v);
+                            ++drained;
+                            poppedAny = true;
+                        }
+                    }
+                    cursor = (cursor + 1) % kSenders;
+
+                    if (poppedAny || drained >= BATCH_PER_ITER)
+                    {
+                        continue;
+                    }
+
+                    bool wakeAborted = false;
+                    for (size_t i = 0; i < kSenders; ++i)
+                    {
+                        if (recvs[i].ArmWake())
+                        {
+                            wakeAborted = true;
+                            for (size_t j = 0; j < i; ++j)
+                            {
+                                recvs[j].DisarmWake();
+                            }
+                            break;
+                        }
+                    }
+
+                    if (!wakeAborted)
+                    {
+                        coop::CoordinateWith(ctx, &sharedDoorbell);
+                        for (size_t i = 0; i < kSenders; ++i)
+                        {
+                            recvs[i].DisarmWake();
+                        }
+                    }
+                }
+                totalItems += BATCH_PER_ITER;
+            }
+
+            stop.store(true, std::memory_order_release);
+            for (size_t i = 0; i < kSenders; ++i)
+            {
+                recvs[i].UnbindWake();
+            }
+            // Destroy RecvSides before joining sender threads so any parked Push wakes immediately.
+            recvs.clear();
+        }
+
+        state.SetItemsProcessed(totalItems);
+    });
+}
+BENCHMARK(BM_GuardedPassage_FanIn)->Arg(1)->Arg(2)->Arg(4)->Arg(8);

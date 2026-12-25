@@ -627,3 +627,754 @@ TEST(PassageTest, BracedValuesRemainAccepted)
         EXPECT_EQ(value, (Value{3, 4}));
     });
 }
+
+// ---------------------------------------------------------------------------
+// GuardedPassage cooperative park/wake and multi-passage fan-in tests
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+template<typename T, size_t N>
+struct LayoutProbePassage : FixedGuardedPassage<T, N>
+{
+    T const* BaseRingPtr() const { return &this->m_ring[0]; }
+};
+
+struct alignas(64) Aligned64Value
+{
+    uint64_t a{0};
+    uint64_t b{0};
+};
+
+struct alignas(128) Aligned128Value
+{
+    uint64_t a{0};
+    uint64_t b{0};
+};
+
+} // namespace
+
+TEST(GuardedPassageTest, FlexibleArrayContiguityAcrossAlignments)
+{
+    {
+        LayoutProbePassage<char, 7> p;
+        RecvSide<char> r(p);
+        SendSide<char> s(p);
+        EXPECT_NE(p.BaseRingPtr(), nullptr);
+        for (int i = 0; i < 7; ++i)
+            ASSERT_TRUE(s.TryPush(static_cast<char>('a' + i)));
+        EXPECT_TRUE(s.IsFull());
+        for (int i = 0; i < 7; ++i)
+        {
+            char v = 0;
+            ASSERT_TRUE(r.TryPop(v));
+            EXPECT_EQ(v, static_cast<char>('a' + i));
+        }
+    }
+
+    {
+        LayoutProbePassage<Aligned64Value, 4> p;
+        RecvSide<Aligned64Value> r(p);
+        SendSide<Aligned64Value> s(p);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(p.BaseRingPtr()) % 64u, 0u);
+        for (uint64_t i = 0; i < 4; ++i)
+            ASSERT_TRUE(s.TryPush(Aligned64Value{i, i * 10}));
+        for (uint64_t i = 0; i < 4; ++i)
+        {
+            Aligned64Value v;
+            ASSERT_TRUE(r.TryPop(v));
+            EXPECT_EQ(v.a, i);
+            EXPECT_EQ(v.b, i * 10);
+        }
+    }
+
+    {
+        LayoutProbePassage<Aligned128Value, 3> p;
+        RecvSide<Aligned128Value> r(p);
+        SendSide<Aligned128Value> s(p);
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(p.BaseRingPtr()) % 128u, 0u);
+        for (uint64_t i = 0; i < 3; ++i)
+            ASSERT_TRUE(s.TryPush(Aligned128Value{i + 1, i + 100}));
+        for (uint64_t i = 0; i < 3; ++i)
+        {
+            Aligned128Value v;
+            ASSERT_TRUE(r.TryPop(v));
+            EXPECT_EQ(v.a, i + 1);
+            EXPECT_EQ(v.b, i + 100);
+        }
+    }
+}
+
+TEST(GuardedPassageTest, SameCooperatorBlockingPushPopBackpressureAndTeardown)
+{
+    test::RunInCooperator([](coop::Context* ctx)
+    {
+        constexpr int kCount = 512;
+        FixedGuardedPassage<int, 2> passage;
+        auto recv = std::make_unique<RecvSide<int>>(passage);
+
+        coop::Coordinator producerDone(ctx);
+        ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* pCtx)
+        {
+            {
+                SendSide<int> send(passage);
+                for (int i = 0; i < kCount; ++i)
+                {
+                    EXPECT_TRUE(send.Push(pCtx, i));
+                }
+            }
+            producerDone.Release(pCtx, false);
+        }));
+
+        for (int expected = 0; expected < kCount; ++expected)
+        {
+            int got = -1;
+            ASSERT_TRUE(recv->Pop(ctx, got));
+            EXPECT_EQ(got, expected);
+        }
+
+        // Sender tears down after pushing kCount items; next Pop must return false.
+        int trailing = -1;
+        EXPECT_FALSE(recv->Pop(ctx, trailing));
+        EXPECT_TRUE(recv->SenderDone());
+
+        CoordinateWith(ctx, &producerDone);
+        recv.reset();
+    });
+}
+
+TEST(GuardedPassageTest, CrossCooperatorBlockingPushPopAndTeardownWake)
+{
+    // Part 1: Full stream transfer across two cooperators with capacity-4 backpressure
+    // and sender-teardown EOF wake.
+    {
+        constexpr int kItems = 4096;
+        FixedGuardedPassage<std::unique_ptr<int>, 4> passage;
+        RecvSide<std::unique_ptr<int>> recv(passage);
+        SendSide<std::unique_ptr<int>> send(passage);
+
+        std::atomic<int> consumedCount{0};
+        std::atomic<int64_t> consumedSum{0};
+
+        {
+            coop::Cooperator prodCoop;
+            coop::Cooperator consCoop;
+            coop::Thread prodThread(&prodCoop);
+            coop::Thread consThread(&consCoop);
+
+            consCoop.Submit([&, recv = std::move(recv)](coop::Context* cCtx) mutable
+            {
+                {
+                    auto localRecv = std::move(recv);
+                    std::unique_ptr<int> item;
+                    int expected = 0;
+                    while (localRecv.Pop(item))
+                    {
+                        ASSERT_NE(item, nullptr);
+                        EXPECT_EQ(*item, expected);
+                        consumedSum.fetch_add(*item, std::memory_order_relaxed);
+                        consumedCount.fetch_add(1, std::memory_order_relaxed);
+                        ++expected;
+                    }
+                    EXPECT_EQ(expected, kItems);
+                }
+                cCtx->GetCooperator()->Shutdown();
+            });
+
+            prodCoop.Submit([&, send = std::move(send)](coop::Context* pCtx) mutable
+            {
+                {
+                    auto localSend = std::move(send);
+                    for (int i = 0; i < kItems; ++i)
+                    {
+                        auto ptr = std::make_unique<int>(i);
+                        ASSERT_TRUE(localSend.Push(std::move(ptr)));
+                        EXPECT_EQ(ptr, nullptr);
+                    }
+                }
+                pCtx->GetCooperator()->Shutdown();
+            });
+        }
+
+        EXPECT_EQ(consumedCount.load(), kItems);
+        int64_t const expectedSum = static_cast<int64_t>(kItems - 1) * kItems / 2;
+        EXPECT_EQ(consumedSum.load(), expectedSum);
+    }
+
+    // Part 2: Receiver teardown wakes a producer blocked in Push on a full ring,
+    // returning false and preserving ownership of the unpushed value.
+    {
+        FixedGuardedPassage<std::unique_ptr<int>, 2> passage;
+        RecvSide<std::unique_ptr<int>> recv(passage);
+        SendSide<std::unique_ptr<int>> send(passage);
+
+        std::binary_semaphore ringFull(0);
+        std::atomic<bool> thirdPushResult{true};
+        std::atomic<bool> ownershipPreserved{false};
+
+        {
+            coop::Cooperator prodCoop;
+            coop::Cooperator consCoop;
+            coop::Thread prodThread(&prodCoop);
+            coop::Thread consThread(&consCoop);
+
+            prodCoop.Submit([&, send = std::move(send)](coop::Context* pCtx) mutable
+            {
+                {
+                    auto localSend = std::move(send);
+                    ASSERT_TRUE(localSend.Push(pCtx, std::make_unique<int>(10)));
+                    ASSERT_TRUE(localSend.Push(pCtx, std::make_unique<int>(20)));
+                    EXPECT_TRUE(localSend.IsFull());
+                    ringFull.release();
+
+                    auto unpushed = std::make_unique<int>(999);
+                    int* raw = unpushed.get();
+                    bool ok = localSend.Push(pCtx, std::move(unpushed));
+                    thirdPushResult.store(ok, std::memory_order_release);
+                    ownershipPreserved.store(
+                        unpushed.get() == raw && *unpushed == 999,
+                        std::memory_order_release);
+                }
+                pCtx->GetCooperator()->Shutdown();
+            });
+
+            consCoop.Submit([&, recv = std::move(recv)](coop::Context* cCtx) mutable
+            {
+                ringFull.acquire();
+                // Give the producer a moment to park in Push, then tear down RecvSide.
+                usleep(2000);
+                {
+                    auto localRecv = std::move(recv);
+                }
+                cCtx->GetCooperator()->Shutdown();
+            });
+        }
+
+        EXPECT_FALSE(thirdPushResult.load(std::memory_order_acquire));
+        EXPECT_TRUE(ownershipPreserved.load(std::memory_order_acquire));
+    }
+}
+
+TEST(GuardedPassageTest, PushKillAndPopKillRespectCancellationAndDeadline)
+{
+    // Part 1: PopKill parked on an empty passage unblocks when its context is killed.
+    {
+        FixedGuardedPassage<int, 2> passage;
+        RecvSide<int> recv(passage);
+        SendSide<int> send(passage);
+
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            coop::Context::Handle childHandle;
+            coop::Coordinator entered(ctx);
+            coop::Coordinator finished(ctx);
+            bool popOk = true;
+
+            ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* cCtx)
+            {
+                entered.Release(cCtx, false);
+                int v = -1;
+                popOk = recv.PopKill(cCtx, v);
+                finished.Release(cCtx, false);
+            }, &childHandle));
+
+            CoordinateWith(ctx, &entered);
+            ctx->Yield(true);
+            ctx->GetCooperator()->BoundarySafeKill(&childHandle);
+            CoordinateWith(ctx, &finished);
+
+            EXPECT_FALSE(popOk);
+
+            // Passage remains usable by non-killed contexts after cancelled PopKill.
+            ASSERT_TRUE(send.Push(ctx, 77));
+            int got = 0;
+            ASSERT_TRUE(recv.Pop(ctx, got));
+            EXPECT_EQ(got, 77);
+        });
+    }
+
+    // Part 2: PushKill parked on a full passage unblocks on context deadline expiry
+    // and preserves ownership of the caller's move-only value.
+    {
+        FixedGuardedPassage<std::unique_ptr<int>, 1> passage;
+        RecvSide<std::unique_ptr<int>> recv(passage);
+        SendSide<std::unique_ptr<int>> send(passage);
+
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            ASSERT_TRUE(send.TryPush(std::make_unique<int>(1)));
+            EXPECT_TRUE(send.IsFull());
+
+            coop::Coordinator finished(ctx);
+            bool pushOk = true;
+            bool valueIntact = false;
+            coop::KillCause cause = coop::KillCause::None;
+
+            ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* pCtx)
+            {
+                pCtx->SetDeadlineIn(std::chrono::milliseconds(15));
+                auto blockedVal = std::make_unique<int>(4242);
+                int* identity = blockedVal.get();
+                pushOk = send.PushKill(pCtx, std::move(blockedVal));
+                valueIntact = (blockedVal.get() == identity && *blockedVal == 4242);
+                cause = pCtx->WhyKilled();
+                finished.Release(pCtx, false);
+            }));
+
+            CoordinateWith(ctx, &finished);
+            EXPECT_FALSE(pushOk);
+            EXPECT_TRUE(valueIntact);
+            EXPECT_EQ(cause, coop::KillCause::Deadline);
+
+            std::unique_ptr<int> first;
+            ASSERT_TRUE(recv.Pop(ctx, first));
+            ASSERT_NE(first, nullptr);
+            EXPECT_EQ(*first, 1);
+        });
+    }
+}
+
+TEST(GuardedPassageTest, BlockingPushPopZeroHeapAllocations)
+{
+    FixedGuardedPassage<int, 1> ping;
+    FixedGuardedPassage<int, 1> pong;
+    RecvSide<int> pingRecv(ping);
+    SendSide<int> pingSend(ping);
+    RecvSide<int> pongRecv(pong);
+    SendSide<int> pongSend(pong);
+
+    constexpr int kWarmupRounds = 8;
+    constexpr int kMeasuredRounds = 128;
+
+    std::atomic<unsigned> prodAllocs{999};
+    std::atomic<unsigned> consAllocs{999};
+
+    {
+        coop::Cooperator prodCoop;
+        coop::Cooperator consCoop;
+        coop::Thread prodThread(&prodCoop);
+        coop::Thread consThread(&consCoop);
+
+        consCoop.Submit(
+            [&, pingRecv = std::move(pingRecv), pongSend = std::move(pongSend)](
+                coop::Context* cCtx) mutable
+            {
+                {
+                    auto r = std::move(pingRecv);
+                    auto s = std::move(pongSend);
+                    int v = 0;
+                    for (int i = 0; i < kWarmupRounds; ++i)
+                    {
+                        ASSERT_TRUE(r.Pop(cCtx, v));
+                        ASSERT_TRUE(s.Push(cCtx, v + 1));
+                    }
+
+                    test::ScopedAllocationProbe probe(1);
+                    for (int i = 0; i < kMeasuredRounds; ++i)
+                    {
+                        ASSERT_TRUE(r.Pop(cCtx, v));
+                        ASSERT_TRUE(s.Push(cCtx, v + 1));
+                    }
+                    consAllocs.store(probe.Count(), std::memory_order_release);
+                }
+                cCtx->GetCooperator()->Shutdown();
+            });
+
+        prodCoop.Submit(
+            [&, pingSend = std::move(pingSend), pongRecv = std::move(pongRecv)](
+                coop::Context* pCtx) mutable
+            {
+                {
+                    auto s = std::move(pingSend);
+                    auto r = std::move(pongRecv);
+                    int reply = 0;
+                    for (int i = 0; i < kWarmupRounds; ++i)
+                    {
+                        ASSERT_TRUE(s.Push(pCtx, i));
+                        ASSERT_TRUE(r.Pop(pCtx, reply));
+                        EXPECT_EQ(reply, i + 1);
+                    }
+
+                    test::ScopedAllocationProbe probe(0);
+                    for (int i = 0; i < kMeasuredRounds; ++i)
+                    {
+                        ASSERT_TRUE(s.Push(pCtx, i));
+                        ASSERT_TRUE(r.Pop(pCtx, reply));
+                        EXPECT_EQ(reply, i + 1);
+                    }
+                    prodAllocs.store(probe.Count(), std::memory_order_release);
+                }
+                pCtx->GetCooperator()->Shutdown();
+            });
+    }
+
+    EXPECT_EQ(prodAllocs.load(std::memory_order_acquire), 0u);
+    EXPECT_EQ(consAllocs.load(std::memory_order_acquire), 0u);
+}
+
+TEST(GuardedPassageTest, MultiPassageFanInSharedDoorbellZeroLostWakes)
+{
+    constexpr size_t kSenders = 4;
+    constexpr uint64_t kItemsPerSender = 1000;
+
+    struct TaggedItem
+    {
+        uint32_t sender{0};
+        uint64_t seq{0};
+    };
+
+    std::vector<std::unique_ptr<FixedGuardedPassage<TaggedItem, 16>>> passages;
+    std::vector<RecvSide<TaggedItem>> recvs;
+    std::vector<SendSide<TaggedItem>> sends;
+    passages.reserve(kSenders);
+    recvs.reserve(kSenders);
+    sends.reserve(kSenders);
+
+    for (size_t i = 0; i < kSenders; ++i)
+    {
+        passages.push_back(std::make_unique<FixedGuardedPassage<TaggedItem, 16>>());
+        recvs.emplace_back(*passages.back());
+        sends.emplace_back(*passages.back());
+    }
+
+    std::atomic<uint64_t> totalReceived{0};
+    std::atomic<unsigned> receiverSteadyAllocs{999};
+
+    {
+        struct SenderWorker
+        {
+            coop::Cooperator coop;
+            coop::Thread thread;
+            SenderWorker() : coop(), thread(&coop) {}
+        };
+
+        std::vector<std::unique_ptr<SenderWorker>> senderWorkers;
+        senderWorkers.reserve(kSenders);
+        for (size_t i = 0; i < kSenders; ++i)
+        {
+            senderWorkers.push_back(std::make_unique<SenderWorker>());
+        }
+
+        coop::Cooperator recvCoop;
+        coop::Thread recvThread(&recvCoop);
+
+        recvCoop.Submit([&, recvs = std::move(recvs)](coop::Context* rCtx) mutable
+        {
+            {
+                auto localRecvs = std::move(recvs);
+                coop::Coordinator sharedDoorbell(rCtx);
+                for (size_t i = 0; i < kSenders; ++i)
+                {
+                    localRecvs[i].BindWake(rCtx->GetCooperator(), &sharedDoorbell);
+                }
+
+                uint64_t nextSeq[kSenders]{};
+                size_t cursor = 0;
+                uint64_t count = 0;
+
+                test::ScopedAllocationProbe probe(2);
+
+                while (true)
+                {
+                    bool poppedAny = false;
+                    bool anyLive = false;
+
+                    for (size_t step = 0; step < kSenders; ++step)
+                    {
+                        size_t const idx = (cursor + step) % kSenders;
+                        TaggedItem item;
+                        while (localRecvs[idx].TryPop(item))
+                        {
+                            ASSERT_EQ(item.sender, idx);
+                            EXPECT_EQ(item.seq, nextSeq[idx]);
+                            ++nextSeq[idx];
+                            ++count;
+                            poppedAny = true;
+                        }
+                        if (!localRecvs[idx].SenderDone() || !localRecvs[idx].IsEmpty())
+                        {
+                            anyLive = true;
+                        }
+                    }
+                    cursor = (cursor + 1) % kSenders;
+
+                    if (poppedAny)
+                    {
+                        continue;
+                    }
+                    if (!anyLive)
+                    {
+                        break;
+                    }
+
+                    bool wakeAborted = false;
+                    for (size_t i = 0; i < kSenders; ++i)
+                    {
+                        if (localRecvs[i].SenderDone() && localRecvs[i].IsEmpty())
+                        {
+                            continue;
+                        }
+                        if (localRecvs[i].ArmWake())
+                        {
+                            wakeAborted = true;
+                            for (size_t j = 0; j < i; ++j)
+                            {
+                                localRecvs[j].DisarmWake();
+                            }
+                            break;
+                        }
+                    }
+
+                    if (wakeAborted)
+                    {
+                        continue;
+                    }
+
+                    CoordinateWith(rCtx, &sharedDoorbell);
+                    for (size_t i = 0; i < kSenders; ++i)
+                    {
+                        localRecvs[i].DisarmWake();
+                    }
+                }
+
+                receiverSteadyAllocs.store(probe.Count(), std::memory_order_release);
+
+                for (size_t i = 0; i < kSenders; ++i)
+                {
+                    localRecvs[i].UnbindWake();
+                    EXPECT_EQ(nextSeq[i], kItemsPerSender);
+                }
+                totalReceived.store(count, std::memory_order_release);
+            }
+            rCtx->GetCooperator()->Shutdown();
+        });
+
+        for (size_t i = 0; i < kSenders; ++i)
+        {
+            senderWorkers[i]->coop.Submit(
+                [i, send = std::move(sends[i])](coop::Context* sCtx) mutable
+                {
+                    {
+                        auto localSend = std::move(send);
+                        for (uint64_t seq = 0; seq < kItemsPerSender; ++seq)
+                        {
+                            ASSERT_TRUE(localSend.Push(
+                                sCtx, TaggedItem{static_cast<uint32_t>(i), seq}));
+                            // Stagger bursts across senders to force repeated empty-ring
+                            // fan-in parks and multi-sender concurrent wakeups.
+                            if ((seq & 31u) == (i * 7u))
+                            {
+                                sCtx->Yield(true);
+                            }
+                        }
+                    }
+                    sCtx->GetCooperator()->Shutdown();
+                });
+        }
+    }
+
+    EXPECT_EQ(totalReceived.load(std::memory_order_acquire), kSenders * kItemsPerSender);
+    EXPECT_EQ(receiverSteadyAllocs.load(std::memory_order_acquire), 0u);
+}
+
+TEST(GuardedPassageTest, MultiPassageFanInReceiverEarlyAbortWakesAllSenders)
+{
+    constexpr size_t kSenders = 4;
+    std::vector<std::unique_ptr<FixedGuardedPassage<int, 4>>> passages;
+    std::vector<RecvSide<int>> recvs;
+    std::vector<SendSide<int>> sends;
+
+    for (size_t i = 0; i < kSenders; ++i)
+    {
+        passages.push_back(std::make_unique<FixedGuardedPassage<int, 4>>());
+        recvs.emplace_back(*passages.back());
+        sends.emplace_back(*passages.back());
+    }
+
+    std::atomic<size_t> sendersExited{0};
+
+    {
+        struct SenderWorker
+        {
+            coop::Cooperator coop;
+            coop::Thread thread;
+            SenderWorker() : coop(), thread(&coop) {}
+        };
+
+        std::vector<std::unique_ptr<SenderWorker>> senderWorkers;
+        for (size_t i = 0; i < kSenders; ++i)
+        {
+            senderWorkers.push_back(std::make_unique<SenderWorker>());
+        }
+
+        coop::Cooperator recvCoop;
+        coop::Thread recvThread(&recvCoop);
+
+        for (size_t i = 0; i < kSenders; ++i)
+        {
+            senderWorkers[i]->coop.Submit(
+                [&, send = std::move(sends[i])](coop::Context* sCtx) mutable
+                {
+                    {
+                        auto localSend = std::move(send);
+                        int seq = 0;
+                        while (localSend.Push(sCtx, seq++)) {}
+                    }
+                    sendersExited.fetch_add(1, std::memory_order_acq_rel);
+                    sCtx->GetCooperator()->Shutdown();
+                });
+        }
+
+        recvCoop.Submit([&, recvs = std::move(recvs)](coop::Context* rCtx) mutable
+        {
+            {
+                auto localRecvs = std::move(recvs);
+                coop::Coordinator sharedDoorbell(rCtx);
+                for (size_t i = 0; i < kSenders; ++i)
+                {
+                    localRecvs[i].BindWake(rCtx, &sharedDoorbell);
+                }
+
+                int consumed = 0;
+                while (consumed < 32)
+                {
+                    bool any = false;
+                    for (size_t i = 0; i < kSenders && consumed < 32; ++i)
+                    {
+                        int v = 0;
+                        if (localRecvs[i].TryPop(v))
+                        {
+                            ++consumed;
+                            any = true;
+                        }
+                    }
+                    if (any || consumed >= 32)
+                        continue;
+
+                    bool ready = false;
+                    for (size_t i = 0; i < kSenders; ++i)
+                    {
+                        if (localRecvs[i].ArmWake())
+                        {
+                            ready = true;
+                            for (size_t j = 0; j < i; ++j)
+                                localRecvs[j].CancelWake();
+                            break;
+                        }
+                    }
+                    if (!ready)
+                    {
+                        CoordinateWithKill(rCtx, &sharedDoorbell);
+                        for (size_t i = 0; i < kSenders; ++i)
+                            localRecvs[i].CancelWake();
+                    }
+                }
+
+                // Unbind before sharedDoorbell unwinds; localRecvs destruction then
+                // wakes all 4 senders parked on full rings.
+                for (size_t i = 0; i < kSenders; ++i)
+                {
+                    localRecvs[i].UnbindWake();
+                }
+            }
+            rCtx->GetCooperator()->Shutdown();
+        });
+    }
+
+    EXPECT_EQ(sendersExited.load(std::memory_order_acquire), kSenders);
+}
+
+TEST(GuardedPassageTest, ImmediateDestructionWhileWakeNotificationInFlightIsSafe)
+{
+    // Stress WaitForShutdown()'s m_wakesInFlight tracking: the consumer owns the
+    // FixedGuardedPassage on its own cooperator fiber, arms wake, catches the item
+    // or wake as the remote producer pushes and immediately destroys SendSide, and
+    // then immediately destroys RecvSide + FixedGuardedPassage before yielding to
+    // drain the cooperator's inbound submission list.
+    //
+    constexpr int kIterations = 256;
+
+    std::binary_semaphore sendReady(0);
+    std::binary_semaphore iterDone(0);
+    SendSide<int>* sharedSendSlot = nullptr;
+    std::atomic<bool> stopProducer{false};
+    std::atomic<uint32_t> observedInFlightOnDestroy{0};
+
+    {
+        coop::Cooperator prodCoop;
+        coop::Cooperator consCoop;
+        coop::Thread prodThread(&prodCoop);
+        coop::Thread consThread(&consCoop);
+
+        prodCoop.Submit([&](coop::Context* pCtx)
+        {
+            while (true)
+            {
+                sendReady.acquire();
+                if (stopProducer.load(std::memory_order_acquire))
+                {
+                    break;
+                }
+                auto localSend = std::move(*sharedSendSlot);
+                sharedSendSlot = nullptr;
+                // Consumer is already armed, so TryPush posts an inline SubmissionEntry
+                // onto consCoop right before ~SendSide tears down the sender endpoint.
+                ASSERT_TRUE(localSend.TryPush(12345));
+                // ~SendSide runs right here at end of iteration!
+                iterDone.release();
+            }
+            pCtx->GetCooperator()->Shutdown();
+        });
+
+        consCoop.Submit([&](coop::Context* cCtx)
+        {
+            for (int iter = 0; iter < kIterations; ++iter)
+            {
+                auto passage = std::make_unique<FixedGuardedPassage<int, 2>>();
+                auto recv = std::make_unique<RecvSide<int>>(*passage);
+                SendSide<int> send(*passage);
+
+                coop::Coordinator doorbell(cCtx);
+                recv->BindWake(cCtx, &doorbell);
+                // Arm m_consumerWaiting = true BEFORE waking producer thread so producer's
+                // TryPush + ~SendSide posts an inline SubmissionEntry onto consCoop.
+                ASSERT_FALSE(recv->ArmWake());
+
+                sharedSendSlot = &send;
+                sendReady.release();
+
+                int val = 0;
+                if ((iter & 1) == 0)
+                {
+                    // Spin-catch TryPop without yielding first, so consCoop's submission
+                    // queue STILL holds &passage->m_consumerWakeEntry when passage.reset()
+                    // runs right below!
+                    while (!recv->TryPop(val)) {}
+                    recv->DisarmWake();
+                }
+                else
+                {
+                    ASSERT_TRUE(recv->Pop(cCtx, val));
+                }
+                EXPECT_EQ(val, 12345);
+
+                iterDone.acquire();
+                recv->UnbindWake();
+                recv.reset();
+                if (passage->WakesInFlight() > 0)
+                {
+                    observedInFlightOnDestroy.fetch_add(1, std::memory_order_relaxed);
+                }
+                passage.reset(); // Must block/yield until m_wakesInFlight reaches 0!
+            }
+
+            stopProducer.store(true, std::memory_order_release);
+            sendReady.release();
+            cCtx->GetCooperator()->Shutdown();
+        });
+    }
+
+    EXPECT_GT(observedInFlightOnDestroy.load(std::memory_order_acquire), 0u);
+}
+

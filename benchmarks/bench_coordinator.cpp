@@ -44,7 +44,25 @@ static void RunBenchmark(benchmark::State& state,
 // Uncontended: single context, fast paths
 // ---------------------------------------------------------------------------
 
+// Sub-nanosecond Google Benchmark loop floor inside a Cooperator context.
+//
+static void BM_EmptyLoop(benchmark::State& state)
+{
+    RunBenchmark(state, [](coop::Context*, benchmark::State& state)
+    {
+        uint64_t n = 0;
+        for (auto _ : state)
+        {
+            benchmark::DoNotOptimize(n);
+            benchmark::ClobberMemory();
+        }
+    });
+}
+BENCHMARK(BM_EmptyLoop);
+
 // Raw TryAcquire + Release on an unheld coordinator. No context switching, no kill signal.
+// ClobberMemory barriers prevent Clang / LTO from dead-store-eliminating TryAcquire's
+// m_held = true write ahead of Release's m_held = false write.
 //
 static void BM_AcquireRelease(benchmark::State& state)
 {
@@ -53,8 +71,11 @@ static void BM_AcquireRelease(benchmark::State& state)
         coop::Coordinator coord;
         for (auto _ : state)
         {
-            coord.TryAcquire(ctx);
+            bool ok = coord.TryAcquire(ctx);
+            benchmark::DoNotOptimize(ok);
+            benchmark::ClobberMemory();
             coord.Release(ctx, false);
+            benchmark::ClobberMemory();
         }
     });
 }

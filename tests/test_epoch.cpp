@@ -1085,11 +1085,11 @@ TEST(EpochWatermarkTest, ConcurrentReclaimerNeverFreesTraversedNode)
             ctx->Yield(true);
         }
         EXPECT_EQ(mgr.PendingCount(), 0u);
-        delete slot.load();
         ctx->GetCooperator()->Shutdown();
     });
     }  // threads join here
 
+    delete slot.load(std::memory_order_acquire);
     EXPECT_EQ(poisoned.load(), 0u);
     EXPECT_GT(traversals.load(), 0u);
 }
@@ -2634,11 +2634,11 @@ TEST(EpochWatermarkTest, ConcurrentAdvancePinNeverFreesProtectedNode)
                 ctx->Yield(true);
             }
             EXPECT_EQ(mgr.PendingCount(), 0u);
-            delete currentSlot.load(std::memory_order_acquire);
             ctx->GetCooperator()->Shutdown();
         });
     }
 
+    delete currentSlot.load(std::memory_order_acquire);
     EXPECT_EQ(poisoned.load(), 0u);
     EXPECT_GT(advances.load(), 0u);
 }

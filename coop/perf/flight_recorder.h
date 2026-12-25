@@ -144,7 +144,7 @@ class FlightRing
     //
     void Record(const FlightEvent& ev) noexcept
     {
-        Slot* slots = m_slots.load(std::memory_order_relaxed);
+        Slot* slots = m_slots.load(std::memory_order_acquire);
         if (!slots) [[unlikely]]
         {
             slots = EnsureAllocated();
@@ -185,7 +185,7 @@ class FlightRing
 
     void StoreRecordWords(uint64_t ticket, const FlightEvent& ev, size_t wordCount = 4) noexcept
     {
-        Slot* slots = m_slots.load(std::memory_order_relaxed);
+        Slot* slots = m_slots.load(std::memory_order_acquire);
         if (!slots)
         {
             return;

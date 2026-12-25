@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "coordinator.h"
+#include "detail/asan_fiber.h"
 #include "epoch/state.h"
 #include "signal.h"
 #include "time/interval.h"
@@ -345,6 +346,10 @@ struct Context : EmbeddedListHookups<Context, int, CONTEXT_LIST_ALL>
     CooperateSubmission* m_ownedSubmission{nullptr};
 
   public:
+#if COOP_HAVE_TSAN
+    void* m_tsanFiber{nullptr};
+#endif
+
     // Must be last member
     //
     Segment m_segment;

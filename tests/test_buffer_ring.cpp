@@ -133,7 +133,7 @@ extern "C" io_uring_buf_ring* __real_io_uring_setup_buf_ring(io_uring*, unsigned
                                                              int*);
 extern "C" int __real_io_uring_free_buf_ring(io_uring*, io_uring_buf_ring*, unsigned, int);
 
-extern "C" int __wrap_uname(utsname* name)
+extern "C" __attribute__((no_sanitize("thread"))) int __wrap_uname(utsname* name)
 {
     if (!kernel)
         return __real_uname(name);
@@ -150,7 +150,7 @@ extern "C" int __wrap_uname(utsname* name)
     return 0;
 }
 
-extern "C" void* __wrap_mmap(void* address, size_t size, int prot, int flags, int fd, off_t offset)
+extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_mmap(void* address, size_t size, int prot, int flags, int fd, off_t offset)
 {
     if (kernel)
         ++kernel->compatAllocationAttempts;
@@ -162,7 +162,7 @@ extern "C" void* __wrap_mmap(void* address, size_t size, int prot, int flags, in
     return __real_mmap(address, size, prot, flags, fd, offset);
 }
 
-extern "C" int __wrap_munmap(void* address, size_t size)
+extern "C" __attribute__((no_sanitize("thread"))) int __wrap_munmap(void* address, size_t size)
 {
     if (kernel)
     {

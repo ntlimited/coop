@@ -25,6 +25,10 @@ struct BareContext
     void* sp = nullptr;
     void* nativeSp = nullptr;
     coop::detail::StackRegion nativeRegion;
+#if COOP_HAVE_TSAN
+    void* fiber = nullptr;
+    void* nativeFiber = nullptr;
+#endif
     void (*entry)(BareContext*) = nullptr;
     void* data = nullptr;
     bool completed = false;
@@ -34,22 +38,37 @@ struct BareContext
 #if COOP_HAVE_ASAN
         nativeRegion = coop::detail::CurrentThreadStack();
 #endif
+#if COOP_HAVE_TSAN
+        nativeFiber = coop::detail::TsanCurrentFiber();
+        fiber = coop::detail::TsanCreateFiber();
+#endif
         auto top = reinterpret_cast<uintptr_t>(stack.get() + kStackSize) & ~uintptr_t{15};
         sp = ContextInit(reinterpret_cast<void*>(top), reinterpret_cast<coop::Context*>(this));
     }
 
+    ~BareContext()
+    {
+#if COOP_HAVE_TSAN
+        coop::detail::TsanDestroyFiber(fiber);
+#endif
+    }
+
     int Resume(int result)
     {
+        void* targetSp = sp;
         COOP_ASAN_SWITCH_BEGIN((coop::detail::StackRegion{stack.get(), kStackSize}));
-        int value = ContextSwitch(&nativeSp, sp, result);
+        COOP_TSAN_SWITCH(fiber);
+        int value = ContextSwitch(&nativeSp, targetSp, result);
         COOP_ASAN_SWITCH_END();
         return value;
     }
 
     int Yield(int result)
     {
+        void* targetSp = nativeSp;
         COOP_ASAN_SWITCH_BEGIN(nativeRegion);
-        int value = ContextSwitch(&sp, nativeSp, result);
+        COOP_TSAN_SWITCH(nativeFiber);
+        int value = ContextSwitch(&sp, targetSp, result);
         COOP_ASAN_SWITCH_END();
         return value;
     }
@@ -68,8 +87,12 @@ extern "C" void CoopContextEntry(coop::Context* opaque)
     auto* context = reinterpret_cast<BareContext*>(opaque);
     context->entry(context);
     context->completed = true;
+    void* targetSp = context->nativeSp;
     COOP_ASAN_SWITCH_BEGIN_FINAL(context->nativeRegion);
-    ContextSwitch(&context->sp, context->nativeSp, -1);
+#if COOP_HAVE_TSAN
+    COOP_TSAN_SWITCH(context->nativeFiber);
+#endif
+    ContextSwitch(&context->sp, targetSp, -1);
     std::abort();
 }
 

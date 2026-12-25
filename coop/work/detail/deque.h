@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace coop
 {
@@ -29,6 +30,7 @@ template<typename T, size_t CAP = 256>
 class Deque
 {
     static_assert((CAP & (CAP - 1)) == 0, "CAP must be a power of two");
+    static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable");
     static constexpr int64_t kMask = (int64_t)CAP - 1;
 
   public:
@@ -46,9 +48,8 @@ class Deque
         {
             return false;                                       // full
         }
-        m_buf[b & kMask] = v;
-        std::atomic_thread_fence(std::memory_order_release);    // publish the slot before bottom
-        m_bottom.store(b + 1, std::memory_order_relaxed);
+        m_buf[b & kMask].store(v, std::memory_order_relaxed);
+        m_bottom.store(b + 1, std::memory_order_release);       // publish the slot before bottom
         return true;
     }
 
@@ -68,7 +69,7 @@ class Deque
             return false;
         }
 
-        T v = m_buf[b & kMask];
+        T v = m_buf[b & kMask].load(std::memory_order_relaxed);
         if (t == b)
         {
             // Last element: a thief may be reading the same slot. Whoever wins the CAS on top
@@ -98,7 +99,7 @@ class Deque
         {
             return false;                                       // empty
         }
-        T v = m_buf[t & kMask];
+        T v = m_buf[t & kMask].load(std::memory_order_relaxed);
         if (!m_top.compare_exchange_strong(
                 t, t + 1, std::memory_order_seq_cst, std::memory_order_relaxed))
         {
@@ -143,7 +144,7 @@ class Deque
         const size_t claim = std::min(maxBatch, limit);
         for (size_t i = 0; i < claim; ++i)
         {
-            out[i] = m_buf[(t + static_cast<int64_t>(i)) & kMask];
+            out[i] = m_buf[(t + static_cast<int64_t>(i)) & kMask].load(std::memory_order_relaxed);
         }
         if (!m_top.compare_exchange_strong(
                 t, t + static_cast<int64_t>(claim),
@@ -187,7 +188,7 @@ class Deque
     //
     alignas(64) std::atomic<int64_t> m_top;
     alignas(64) std::atomic<int64_t> m_bottom;
-    alignas(64) T m_buf[CAP];
+    alignas(64) std::atomic<T>       m_buf[CAP];
 };
 
 } // end namespace detail

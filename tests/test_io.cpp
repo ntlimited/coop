@@ -60,6 +60,7 @@ std::atomic<off_t> failedSendfileOffset{-1};
 }
 
 extern "C" ssize_t __real_sendfile(int, int, off_t*, size_t);
+__attribute__((no_sanitize("thread")))
 extern "C" ssize_t __wrap_sendfile(int out, int in, off_t* offset, size_t count)
 {
     if (interruptNextSendfile.exchange(false)) { errno = EINTR; return -1; }

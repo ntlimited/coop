@@ -31,6 +31,8 @@ namespace
 std::array<std::atomic<pid_t>, 8> allocationProbeThreads{};
 std::array<std::atomic<unsigned>, 8> allocationProbeCounts{};
 
+#if !COOP_HAVE_TSAN
+__attribute__((no_sanitize("thread")))
 void RecordSubmissionAllocation()
 {
     for (size_t i = 0; i != allocationProbeThreads.size(); ++i)
@@ -40,6 +42,7 @@ void RecordSubmissionAllocation()
             allocationProbeCounts[i].fetch_add(1, std::memory_order_relaxed);
     }
 }
+#endif
 
 struct SubmissionAllocationProbe
 {
@@ -98,20 +101,21 @@ void CoopTestEndAllocationProbe(size_t index)
     assert(index < allocationProbeThreads.size());
     allocationProbeThreads[index].store(0, std::memory_order_release);
 }
+#if !COOP_HAVE_TSAN
 extern "C" void* __real_malloc(size_t);
-extern "C" void* __wrap_malloc(size_t size)
+extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_malloc(size_t size)
 {
     RecordSubmissionAllocation();
     return __real_malloc(size);
 }
 extern "C" void* __real_aligned_alloc(size_t, size_t);
-extern "C" void* __wrap_aligned_alloc(size_t alignment, size_t size)
+extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_aligned_alloc(size_t alignment, size_t size)
 {
     RecordSubmissionAllocation();
     return __real_aligned_alloc(alignment, size);
 }
 extern "C" int __real_posix_memalign(void**, size_t, size_t);
-extern "C" int __wrap_posix_memalign(void** pointer, size_t alignment, size_t size)
+extern "C" __attribute__((no_sanitize("thread"))) int __wrap_posix_memalign(void** pointer, size_t alignment, size_t size)
 {
     RecordSubmissionAllocation();
     return __real_posix_memalign(pointer, alignment, size);
@@ -119,7 +123,7 @@ extern "C" int __wrap_posix_memalign(void** pointer, size_t alignment, size_t si
 
 #define COOP_WRAP_NEW(name) \
     extern "C" void* __real_##name(size_t); \
-    extern "C" void* __wrap_##name(size_t size) \
+    extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_##name(size_t size) \
     { RecordSubmissionAllocation(); return __real_##name(size); }
 COOP_WRAP_NEW(_Znwm)
 COOP_WRAP_NEW(_Znam)
@@ -127,7 +131,7 @@ COOP_WRAP_NEW(_Znam)
 
 #define COOP_WRAP_NOTHROW_NEW(name) \
     extern "C" void* __real_##name(size_t, std::nothrow_t const&) noexcept; \
-    extern "C" void* __wrap_##name(size_t size, std::nothrow_t const& tag) noexcept \
+    extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_##name(size_t size, std::nothrow_t const& tag) noexcept \
     { RecordSubmissionAllocation(); return __real_##name(size, tag); }
 COOP_WRAP_NOTHROW_NEW(_ZnwmRKSt9nothrow_t)
 COOP_WRAP_NOTHROW_NEW(_ZnamRKSt9nothrow_t)
@@ -135,7 +139,7 @@ COOP_WRAP_NOTHROW_NEW(_ZnamRKSt9nothrow_t)
 
 #define COOP_WRAP_ALIGNED_NEW(name) \
     extern "C" void* __real_##name(size_t, std::align_val_t); \
-    extern "C" void* __wrap_##name(size_t size, std::align_val_t alignment) \
+    extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_##name(size_t size, std::align_val_t alignment) \
     { RecordSubmissionAllocation(); return __real_##name(size, alignment); }
 COOP_WRAP_ALIGNED_NEW(_ZnwmSt11align_val_t)
 COOP_WRAP_ALIGNED_NEW(_ZnamSt11align_val_t)
@@ -143,12 +147,13 @@ COOP_WRAP_ALIGNED_NEW(_ZnamSt11align_val_t)
 
 #define COOP_WRAP_ALIGNED_NOTHROW_NEW(name) \
     extern "C" void* __real_##name(size_t, std::align_val_t, std::nothrow_t const&) noexcept; \
-    extern "C" void* __wrap_##name(size_t size, std::align_val_t alignment, \
+    extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_##name(size_t size, std::align_val_t alignment, \
                                  std::nothrow_t const& tag) noexcept \
     { RecordSubmissionAllocation(); return __real_##name(size, alignment, tag); }
 COOP_WRAP_ALIGNED_NOTHROW_NEW(_ZnwmSt11align_val_tRKSt9nothrow_t)
 COOP_WRAP_ALIGNED_NOTHROW_NEW(_ZnamSt11align_val_tRKSt9nothrow_t)
 #undef COOP_WRAP_ALIGNED_NOTHROW_NEW
+#endif // !COOP_HAVE_TSAN
 
 namespace coop
 {
@@ -722,6 +727,9 @@ TEST(HttpSendPolicyTest, ImmediatePlaintextPolicySendDoesNotAllocate)
 
 TEST(CooperateTest, OwnedAllocationWitnessCoversEveryAllocatorShape)
 {
+#if COOP_HAVE_TSAN
+    GTEST_SKIP() << "allocator --wrap disabled under TSan to preserve symbolizer allocator";
+#endif
     auto witness = [](auto allocate)
     {
         unsigned allocations;

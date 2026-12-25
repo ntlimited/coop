@@ -128,26 +128,52 @@ using SysVFn         = decltype(&SysVStage0);
 } // end anonymous namespace
 
 // ---------------------------------------------------------------------------
-// BM_Rcu_ReadGuard vs BM_Epoch_Guard_Baseline
+// BM_EmptyLoop_Baseline, BM_Rcu_ReadGuard vs BM_Epoch_Guard_Baseline
 // ---------------------------------------------------------------------------
 //
 // Prices zero-instruction read-side RCU (coop::rcu::Guard + rcu::Load) against traditional
 // epoch-based reclamation traversal pinning (coop::epoch::Guard, which publishes a watermark and
-// executes a seq_cst store-buffer handshake fence on entry).
+// executes a seq_cst store-buffer handshake fence on entry), anchored against the bare loop floor.
+// Both root and payload are escaped and clobbered each iteration so -O3 / ThinLTO cannot fold
+// the atomic root load or p->value dereference into an immediate constant addition.
 //
+static void BM_EmptyLoop_Baseline(benchmark::State& state)
+{
+    RunInCooperatorBench(state, [](coop::Context*, benchmark::State& st)
+    {
+        uint64_t n = 0;
+        int64_t iters = 0;
+
+        for (auto _ : st)
+        {
+            benchmark::DoNotOptimize(n);
+            benchmark::ClobberMemory();
+            ++iters;
+        }
+        st.SetItemsProcessed(iters);
+    });
+}
+BENCHMARK(BM_EmptyLoop_Baseline);
+
 static void BM_Rcu_ReadGuard(benchmark::State& state)
 {
     RunInCooperatorBench(state, [](coop::Context*, benchmark::State& st)
     {
         BenchPayload payload{};
         std::atomic<BenchPayload*> root{&payload};
+        BenchPayload* escapedPayload = &payload;
+        std::atomic<BenchPayload*>* escapedRoot = &root;
+        benchmark::DoNotOptimize(escapedPayload);
+        benchmark::DoNotOptimize(escapedRoot);
+
         uint64_t sum = 0;
         int64_t iters = 0;
 
         for (auto _ : st)
         {
+            benchmark::ClobberMemory();
             coop::rcu::Guard guard;
-            BenchPayload const* p = coop::rcu::Load(root, guard);
+            BenchPayload const* p = coop::rcu::Load(*escapedRoot, guard);
             sum += p->value;
             benchmark::DoNotOptimize(sum);
             ++iters;
@@ -169,13 +195,19 @@ static void BM_Epoch_Guard_Baseline(benchmark::State& state)
 
         BenchPayload payload{};
         std::atomic<BenchPayload*> root{&payload};
+        BenchPayload* escapedPayload = &payload;
+        std::atomic<BenchPayload*>* escapedRoot = &root;
+        benchmark::DoNotOptimize(escapedPayload);
+        benchmark::DoNotOptimize(escapedRoot);
+
         uint64_t sum = 0;
         int64_t iters = 0;
 
         for (auto _ : st)
         {
+            benchmark::ClobberMemory();
             coop::epoch::Guard guard(mgr, ctx);
-            BenchPayload const* p = root.load(std::memory_order_acquire);
+            BenchPayload const* p = escapedRoot->load(std::memory_order_acquire);
             sum += p->value;
             benchmark::DoNotOptimize(sum);
             ++iters;

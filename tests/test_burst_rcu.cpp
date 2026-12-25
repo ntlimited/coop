@@ -1181,3 +1181,808 @@ TEST(BurstTest, CanYieldReflectsOffThreadContextBareStackThunkAndNoYieldScopes)
 
     co.Shutdown();
 }
+
+#include <cstdlib>
+#include <deque>
+#include <thread>
+#include <unordered_set>
+
+// ---------------------------------------------------------------------------
+// QSBR RCU Grace-Period Litmus Models + Multi-Core Hardware Stress
+// ---------------------------------------------------------------------------
+//
+// Proves deterministically that weakening any half of coop::rcu's two-turn CompletedEpoch()
+// grace-period protocol — omitting the writer's epoch increment, reclaiming before every online
+// registered cooperator observes >= targetEpoch, omitting ordering between pointer swap and
+// AdvanceGlobalEpoch / RcuQuiesce, or omitting the seq_cst StoreLoad barrier in RcuOnline() —
+// allows a reader turn holding the pre-swap snapshot to observe reclaimed memory, whereas
+// ProductionTwoTurnQsbrPolicy guarantees zero use-after-reclaim across all interleavings.
+
+namespace
+{
+
+struct ProductionTwoTurnQsbrPolicy
+{
+    static constexpr bool kAdvanceEpochOnRetire      = true;
+    static constexpr bool kRequireAllOnlineObserved  = true;
+    static constexpr bool kOrderSwapBeforeEpochBump  = true;
+    static constexpr bool kSeqCstOnlineWakeFence     = true;
+    static constexpr bool kSeqCstReclaimScanFence    = true;
+};
+
+struct WeakNoEpochIncrementPolicy : ProductionTwoTurnQsbrPolicy
+{
+    static constexpr bool kAdvanceEpochOnRetire = false;
+};
+
+struct WeakPrematurePartialOnlineScanPolicy : ProductionTwoTurnQsbrPolicy
+{
+    static constexpr bool kRequireAllOnlineObserved = false;
+};
+
+struct WeakUnorderedSwapAndEpochAdvancePolicy : ProductionTwoTurnQsbrPolicy
+{
+    static constexpr bool kOrderSwapBeforeEpochBump = false;
+};
+
+struct WeakUnfencedOnlineWakePolicy : ProductionTwoTurnQsbrPolicy
+{
+    static constexpr bool kSeqCstOnlineWakeFence = false;
+};
+
+struct QsbrModelStats
+{
+    size_t exploredStates{0};
+    size_t terminalStates{0};
+    size_t useAfterReclaimStates{0};
+    size_t reclaimedTerminalStates{0};
+};
+
+template<typename Policy>
+QsbrModelStats ExploreOnlineTwoTurnQsbrModel()
+{
+    // Coherent variables:
+    //   0: kVarRootGen     (1 = pre-swap gen1, 2 = post-swap gen2)
+    //   1: kVarGlobalEpoch (starts at 2; Retire advances to 4 when kAdvanceEpochOnRetire)
+    //   2: kVarSlot0       (starts online at 2 | 1 = 3)
+    //   3: kVarSlot1       (starts online at 2 | 1 = 3)
+    //
+    enum VarId : uint8_t
+    {
+        kVarRootGen     = 0,
+        kVarGlobalEpoch = 1,
+        kVarSlot0       = 2,
+        kVarSlot1       = 3,
+    };
+
+    struct SbEntry
+    {
+        uint8_t var{0};
+        uint8_t val{0};
+    };
+
+    struct SimState
+    {
+        std::array<uint8_t, 4> mem{1, 2, 3, 3};
+        uint8_t targetEpoch{0};
+        uint8_t retired{0};
+        uint8_t reclaimedGen1{0};
+        uint8_t wpc{0}; // 0: swap root=2, 1: retire/advance, 2: poll reclaim (repeatable -> 3 when reclaimed)
+        std::array<uint8_t, 2> rpc{0, 0}; // R0 does 2 turns (0..5), R1 does 1 turn (0..2 -> 6 done)
+        std::array<uint8_t, 2> heldGen{0, 0};
+        std::array<SbEntry, 3> sb{}; // At most 1 pending buffered write per thread (0: writer, 1: R0, 2: R1)
+        std::array<uint8_t, 3> sbLen{0, 0, 0};
+
+        uint64_t PackKey() const noexcept
+        {
+            uint64_t k = 0;
+            auto pushBits = [&](uint64_t v, unsigned bits)
+            {
+                k = (k << bits) | (v & ((uint64_t(1) << bits) - 1u));
+            };
+            // Total bits: 29 + 3 * (1 + 2 + 3) = 47 bits (<= 64).
+            //
+            for (uint8_t m : mem)
+            {
+                pushBits(m, 3);
+            }
+            pushBits(targetEpoch, 3);
+            pushBits(retired, 1);
+            pushBits(reclaimedGen1, 1);
+            pushBits(wpc, 2);
+            pushBits(rpc[0], 3);
+            pushBits(rpc[1], 3);
+            pushBits(heldGen[0], 2);
+            pushBits(heldGen[1], 2);
+            for (size_t t = 0; t < 3; ++t)
+            {
+                pushBits(sbLen[t], 1);
+                uint8_t const var = (sbLen[t] > 0) ? sb[t].var : 0;
+                uint8_t const val = (sbLen[t] > 0) ? sb[t].val : 0;
+                pushBits(var, 2);
+                pushBits(val, 3);
+            }
+            return k;
+        }
+    };
+
+    auto flushOne = [](SimState& st, size_t tid)
+    {
+        uint8_t& len = st.sbLen[tid];
+        assert(len == 1);
+        st.mem[st.sb[tid].var] = st.sb[tid].val;
+        len = 0;
+    };
+
+    auto flushAll = [&](SimState& st, size_t tid)
+    {
+        if (st.sbLen[tid] > 0)
+        {
+            flushOne(st, tid);
+        }
+    };
+
+    auto writeBuf = [](SimState& st, size_t tid, uint8_t var, uint8_t val)
+    {
+        uint8_t& len = st.sbLen[tid];
+        assert(len == 0);
+        st.sb[tid] = SbEntry{var, val};
+        len = 1;
+    };
+
+    auto readVar = [](SimState const& st, size_t tid, uint8_t var) -> uint8_t
+    {
+        if (st.sbLen[tid] > 0 && st.sb[tid].var == var)
+        {
+            return st.sb[tid].val;
+        }
+        return st.mem[var];
+    };
+
+    auto canReclaim = [&](SimState const& st) -> bool
+    {
+        if (!st.retired || st.reclaimedGen1)
+        {
+            return false;
+        }
+        uint8_t const g = readVar(st, 0, kVarGlobalEpoch);
+        uint8_t const s0 = readVar(st, 0, kVarSlot0);
+        uint8_t const s1 = readVar(st, 0, kVarSlot1);
+        uint8_t completed = g;
+        if (s0 != 0)
+        {
+            completed = std::min<uint8_t>(completed, static_cast<uint8_t>(s0 & ~uint8_t(1)));
+        }
+        if constexpr (Policy::kRequireAllOnlineObserved)
+        {
+            if (s1 != 0)
+            {
+                completed = std::min<uint8_t>(completed, static_cast<uint8_t>(s1 & ~uint8_t(1)));
+            }
+        }
+        return st.targetEpoch <= completed;
+    };
+
+    QsbrModelStats stats{};
+    std::unordered_set<uint64_t> visited;
+    std::deque<SimState> queue;
+
+    SimState init{};
+    visited.insert(init.PackKey());
+    queue.push_back(init);
+
+    auto enqueue = [&](SimState const& next)
+    {
+        if (visited.insert(next.PackKey()).second)
+        {
+            queue.push_back(next);
+        }
+    };
+
+    while (!queue.empty())
+    {
+        SimState const cur = queue.front();
+        queue.pop_front();
+        ++stats.exploredStates;
+
+        // Detect use-after-reclaim whenever any reader is currently inside a non-yielding
+        // rcu::Guard turn holding gen1 after gen1 has already been reclaimed.
+        //
+        bool const r0InTurnOnGen1 = ((cur.rpc[0] == 1 || cur.rpc[0] == 4) && cur.heldGen[0] == 1);
+        bool const r1InTurnOnGen1 = ((cur.rpc[1] == 1) && cur.heldGen[1] == 1);
+        if (cur.reclaimedGen1 && (r0InTurnOnGen1 || r1InTurnOnGen1))
+        {
+            ++stats.useAfterReclaimStates;
+        }
+
+        bool anyTransition = false;
+
+        // FIFO store-buffer flushes.
+        //
+        for (size_t t = 0; t < 3; ++t)
+        {
+            if (cur.sbLen[t] > 0)
+            {
+                SimState next = cur;
+                flushOne(next, t);
+                enqueue(next);
+                anyTransition = true;
+            }
+        }
+
+        // Writer steps: swap root -> Retire (advance epoch) -> PollReclaim.
+        //
+        if (cur.wpc == 0)
+        {
+            SimState next = cur;
+            writeBuf(next, 0, kVarRootGen, 2);
+            if constexpr (Policy::kOrderSwapBeforeEpochBump)
+            {
+                flushAll(next, 0);
+            }
+            next.wpc = 1;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.wpc == 1)
+        {
+            SimState next = cur;
+            if constexpr (Policy::kOrderSwapBeforeEpochBump)
+            {
+                flushAll(next, 0);
+            }
+            uint8_t const curGlobal = next.mem[kVarGlobalEpoch];
+            uint8_t const nextGlobal = Policy::kAdvanceEpochOnRetire
+                ? static_cast<uint8_t>(curGlobal + 2)
+                : curGlobal;
+            next.mem[kVarGlobalEpoch] = nextGlobal;
+            next.targetEpoch = nextGlobal;
+            next.retired = 1;
+            next.wpc = 2;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.wpc == 2)
+        {
+            // PollReclaim succeeds as soon as CompletedEpoch() >= targetEpoch.
+            //
+            SimState probe = cur;
+            if constexpr (Policy::kSeqCstReclaimScanFence)
+            {
+                flushAll(probe, 0);
+            }
+            if (canReclaim(probe))
+            {
+                probe.reclaimedGen1 = 1;
+                probe.wpc = 3;
+                enqueue(probe);
+                anyTransition = true;
+            }
+        }
+
+        // Reader R0 (2 turns: pc 0=Load1, 1=Use1/EndTurn1, 2=Quiesce1, 3=Load2, 4=Use2/EndTurn2, 5=Quiesce2, 6=Done)
+        // Reader R1 (1 turn:  pc 0=Load1, 1=Use1/EndTurn1, 2=Quiesce1, 6=Done)
+        //
+        for (size_t r = 0; r < 2; ++r)
+        {
+            size_t const tid = r + 1;
+            uint8_t const slotVar = (r == 0) ? kVarSlot0 : kVarSlot1;
+            uint8_t const pc = cur.rpc[r];
+
+            if (pc == 0 || pc == 3)
+            {
+                // Enter rcu::Guard + rcu::Load(root): zero fences, zero shared stores.
+                //
+                SimState next = cur;
+                next.heldGen[r] = readVar(next, tid, kVarRootGen);
+                next.rpc[r] = static_cast<uint8_t>(pc + 1);
+                enqueue(next);
+                anyTransition = true;
+            }
+            else if (pc == 1 || pc == 4)
+            {
+                // Finish non-yielding turn (dereferencing heldGen[r] up to guard exit).
+                //
+                SimState next = cur;
+                if (next.reclaimedGen1 && next.heldGen[r] == 1)
+                {
+                    ++stats.useAfterReclaimStates;
+                }
+                next.heldGen[r] = 0;
+                next.rpc[r] = static_cast<uint8_t>(pc + 1);
+                enqueue(next);
+                anyTransition = true;
+            }
+            else if (pc == 2 || pc == 5)
+            {
+                // Scheduler turn boundary: RcuQuiesce() acquire-loads g_rcuGlobalEpoch and
+                // release-stores (global | 1) to this cooperator's slot.
+                //
+                SimState next = cur;
+                flushAll(next, tid);
+                uint8_t const g = readVar(next, tid, kVarGlobalEpoch);
+                writeBuf(next, tid, slotVar, static_cast<uint8_t>(g | 1u));
+                next.rpc[r] = (r == 0 && pc == 2) ? 3 : 6;
+                enqueue(next);
+                anyTransition = true;
+            }
+            else if (pc == 6)
+            {
+                // No runnable fibers remain on this cooperator: idle park / RcuOffline() clears
+                // the slot to 0 with seq_cst.
+                //
+                SimState next = cur;
+                flushAll(next, tid);
+                next.mem[slotVar] = 0;
+                next.rpc[r] = 7;
+                enqueue(next);
+                anyTransition = true;
+            }
+        }
+
+        if (!anyTransition)
+        {
+            ++stats.terminalStates;
+            if (cur.reclaimedGen1)
+            {
+                ++stats.reclaimedTerminalStates;
+            }
+        }
+    }
+
+    return stats;
+}
+
+template<typename Policy>
+QsbrModelStats ExploreOfflineOnlineWakeQsbrModel()
+{
+    // Models an idle cooperator parked in WaitAndPoll() (slot0 == 0 via RcuOffline()) racing
+    // RcuOnline() + immediate rcu::Guard + rcu::Load(root) against a concurrent writer swapping
+    // root, advancing g_rcuGlobalEpoch, and polling CompletedEpoch().
+    //
+    enum VarId : uint8_t
+    {
+        kVarRootGen     = 0,
+        kVarGlobalEpoch = 1,
+        kVarSlot0       = 2,
+    };
+
+    struct SbEntry
+    {
+        uint8_t var{0};
+        uint8_t val{0};
+    };
+
+    struct SimState
+    {
+        std::array<uint8_t, 3> mem{1, 2, 0}; // root=gen1, globalEpoch=2, slot0=0 (offline)
+        uint8_t targetEpoch{0};
+        uint8_t retired{0};
+        uint8_t reclaimedGen1{0};
+        uint8_t wpc{0}; // 0: swap+retire, 1: poll reclaim, 2: done
+        uint8_t rpc{0}; // 0: RcuOnline store, 1: Load(root), 2: Use in turn, 3: RcuQuiesce, 4: done
+        uint8_t heldGen{0};
+        std::array<SbEntry, 2> sb{}; // 0: writer, 1: reader (at most 1 buffered write)
+        std::array<uint8_t, 2> sbLen{0, 0};
+
+        uint64_t PackKey() const noexcept
+        {
+            uint64_t k = 0;
+            auto pushBits = [&](uint64_t v, unsigned bits)
+            {
+                k = (k << bits) | (v & ((uint64_t(1) << bits) - 1u));
+            };
+            // Total bits: 21 + 2 * (1 + 2 + 3) = 33 bits (<= 64).
+            //
+            for (uint8_t m : mem)
+            {
+                pushBits(m, 3);
+            }
+            pushBits(targetEpoch, 3);
+            pushBits(retired, 1);
+            pushBits(reclaimedGen1, 1);
+            pushBits(wpc, 2);
+            pushBits(rpc, 3);
+            pushBits(heldGen, 2);
+            for (size_t t = 0; t < 2; ++t)
+            {
+                pushBits(sbLen[t], 1);
+                uint8_t const var = (sbLen[t] > 0) ? sb[t].var : 0;
+                uint8_t const val = (sbLen[t] > 0) ? sb[t].val : 0;
+                pushBits(var, 2);
+                pushBits(val, 3);
+            }
+            return k;
+        }
+    };
+
+    auto flushOne = [](SimState& st, size_t tid)
+    {
+        uint8_t& len = st.sbLen[tid];
+        assert(len == 1);
+        st.mem[st.sb[tid].var] = st.sb[tid].val;
+        len = 0;
+    };
+
+    auto flushAll = [&](SimState& st, size_t tid)
+    {
+        if (st.sbLen[tid] > 0)
+        {
+            flushOne(st, tid);
+        }
+    };
+
+    auto writeBuf = [](SimState& st, size_t tid, uint8_t var, uint8_t val)
+    {
+        uint8_t& len = st.sbLen[tid];
+        assert(len == 0);
+        st.sb[tid] = SbEntry{var, val};
+        len = 1;
+    };
+
+    auto readVar = [](SimState const& st, size_t tid, uint8_t var) -> uint8_t
+    {
+        if (st.sbLen[tid] > 0 && st.sb[tid].var == var)
+        {
+            return st.sb[tid].val;
+        }
+        return st.mem[var];
+    };
+
+    QsbrModelStats stats{};
+    std::unordered_set<uint64_t> visited;
+    std::deque<SimState> queue;
+
+    SimState init{};
+    visited.insert(init.PackKey());
+    queue.push_back(init);
+
+    auto enqueue = [&](SimState const& next)
+    {
+        if (visited.insert(next.PackKey()).second)
+        {
+            queue.push_back(next);
+        }
+    };
+
+    while (!queue.empty())
+    {
+        SimState const cur = queue.front();
+        queue.pop_front();
+        ++stats.exploredStates;
+
+        if (cur.reclaimedGen1 && cur.rpc == 2 && cur.heldGen == 1)
+        {
+            ++stats.useAfterReclaimStates;
+        }
+
+        bool anyTransition = false;
+
+        for (size_t t = 0; t < 2; ++t)
+        {
+            if (cur.sbLen[t] > 0)
+            {
+                SimState next = cur;
+                flushOne(next, t);
+                enqueue(next);
+                anyTransition = true;
+            }
+        }
+
+        // Writer: ordered swap root=2 + seq_cst + advance epoch 2->4, then PollReclaim.
+        //
+        if (cur.wpc == 0)
+        {
+            SimState next = cur;
+            next.mem[kVarRootGen] = 2;
+            next.mem[kVarGlobalEpoch] = 4;
+            next.targetEpoch = 4;
+            next.retired = 1;
+            next.wpc = 1;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.wpc == 1)
+        {
+            SimState next = cur;
+            flushAll(next, 0);
+            uint8_t const s0 = readVar(next, 0, kVarSlot0);
+            uint8_t completed = next.mem[kVarGlobalEpoch];
+            if (s0 != 0)
+            {
+                completed = std::min<uint8_t>(completed, static_cast<uint8_t>(s0 & ~uint8_t(1)));
+            }
+            if (next.targetEpoch <= completed)
+            {
+                next.reclaimedGen1 = 1;
+                next.wpc = 2;
+                enqueue(next);
+                anyTransition = true;
+            }
+        }
+
+        // Reader waking from WaitAndPoll(): RcuOnline() -> Guard + Load(root) -> end turn -> RcuQuiesce().
+        //
+        if (cur.rpc == 0)
+        {
+            SimState next = cur;
+            uint8_t const g = readVar(next, 1, kVarGlobalEpoch);
+            writeBuf(next, 1, kVarSlot0, static_cast<uint8_t>(g | 1u));
+            if constexpr (Policy::kSeqCstOnlineWakeFence)
+            {
+                flushAll(next, 1);
+            }
+            next.rpc = 1;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.rpc == 1)
+        {
+            SimState next = cur;
+            if constexpr (Policy::kSeqCstOnlineWakeFence)
+            {
+                flushAll(next, 1);
+            }
+            next.heldGen = readVar(next, 1, kVarRootGen);
+            next.rpc = 2;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.rpc == 2)
+        {
+            SimState next = cur;
+            if (next.reclaimedGen1 && next.heldGen == 1)
+            {
+                ++stats.useAfterReclaimStates;
+            }
+            next.heldGen = 0;
+            next.rpc = 3;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.rpc == 3)
+        {
+            SimState next = cur;
+            flushAll(next, 1);
+            uint8_t const g = readVar(next, 1, kVarGlobalEpoch);
+            writeBuf(next, 1, kVarSlot0, static_cast<uint8_t>(g | 1u));
+            next.rpc = 4;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.rpc == 4)
+        {
+            // Cooperator finishes its woken turn and parks idle again (RcuOffline).
+            //
+            SimState next = cur;
+            flushAll(next, 1);
+            next.mem[kVarSlot0] = 0;
+            next.rpc = 5;
+            enqueue(next);
+            anyTransition = true;
+        }
+
+        if (!anyTransition)
+        {
+            ++stats.terminalStates;
+            if (cur.reclaimedGen1)
+            {
+                ++stats.reclaimedTerminalStates;
+            }
+        }
+    }
+
+    return stats;
+}
+
+struct RcuLitmusNode : coop::rcu::RetireEntry
+{
+    static constexpr uint64_t kLiveMagic = 0x715b'22c0'11fe'cafeULL;
+    static constexpr uint64_t kDeadMagic = 0xdead'715b'0bad'beefULL;
+
+    std::atomic<uint64_t> magic{kLiveMagic};
+    uint64_t              seq{0};
+    uint64_t              checksum{0};
+    std::atomic<size_t>*  reclaimedCount{nullptr};
+
+    RcuLitmusNode(uint64_t s, std::atomic<size_t>* counter) noexcept
+    : seq(s)
+    , checksum(s ^ 0x9e3779b97f4a7c15ULL)
+    , reclaimedCount(counter)
+    {
+        m_reclaim = [](coop::rcu::RetireEntry* base) noexcept
+        {
+            auto* self = static_cast<RcuLitmusNode*>(base);
+            self->magic.store(kDeadMagic, std::memory_order_relaxed);
+            if (self->reclaimedCount != nullptr)
+            {
+                self->reclaimedCount->fetch_add(1, std::memory_order_relaxed);
+            }
+            delete self;
+        };
+    }
+};
+
+} // end anonymous namespace
+
+TEST(RcuLitmusTest, DeterministicModelProvesWeakenedGracePoliciesAllowUseAfterReclaim)
+{
+    // 1. Omitting the writer's epoch increment on Retire allows immediate reclamation while a
+    //    pre-swap reader turn is still dereferencing gen1.
+    //
+    auto const noIncrement = ExploreOnlineTwoTurnQsbrModel<WeakNoEpochIncrementPolicy>();
+    EXPECT_GT(noIncrement.exploredStates, 0u);
+    EXPECT_GT(noIncrement.useAfterReclaimStates, 0u)
+        << "expected use-after-reclaim when Retire omits global epoch advancement";
+
+    // 2. Reclaiming before observed >= targetEpoch holds across ALL online registered cooperators
+    //    allows a lagging online cooperator's pre-swap turn to observe reclaimed memory.
+    //
+    auto const partialScan = ExploreOnlineTwoTurnQsbrModel<WeakPrematurePartialOnlineScanPolicy>();
+    EXPECT_GT(partialScan.useAfterReclaimStates, 0u)
+        << "expected use-after-reclaim when reclaiming before every online slot reaches targetEpoch";
+
+    // 3. Omitting ordering between the root pointer swap and AdvanceGlobalEpoch allows a reader
+    //    that has already quiesced to targetEpoch to still observe the pre-swap pointer.
+    //
+    auto const unorderedSwap =
+        ExploreOnlineTwoTurnQsbrModel<WeakUnorderedSwapAndEpochAdvancePolicy>();
+    EXPECT_GT(unorderedSwap.useAfterReclaimStates, 0u)
+        << "expected use-after-reclaim when pointer swap is unordered with AdvanceGlobalEpoch";
+
+    // 4. Omitting the seq_cst StoreLoad barrier in RcuOnline() after RcuOffline() allows a waking
+    //    cooperator to load the pre-swap pointer while the reclaimer still observes slot == 0.
+    //
+    auto const unfencedOnline = ExploreOfflineOnlineWakeQsbrModel<WeakUnfencedOnlineWakePolicy>();
+    EXPECT_GT(unfencedOnline.useAfterReclaimStates, 0u)
+        << "expected use-after-reclaim when RcuOnline() omits seq_cst StoreLoad barrier";
+
+    // 5. Production two-turn CompletedEpoch() protocol guarantees zero use-after-reclaim across
+    //    100% of reachable online and offline->online schedules and reclaims every retired node.
+    //
+    auto const prodOnline = ExploreOnlineTwoTurnQsbrModel<ProductionTwoTurnQsbrPolicy>();
+    EXPECT_GT(prodOnline.terminalStates, 0u);
+    EXPECT_EQ(prodOnline.useAfterReclaimStates, 0u);
+    EXPECT_EQ(prodOnline.reclaimedTerminalStates, prodOnline.terminalStates);
+
+    auto const prodWake = ExploreOfflineOnlineWakeQsbrModel<ProductionTwoTurnQsbrPolicy>();
+    EXPECT_GT(prodWake.terminalStates, 0u);
+    EXPECT_EQ(prodWake.useAfterReclaimStates, 0u);
+    EXPECT_EQ(prodWake.reclaimedTerminalStates, prodWake.terminalStates);
+}
+
+// Multi-core hardware litmus stress racing zero-instruction rcu::Guard turns and rapid
+// RcuOffline()/RcuOnline() kernel park/wake transitions against continuous swaps + PollReclaim().
+//
+TEST(RcuLitmusTest, HardwareMultiCoreTightTurnAndOfflineOnlineStress)
+{
+#if COOP_HAVE_TSAN
+    constexpr int kSwaps = 2'500;
+#else
+    constexpr int kSwaps = 12'000;
+#endif
+    constexpr int kTightReaders = 2;
+
+    std::atomic<size_t> reclaimed{0};
+    std::atomic<RcuLitmusNode*> sharedRoot{new RcuLitmusNode(0, &reclaimed)};
+    std::atomic<bool> done{false};
+    std::atomic<int> readyReaders{0};
+    std::atomic<uint64_t> useAfterReclaim{0};
+    std::atomic<uint64_t> verifiedReads{0};
+
+    {
+        std::array<coop::Cooperator, kTightReaders> tightCoops;
+        coop::Cooperator parkWakeCoop;
+        coop::Cooperator writerCoop;
+
+        std::vector<std::unique_ptr<coop::Thread>> threads;
+        threads.reserve(kTightReaders + 2);
+        for (int i = 0; i < kTightReaders; ++i)
+        {
+            threads.push_back(std::make_unique<coop::Thread>(&tightCoops[static_cast<size_t>(i)]));
+        }
+        threads.push_back(std::make_unique<coop::Thread>(&parkWakeCoop));
+        threads.push_back(std::make_unique<coop::Thread>(&writerCoop));
+
+        for (int i = 0; i < kTightReaders; ++i)
+        {
+            tightCoops[static_cast<size_t>(i)].Submit([&](coop::Context* ctx)
+            {
+                readyReaders.fetch_add(1, std::memory_order_acq_rel);
+                uint64_t localReads = 0;
+                while (!done.load(std::memory_order_acquire))
+                {
+                    {
+                        coop::rcu::Guard guard;
+                        RcuLitmusNode const* node = coop::rcu::Load(sharedRoot, guard);
+                        // Hold the pointer across multiple reads inside the non-yielding turn so
+                        // any premature reclamation shows up immediately as kDeadMagic.
+                        //
+                        for (int probe = 0; probe < 32; ++probe)
+                        {
+                            if (node->magic.load(std::memory_order_relaxed) !=
+                                    RcuLitmusNode::kLiveMagic ||
+                                (node->seq ^ 0x9e3779b97f4a7c15ULL) != node->checksum)
+                            {
+                                useAfterReclaim.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                        ++localReads;
+                    }
+                    if ((localReads & 15u) == 0u)
+                    {
+                        ctx->Yield(true);
+                    }
+                }
+                verifiedReads.fetch_add(localReads, std::memory_order_relaxed);
+                ctx->GetCooperator()->Shutdown();
+            });
+        }
+
+        // Dedicated offline/online cycling reader: repeatedly sleeps briefly in io_uring
+        // (publishing RcuOffline() -> WaitAndPoll() -> RcuOnline()) and immediately reads root.
+        //
+        parkWakeCoop.Submit([&](coop::Context* ctx)
+        {
+            readyReaders.fetch_add(1, std::memory_order_acq_rel);
+            uint64_t localReads = 0;
+            while (!done.load(std::memory_order_acquire))
+            {
+                {
+                    coop::rcu::Guard guard;
+                    RcuLitmusNode const* node = coop::rcu::Load(sharedRoot, guard);
+                    for (int probe = 0; probe < 16; ++probe)
+                    {
+                        if (node->magic.load(std::memory_order_relaxed) !=
+                                RcuLitmusNode::kLiveMagic ||
+                            (node->seq ^ 0x9e3779b97f4a7c15ULL) != node->checksum)
+                        {
+                            useAfterReclaim.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    ++localReads;
+                }
+                (void)coop::time::Sleep(ctx, std::chrono::microseconds(25));
+            }
+            verifiedReads.fetch_add(localReads, std::memory_order_relaxed);
+            ctx->GetCooperator()->Shutdown();
+        });
+
+        writerCoop.Submit([&](coop::Context* ctx)
+        {
+            while (readyReaders.load(std::memory_order_acquire) < kTightReaders + 1)
+            {
+                ctx->Yield(true);
+            }
+
+            for (int i = 1; i <= kSwaps; ++i)
+            {
+                auto* fresh = new RcuLitmusNode(static_cast<uint64_t>(i), &reclaimed);
+                auto* old = coop::rcu::Exchange(sharedRoot, fresh);
+                coop::rcu::Retire(old);
+                (void)coop::rcu::PollReclaim();
+                if ((i & 31) == 0)
+                {
+                    ctx->Yield(true);
+                }
+            }
+
+            done.store(true, std::memory_order_release);
+            coop::rcu::Synchronize(ctx);
+            while (coop::rcu::PendingCount() > 0)
+            {
+                (void)coop::rcu::PollReclaim();
+                ctx->Yield(true);
+            }
+            ctx->GetCooperator()->Shutdown();
+        });
+    }
+
+    EXPECT_EQ(useAfterReclaim.load(std::memory_order_relaxed), 0u);
+    EXPECT_GT(verifiedReads.load(std::memory_order_relaxed), 0u);
+    EXPECT_EQ(reclaimed.load(std::memory_order_relaxed), static_cast<size_t>(kSwaps));
+
+    delete sharedRoot.load(std::memory_order_relaxed);
+}

@@ -302,7 +302,7 @@ struct BasicPassage
         {
             auto* state = static_cast<WakeEntry*>(entry)->m_owner;
             std::shared_ptr<State> self = std::move(state->m_wakeSelf);
-            self->m_wakePending.store(false, std::memory_order_relaxed);
+            self->m_wakePending.store(false, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_seq_cst);
             bool force = false;
             if (self->m_forceRelease.load(std::memory_order_acquire)) [[unlikely]]

@@ -38,6 +38,7 @@ size_t CompletionObserver::Count(uintptr_t data, unsigned mask, unsigned value) 
 
 extern "C" void __real__ZN4coop2io6Handle8CallbackEP12io_uring_cqe(io_uring_cqe*);
 
+__attribute__((no_sanitize("thread")))
 extern "C" void __wrap__ZN4coop2io6Handle8CallbackEP12io_uring_cqe(io_uring_cqe* cqe)
 {
     const coop::test::CompletionRecord record{cqe->user_data, cqe->res, cqe->flags};

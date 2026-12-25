@@ -463,7 +463,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // attaches. See stall_detector.h.
     //
     uint64_t StallState() const { return m_stallState.load(std::memory_order_acquire); }
-    void ArmStall(bool on) { m_stallArmed = on; }
+    void ArmStall(bool on) { m_stallArmed.store(on, std::memory_order_relaxed); }
 
     // Kernel thread id of the thread running Launch(). 0 until Launch() binds. A StallDetector
     // uses it to target the running thread with a capture signal.
@@ -478,14 +478,14 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
 
     void StallEnter()
     {
-        if (m_stallArmed) [[unlikely]]
+        if (m_stallArmed.load(std::memory_order_relaxed)) [[unlikely]]
         {
             m_stallState.store((++m_stallGen << 1) | 1u, std::memory_order_release);
         }
     }
     void StallLeave()
     {
-        if (m_stallArmed) [[unlikely]]
+        if (m_stallArmed.load(std::memory_order_relaxed)) [[unlikely]]
         {
             m_stallState.store(m_stallGen << 1, std::memory_order_release);
         }
@@ -657,7 +657,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // Stall-detection state (see StallEnter/StallLeave). m_stallGen is cooperator-thread-only;
     // m_stallState is the atomic the watchdog reads. Armed only while a StallDetector is attached.
     //
-    bool m_stallArmed{false};
+    std::atomic<bool> m_stallArmed{false};
     uint64_t m_stallGen{0};
     std::atomic<uint64_t> m_stallState{0};
     std::atomic<int> m_tid{0};
@@ -744,6 +744,11 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // a Context has no Segment to read them from.
     //
     detail::StackRegion         m_asanThreadStack{};
+#endif
+
+#if COOP_HAVE_TSAN
+    void*                       m_tsanThreadFiber{nullptr};
+    void*                       m_retiringTsanFiber{nullptr};
 #endif
 
     Context::AllContextsList    m_contexts;

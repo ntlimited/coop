@@ -17,6 +17,9 @@ void* g_hostSp = nullptr;
 #if COOP_HAVE_ASAN
 coop::detail::StackRegion g_hostStack;
 #endif
+#if COOP_HAVE_TSAN
+void* g_hostFiber = nullptr;
+#endif
 bool g_bare = false;
 coop::Coordinator* g_gate = nullptr;
 
@@ -31,6 +34,9 @@ extern "C" [[gnu::noinline]] void CoopGdbReady()
     {
         context->m_state = coop::SchedulerState::BLOCKED;
         COOP_ASAN_SWITCH_BEGIN(g_hostStack);
+#if COOP_HAVE_TSAN
+        COOP_TSAN_SWITCH(g_hostFiber);
+#endif
         ContextSwitch(&context->m_sp, g_hostSp, 0);
         COOP_ASAN_SWITCH_END();
         std::abort(); // The bare fixture intentionally never resumes the parked context.
@@ -75,9 +81,16 @@ int main(int argc, char** argv)
 #if COOP_HAVE_ASAN
         g_hostStack = coop::detail::CurrentThreadStack();
 #endif
+#if COOP_HAVE_TSAN
+        g_hostFiber = coop::detail::TsanCurrentFiber();
+#endif
         // The bare fixture bypasses the scheduler's normal sanitizer switch annotations.
+        void* targetSp = g_context->m_sp;
         COOP_ASAN_SWITCH_BEGIN(coop::detail::StackOf(g_context));
-        ContextSwitch(&g_hostSp, g_context->m_sp, 0);
+#if COOP_HAVE_TSAN
+        COOP_TSAN_SWITCH(g_context->m_tsanFiber);
+#endif
+        ContextSwitch(&g_hostSp, targetSp, 0);
         COOP_ASAN_SWITCH_END();
         CoopGdbReady();
         return 0;

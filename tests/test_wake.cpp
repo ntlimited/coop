@@ -435,6 +435,7 @@ bool denyMsgRingProbe = false; // Set only while constructing a test cooperator.
 }
 
 extern "C" int __real_io_uring_register_probe(io_uring*, io_uring_probe*, unsigned);
+__attribute__((no_sanitize("thread")))
 extern "C" int __wrap_io_uring_register_probe(io_uring* ring, io_uring_probe* probe, unsigned count)
 {
     if (denyMsgRingProbe)
@@ -2171,4 +2172,682 @@ TEST(TieredWakeTest, ExternalMultiThreadColdWakeStorm)
         targetThreads[t].reset();
     }
     alarm(0);
+}
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <unordered_set>
+
+// ---------------------------------------------------------------------------
+// Dekker Wake Elision & Coalescing Litmus Model + Two-Thread Store-Buffer Stress
+// ---------------------------------------------------------------------------
+//
+// Factors the PushSubmission vs Launch() IdlePark + DrainSubmissions protocol into:
+//   1. A parameterized atomic template DekkerWakeChannel<OrderPolicy>, and
+//   2. An exhaustive per-thread FIFO store-buffer schedule explorer modeling TSO and weak-memory
+//      StoreLoad reordering across producer(s) and consumer.
+//
+// Proves deterministically that omitting the StoreLoad (seq_cst) barrier on both sides, on the
+// consumer alone (even under x86-64 TSO locked producer RMW), or on the producer alone (ARMv8
+// release/acquire without StoreLoad barrier) produces reachable lost-wake terminal states, while
+// SeqCstDekkerPolicy yields zero lost wakes across 100% of 1-producer and 2-producer schedules.
+
+namespace
+{
+
+struct SeqCstDekkerPolicy
+{
+    static constexpr std::memory_order kPushOrder          = std::memory_order_seq_cst;
+    static constexpr std::memory_order kParkedLoadOrder    = std::memory_order_seq_cst;
+    static constexpr std::memory_order kNotifiedRmwOrder   = std::memory_order_seq_cst;
+    static constexpr std::memory_order kParkStoreOrder     = std::memory_order_seq_cst;
+    static constexpr std::memory_order kStackCheckOrder    = std::memory_order_seq_cst;
+    static constexpr std::memory_order kNotifiedClearOrder = std::memory_order_seq_cst;
+    static constexpr std::memory_order kPopAllOrder        = std::memory_order_seq_cst;
+
+    static void StoreLoadFence() noexcept
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+
+    static constexpr bool kPushFlushesStoreBuffer     = true;
+    static constexpr bool kProducerStoreLoadFence     = true;
+    static constexpr bool kConsumerStoreLoadFence     = true;
+    static constexpr bool kNotifiedClearStoreLoadFence = true;
+};
+
+struct WeakNoStoreLoadFencePolicy
+{
+    static constexpr std::memory_order kPushOrder          = std::memory_order_release;
+    static constexpr std::memory_order kParkedLoadOrder    = std::memory_order_acquire;
+    static constexpr std::memory_order kNotifiedRmwOrder   = std::memory_order_acq_rel;
+    static constexpr std::memory_order kParkStoreOrder     = std::memory_order_release;
+    static constexpr std::memory_order kStackCheckOrder    = std::memory_order_acquire;
+    static constexpr std::memory_order kNotifiedClearOrder = std::memory_order_release;
+    static constexpr std::memory_order kPopAllOrder        = std::memory_order_acq_rel;
+
+    static void StoreLoadFence() noexcept
+    {
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+    }
+
+    static constexpr bool kPushFlushesStoreBuffer     = false;
+    static constexpr bool kProducerStoreLoadFence     = false;
+    static constexpr bool kConsumerStoreLoadFence     = false;
+    static constexpr bool kNotifiedClearStoreLoadFence = false;
+};
+
+struct WeakMissingConsumerFenceTsoPolicy : SeqCstDekkerPolicy
+{
+    static constexpr std::memory_order kParkStoreOrder  = std::memory_order_release;
+    static constexpr std::memory_order kStackCheckOrder = std::memory_order_acquire;
+    static constexpr bool kConsumerStoreLoadFence       = false;
+};
+
+struct WeakMissingProducerFenceArmPolicy : SeqCstDekkerPolicy
+{
+    static constexpr std::memory_order kPushOrder       = std::memory_order_release;
+    static constexpr std::memory_order kParkedLoadOrder = std::memory_order_acquire;
+    static constexpr bool kPushFlushesStoreBuffer       = false;
+    static constexpr bool kProducerStoreLoadFence       = false;
+};
+
+template<typename OrderPolicy>
+struct DekkerWakeChannel
+{
+    struct Node
+    {
+        Node*    next{nullptr};
+        uint64_t round{0};
+    };
+
+    alignas(64) std::atomic<Node*>    m_stack{nullptr};
+    alignas(64) std::atomic<bool>     m_parked{false};
+    alignas(64) std::atomic<bool>     m_notified{false};
+    alignas(64) std::atomic<uint64_t> m_wakeWrites{0};
+
+    // Mirrors Cooperator::PushSubmission: publish node -> fence(Order) -> load(parked) ->
+    // coalesce on notified.exchange(true). Returns true iff a kernel wake write was issued.
+    //
+    bool PushSubmission(Node* node) noexcept
+    {
+        Node* head = m_stack.load(std::memory_order_relaxed);
+        do
+        {
+            node->next = head;
+        } while (!m_stack.compare_exchange_weak(
+            head, node, OrderPolicy::kPushOrder, std::memory_order_relaxed));
+
+        OrderPolicy::StoreLoadFence();
+        if (!m_parked.load(OrderPolicy::kParkedLoadOrder))
+        {
+            return false;
+        }
+        if (m_notified.exchange(true, OrderPolicy::kNotifiedRmwOrder))
+        {
+            return false;
+        }
+        m_wakeWrites.fetch_add(1, std::memory_order_release);
+        return true;
+    }
+
+    // Mirrors Launch() idle park boundary: parked.store(true) -> fence(Order) -> load(stack).
+    // Returns true iff the consumer commits to sleeping in WaitAndPoll(), or false if pending
+    // submissions were observed and park was aborted.
+    //
+    bool IdlePark() noexcept
+    {
+        m_parked.store(true, OrderPolicy::kParkStoreOrder);
+        OrderPolicy::StoreLoadFence();
+        if (m_stack.load(OrderPolicy::kStackCheckOrder) != nullptr)
+        {
+            m_parked.store(false, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+
+    void CompleteKernelWake() noexcept
+    {
+        m_parked.store(false, std::memory_order_relaxed);
+    }
+
+    // Mirrors Cooperator::DrainSubmissions: clear notified strictly ahead of PopAllSubmissions.
+    //
+    size_t DrainSubmissions() noexcept
+    {
+        if (m_stack.load(std::memory_order_acquire) == nullptr &&
+            !m_notified.load(std::memory_order_acquire))
+        {
+            return 0;
+        }
+
+        m_notified.store(false, OrderPolicy::kNotifiedClearOrder);
+        OrderPolicy::StoreLoadFence();
+        Node* head = m_stack.exchange(nullptr, OrderPolicy::kPopAllOrder);
+
+        size_t count = 0;
+        while (head != nullptr)
+        {
+            Node* next = head->next;
+            head->next = nullptr;
+            head = next;
+            ++count;
+        }
+        return count;
+    }
+};
+
+struct DekkerModelStats
+{
+    size_t exploredStates{0};
+    size_t terminalStates{0};
+    size_t lostWakeStates{0};
+    size_t elidedWakeTerminalStates{0};
+    size_t coalescedSingleWakeStates{0};
+};
+
+template<typename OrderPolicy>
+DekkerModelStats ExploreDekkerStoreBufferModel(int numProducers)
+{
+    assert(numProducers == 1 || numProducers == 2);
+    uint8_t const allProducersMask = static_cast<uint8_t>((1u << numProducers) - 1u);
+
+    enum VarId : uint8_t
+    {
+        kVarStackBit = 0, // Commutative bit-OR into coherent stack occupancy mask.
+        kVarParked   = 1,
+        kVarNotified = 2,
+    };
+
+    struct SbEntry
+    {
+        uint8_t var{0};
+        uint8_t val{0};
+    };
+
+    struct SimState
+    {
+        uint8_t memStackMask{0};
+        uint8_t memParked{0};
+        uint8_t memNotified{0};
+        uint8_t wakeSignals{0};
+        uint8_t totalWakes{0};
+        uint8_t drainedMask{0};
+        uint8_t cpc{0}; // 0: store parked=1, 1: check stack, 2: asleep, 3: clear notified, 4: pop, 5: done
+        std::array<uint8_t, 2> ppc{0, 0}; // 0: push, 1: read parked, 2: exchange notified, 3: done
+        std::array<std::array<SbEntry, 3>, 3> sb{}; // 0: consumer (up to 3), 1..2: producers (up to 1)
+        std::array<uint8_t, 3> sbLen{0, 0, 0};
+
+        uint64_t PackKey(int nProd) const noexcept
+        {
+            uint64_t k = 0;
+            auto pushBits = [&](uint64_t v, unsigned bits)
+            {
+                k = (k << bits) | (v & ((uint64_t(1) << bits) - 1u));
+            };
+            // Total bits (nProd == 2): 17 + 14 (consumer sb) + 2 * 5 (producer sbs) = 41 bits.
+            //
+            pushBits(memStackMask, 2);
+            pushBits(memParked, 1);
+            pushBits(memNotified, 1);
+            pushBits(wakeSignals, 2);
+            pushBits(totalWakes, 2);
+            pushBits(drainedMask, 2);
+            pushBits(cpc, 3);
+            for (int p = 0; p < nProd; ++p)
+            {
+                pushBits(ppc[static_cast<size_t>(p)], 2);
+            }
+            {
+                uint8_t const cLen = sbLen[0];
+                pushBits(cLen, 2);
+                for (int i = 0; i < 3; ++i)
+                {
+                    uint8_t const var = (i < cLen) ? sb[0][static_cast<size_t>(i)].var : 0;
+                    uint8_t const val = (i < cLen) ? sb[0][static_cast<size_t>(i)].val : 0;
+                    pushBits(var, 2);
+                    pushBits(val, 2);
+                }
+            }
+            for (int p = 0; p < nProd; ++p)
+            {
+                size_t const t = static_cast<size_t>(p + 1);
+                uint8_t const pLen = sbLen[t];
+                pushBits(pLen, 1);
+                uint8_t const var = (pLen > 0) ? sb[t][0].var : 0;
+                uint8_t const val = (pLen > 0) ? sb[t][0].val : 0;
+                pushBits(var, 2);
+                pushBits(val, 2);
+            }
+            return k;
+        }
+    };
+
+    auto flushOne = [](SimState& st, int tid)
+    {
+        uint8_t& len = st.sbLen[static_cast<size_t>(tid)];
+        assert(len > 0);
+        SbEntry const e = st.sb[static_cast<size_t>(tid)][0];
+        if (e.var == kVarStackBit)
+        {
+            st.memStackMask |= e.val;
+        }
+        else if (e.var == kVarParked)
+        {
+            st.memParked = e.val;
+        }
+        else
+        {
+            st.memNotified = e.val;
+        }
+        for (uint8_t i = 1; i < len; ++i)
+        {
+            st.sb[static_cast<size_t>(tid)][i - 1] = st.sb[static_cast<size_t>(tid)][i];
+        }
+        --len;
+    };
+
+    auto flushAll = [&](SimState& st, int tid)
+    {
+        while (st.sbLen[static_cast<size_t>(tid)] > 0)
+        {
+            flushOne(st, tid);
+        }
+    };
+
+    auto writeBuf = [](SimState& st, int tid, uint8_t var, uint8_t val)
+    {
+        uint8_t& len = st.sbLen[static_cast<size_t>(tid)];
+        assert(len < (tid == 0 ? 3 : 1));
+        st.sb[static_cast<size_t>(tid)][len++] = SbEntry{var, val};
+    };
+
+    auto readVar = [](SimState const& st, int tid, uint8_t var) -> uint8_t
+    {
+        uint8_t const len = st.sbLen[static_cast<size_t>(tid)];
+        if (var == kVarStackBit)
+        {
+            uint8_t mask = st.memStackMask;
+            for (uint8_t i = 0; i < len; ++i)
+            {
+                if (st.sb[static_cast<size_t>(tid)][i].var == kVarStackBit)
+                {
+                    mask |= st.sb[static_cast<size_t>(tid)][i].val;
+                }
+            }
+            return mask;
+        }
+        for (int i = static_cast<int>(len) - 1; i >= 0; --i)
+        {
+            if (st.sb[static_cast<size_t>(tid)][static_cast<size_t>(i)].var == var)
+            {
+                return st.sb[static_cast<size_t>(tid)][static_cast<size_t>(i)].val;
+            }
+        }
+        return (var == kVarParked) ? st.memParked : st.memNotified;
+    };
+
+    DekkerModelStats stats{};
+    std::unordered_set<uint64_t> visited;
+    std::deque<SimState> queue;
+
+    SimState init{};
+    visited.insert(init.PackKey(numProducers));
+    queue.push_back(init);
+
+    auto enqueue = [&](SimState const& next)
+    {
+        uint64_t const key = next.PackKey(numProducers);
+        if (visited.insert(key).second)
+        {
+            queue.push_back(next);
+        }
+    };
+
+    while (!queue.empty())
+    {
+        SimState const cur = queue.front();
+        queue.pop_front();
+        ++stats.exploredStates;
+
+        bool anyTransition = false;
+
+        // Background store-buffer drain transitions (any thread with buffered stores may retire FIFO).
+        //
+        for (int t = 0; t <= numProducers; ++t)
+        {
+            if (cur.sbLen[static_cast<size_t>(t)] > 0)
+            {
+                SimState next = cur;
+                flushOne(next, t);
+                enqueue(next);
+                anyTransition = true;
+            }
+        }
+
+        // Producer transitions.
+        //
+        for (int p = 0; p < numProducers; ++p)
+        {
+            int const tid = p + 1;
+            uint8_t const pc = cur.ppc[static_cast<size_t>(p)];
+            if (pc == 0)
+            {
+                SimState next = cur;
+                writeBuf(next, tid, kVarStackBit, static_cast<uint8_t>(1u << p));
+                if (OrderPolicy::kPushFlushesStoreBuffer)
+                {
+                    flushAll(next, tid);
+                }
+                next.ppc[static_cast<size_t>(p)] = 1;
+                enqueue(next);
+                anyTransition = true;
+            }
+            else if (pc == 1)
+            {
+                SimState next = cur;
+                if (OrderPolicy::kProducerStoreLoadFence)
+                {
+                    flushAll(next, tid);
+                }
+                uint8_t const parked = readVar(next, tid, kVarParked);
+                next.ppc[static_cast<size_t>(p)] = (parked != 0) ? 2 : 3;
+                enqueue(next);
+                anyTransition = true;
+            }
+            else if (pc == 2)
+            {
+                SimState next = cur;
+                if (OrderPolicy::kProducerStoreLoadFence)
+                {
+                    flushAll(next, tid);
+                }
+                uint8_t const prevNotified = next.memNotified;
+                next.memNotified = 1;
+                if (prevNotified == 0)
+                {
+                    ++next.wakeSignals;
+                    ++next.totalWakes;
+                }
+                next.ppc[static_cast<size_t>(p)] = 3;
+                enqueue(next);
+                anyTransition = true;
+            }
+        }
+
+        // Consumer transitions (tid == 0).
+        //
+        if (cur.cpc == 0)
+        {
+            SimState next = cur;
+            writeBuf(next, 0, kVarParked, 1);
+            next.cpc = 1;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.cpc == 1)
+        {
+            SimState next = cur;
+            if (OrderPolicy::kConsumerStoreLoadFence)
+            {
+                flushAll(next, 0);
+            }
+            if (readVar(next, 0, kVarStackBit) != 0)
+            {
+                // Observed pending submissions before sleeping: abort park and enter DrainSubmissions.
+                //
+                writeBuf(next, 0, kVarParked, 0);
+                next.cpc = 3;
+            }
+            else
+            {
+                // Committed to WaitAndPoll().
+                //
+                next.cpc = 2;
+            }
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.cpc == 2)
+        {
+            // Parked inside WaitAndPoll(): only an eventfd wake signal can wake the consumer.
+            //
+            if (cur.wakeSignals > 0)
+            {
+                SimState next = cur;
+                next.wakeSignals = 0;
+                writeBuf(next, 0, kVarParked, 0);
+                next.cpc = 3;
+                enqueue(next);
+                anyTransition = true;
+            }
+        }
+        else if (cur.cpc == 3)
+        {
+            // DrainSubmissions step 1: clear notified before popping stack.
+            //
+            SimState next = cur;
+            writeBuf(next, 0, kVarNotified, 0);
+            if (OrderPolicy::kNotifiedClearStoreLoadFence)
+            {
+                flushAll(next, 0);
+            }
+            next.cpc = 4;
+            enqueue(next);
+            anyTransition = true;
+        }
+        else if (cur.cpc == 4)
+        {
+            // DrainSubmissions step 2: atomic exchange(stack, nullptr).
+            //
+            SimState next = cur;
+            flushAll(next, 0);
+            next.drainedMask |= next.memStackMask;
+            next.memStackMask = 0;
+            next.cpc = (next.drainedMask == allProducersMask) ? 5 : 0;
+            enqueue(next);
+            anyTransition = true;
+        }
+
+        if (!anyTransition)
+        {
+            ++stats.terminalStates;
+            if (cur.drainedMask != allProducersMask)
+            {
+                ++stats.lostWakeStates;
+            }
+            else
+            {
+                if (cur.totalWakes == 0)
+                {
+                    ++stats.elidedWakeTerminalStates;
+                }
+                if (numProducers == 2 && cur.totalWakes == 1)
+                {
+                    ++stats.coalescedSingleWakeStates;
+                }
+            }
+        }
+    }
+
+    return stats;
+}
+
+template<typename OrderPolicy>
+void VerifySequentialChannelMechanics()
+{
+    DekkerWakeChannel<OrderPolicy> ch;
+    typename DekkerWakeChannel<OrderPolicy>::Node n1{}, n2{};
+    EXPECT_FALSE(ch.PushSubmission(&n1)); // Unparked: wake elided.
+    EXPECT_FALSE(ch.IdlePark());          // Pending item on stack: park aborted.
+    EXPECT_EQ(ch.DrainSubmissions(), 1u);
+    EXPECT_TRUE(ch.IdlePark());           // Empty stack: park committed.
+    EXPECT_TRUE(ch.PushSubmission(&n1));  // Parked: first producer issues wake.
+    EXPECT_FALSE(ch.PushSubmission(&n2)); // Parked + notified: second producer coalesces.
+    ch.CompleteKernelWake();
+    EXPECT_EQ(ch.DrainSubmissions(), 2u);
+    EXPECT_EQ(ch.m_wakeWrites.load(std::memory_order_relaxed), 1u);
+}
+
+} // namespace
+
+TEST(DekkerWakeLitmusTest, StoreBufferModelProvesMissingStoreLoadFenceLosesWakes)
+{
+    // Instantiate DekkerWakeChannel<Policy> across every policy so both the real C++20 atomic
+    // template and the store-buffer explorer share identical policy types without dead constants.
+    //
+    VerifySequentialChannelMechanics<WeakNoStoreLoadFencePolicy>();
+    VerifySequentialChannelMechanics<WeakMissingConsumerFenceTsoPolicy>();
+    VerifySequentialChannelMechanics<WeakMissingProducerFenceArmPolicy>();
+    VerifySequentialChannelMechanics<SeqCstDekkerPolicy>();
+
+    // 1. Omitting StoreLoad barriers on both sides loses wakes when store buffers delay visibility.
+    //
+    auto const weakBoth = ExploreDekkerStoreBufferModel<WeakNoStoreLoadFencePolicy>(1);
+    EXPECT_GT(weakBoth.exploredStates, 0u);
+    EXPECT_GT(weakBoth.lostWakeStates, 0u)
+        << "expected lost wake when neither PushSubmission nor IdlePark issues a StoreLoad fence";
+
+    // 2. Even under x86-64 TSO (where PushSubmission's locked RMW drains the producer store buffer),
+    //    omitting seq_cst on the consumer's m_eventfdParked store -> m_submissionStack load loses wakes.
+    //
+    auto const weakConsumerTso =
+        ExploreDekkerStoreBufferModel<WeakMissingConsumerFenceTsoPolicy>(1);
+    EXPECT_GT(weakConsumerTso.lostWakeStates, 0u)
+        << "expected TSO lost wake when IdlePark uses release-store + acquire-load without seq_cst";
+
+    // 3. On weak-memory architectures (ARMv8), omitting seq_cst on PushSubmission's push -> parked
+    //    load loses wakes even when IdlePark executes a full seq_cst StoreLoad barrier.
+    //
+    auto const weakProducerArm =
+        ExploreDekkerStoreBufferModel<WeakMissingProducerFenceArmPolicy>(1);
+    EXPECT_GT(weakProducerArm.lostWakeStates, 0u)
+        << "expected weak-memory lost wake when PushSubmission omits seq_cst StoreLoad ordering";
+
+    // 4. Production SeqCstDekkerPolicy has zero reachable lost wakes across all 1-producer and
+    //    2-producer (notified coalescing + drain + re-park) schedules, while still eliding wakes
+    //    when unparked and coalescing concurrent parked wakes down to a single kernel write.
+    //
+    auto const seqCst1P = ExploreDekkerStoreBufferModel<SeqCstDekkerPolicy>(1);
+    EXPECT_GT(seqCst1P.terminalStates, 0u);
+    EXPECT_EQ(seqCst1P.lostWakeStates, 0u);
+    EXPECT_GT(seqCst1P.elidedWakeTerminalStates, 0u);
+
+    auto const seqCst2P = ExploreDekkerStoreBufferModel<SeqCstDekkerPolicy>(2);
+    EXPECT_GT(seqCst2P.terminalStates, 0u);
+    EXPECT_EQ(seqCst2P.lostWakeStates, 0u);
+    EXPECT_GT(seqCst2P.elidedWakeTerminalStates, 0u);
+    EXPECT_GT(seqCst2P.coalescedSingleWakeStates, 0u);
+}
+
+// Two-thread hardware store-buffer litmus stress modeled after EntryHandshakeSeenByConcurrentReclaimer:
+// a producer thread and consumer thread leave a lockstep barrier with asymmetric LCG spin jitter on
+// every round so PushSubmission and IdlePark collide at every store-buffer timing offset.
+//
+TEST(DekkerWakeLitmusTest, HardwareTwoThreadStoreBufferStress)
+{
+    if (std::thread::hardware_concurrency() < 2)
+    {
+        GTEST_SKIP() << "needs at least two CPUs";
+    }
+
+#if COOP_HAVE_TSAN
+    int const kRounds = std::getenv("COOP_WAKE_HANDSHAKE_STRESS") ? 200'000 : 30'000;
+#else
+    int const kRounds = std::getenv("COOP_WAKE_HANDSHAKE_STRESS") ? 2'000'000 : 200'000;
+#endif
+
+    using Channel = DekkerWakeChannel<SeqCstDekkerPolicy>;
+    Channel channel;
+    Channel::Node node{};
+
+    std::atomic<int> startPhase{0};
+    std::atomic<int> donePhase{0};
+    std::vector<uint8_t> producerIssuedWake(static_cast<size_t>(kRounds), 0);
+    std::vector<uint8_t> consumerCommittedPark(static_cast<size_t>(kRounds), 0);
+    std::atomic<size_t> totalDrained{0};
+
+    auto syncBarrier = [](std::atomic<int>& counter, int round, uint64_t& rng)
+    {
+        int const target = 2 * (round + 1);
+        counter.fetch_add(1, std::memory_order_acq_rel);
+        uint32_t spins = 0;
+        while (counter.load(std::memory_order_acquire) < target)
+        {
+            if ((++spins & 4095u) == 0u)
+            {
+                std::this_thread::yield();
+            }
+            else
+            {
+                coop::detail::WakePause();
+            }
+        }
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        for (volatile uint32_t jitter = static_cast<uint32_t>(rng >> 59); jitter; jitter = jitter - 1)
+        {
+        }
+    };
+
+    std::thread producer([&]
+    {
+        uint64_t rng = 0x13579bdf2468ace1ULL;
+        for (int round = 0; round < kRounds; ++round)
+        {
+            // Keep m_parked shared in L1 before the barrier so consumer's store must traverse
+            // the coherent interconnect / store buffer to become visible.
+            //
+            (void)channel.m_parked.load(std::memory_order_relaxed);
+            syncBarrier(startPhase, round, rng);
+
+            node.round = static_cast<uint64_t>(round + 1);
+            producerIssuedWake[static_cast<size_t>(round)] =
+                channel.PushSubmission(&node) ? 1u : 0u;
+
+            uint64_t dummyRng = 0;
+            syncBarrier(donePhase, round, dummyRng);
+        }
+    });
+
+    uint64_t consumerRng = 0x2468ace013579bdfULL;
+    for (int round = 0; round < kRounds; ++round)
+    {
+        // Keep m_stack shared in L1 before the barrier so producer's push must traverse the
+        // coherent interconnect / store buffer to become visible.
+        //
+        (void)channel.m_stack.load(std::memory_order_relaxed);
+        syncBarrier(startPhase, round, consumerRng);
+
+        bool const parked = channel.IdlePark();
+        consumerCommittedPark[static_cast<size_t>(round)] = parked ? 1u : 0u;
+
+        uint64_t dummyRng = 0;
+        syncBarrier(donePhase, round, dummyRng);
+
+        if (parked)
+        {
+            channel.CompleteKernelWake();
+        }
+        size_t const drained = channel.DrainSubmissions();
+        EXPECT_EQ(drained, 1u) << "round " << round;
+        totalDrained.fetch_add(drained, std::memory_order_relaxed);
+    }
+
+    producer.join();
+
+    int lostWakes = 0;
+    for (int i = 0; i < kRounds; ++i)
+    {
+        if (consumerCommittedPark[static_cast<size_t>(i)] != 0 &&
+            producerIssuedWake[static_cast<size_t>(i)] == 0)
+        {
+            ++lostWakes;
+        }
+    }
+    EXPECT_EQ(lostWakes, 0)
+        << "consumer committed to WaitAndPoll while producer elided the wake";
+    EXPECT_EQ(totalDrained.load(std::memory_order_relaxed), static_cast<size_t>(kRounds));
 }

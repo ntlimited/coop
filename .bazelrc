@@ -17,6 +17,16 @@ build:asan --config=debug
 build:asan --@llvm//config:asan=true
 build:asan --//bazel:address_sanitizer=true
 
+build:tsan --config=debug
+# -O1 keeps assertions and frame pointers active while inlining libc++ std::atomic templates
+# directly to __tsan_atomic* intrinsics (preventing uninstrumented -O0 LLVMSupport COMDATs in
+# compiler-rt's symbolizer archive from shadowing std::__atomic_base methods). Line-tables-only
+# debug info keeps unstripped test binaries compact so llvm-symbolizer runs fast in death tests.
+build:tsan --copt=-O1
+build:tsan --copt=-gline-tables-only
+build:tsan --@llvm//config:tsan=true
+build:tsan --//bazel:thread_sanitizer=true
+
 # Release is -O3 without LTO; add --config=lto for the shipping CMake Release lane.
 build:release --compilation_mode=opt
 build:release --copt=-O3

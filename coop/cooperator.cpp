@@ -39,6 +39,7 @@
 #include "signal_stack.h"
 #include "detail/timer_tag.h"
 #include "time/now.h"
+#include "work/grid.h"
 
 namespace coop
 {
@@ -348,6 +349,13 @@ Cooperator::~Cooperator()
     // wait for any concurrent producers finishing WakeCooperator before closing descriptors.
     //
     m_shutdown.store(true, std::memory_order_seq_cst);
+    if (m_participation)
+    {
+        m_participation->stealerActive.store(false, std::memory_order_release);
+        m_participation->targetCoop.store(nullptr, std::memory_order_release);
+        m_participation->owner.store(nullptr, std::memory_order_release);
+        m_participation = nullptr;
+    }
     CloseAndDrainRemainingSubmissions();
     WaitForInFlightPushes();
 
@@ -1081,6 +1089,13 @@ void Cooperator::HandleCooperatorResumption(const SchedulerJumpResult res)
             //
             m_scheduled = nullptr;
             std::atomic_signal_fence(std::memory_order_release);
+#if COOP_HAVE_TSAN
+            if (m_retiringTsanFiber != nullptr)
+            {
+                detail::TsanDestroyFiber(m_retiringTsanFiber);
+                m_retiringTsanFiber = nullptr;
+            }
+#endif
             m_stackPool.Free(exited, stackSize);
             auto* submission = m_retiringSubmission;
             m_retiringSubmission = nullptr;
@@ -1153,6 +1168,9 @@ void Cooperator::Launch()
 
 #if COOP_HAVE_ASAN
     m_asanThreadStack = detail::CurrentThreadStack();
+#endif
+#if COOP_HAVE_TSAN
+    m_tsanThreadFiber = detail::TsanCurrentFiber();
 #endif
 
     // From here on this thread runs context stacks, which are the wrong place for a signal frame to
@@ -1552,6 +1570,9 @@ void Cooperator::Launch()
     }
 
     m_tid.store(0, std::memory_order_release);
+#if COOP_HAVE_TSAN
+    m_tsanThreadFiber = nullptr;
+#endif
     Cooperator::thread_cooperator = nullptr;
 }
 
@@ -1606,8 +1627,10 @@ void Cooperator::YieldFrom(Context* ctx)
 
         if (m_directYieldsRemaining == 0)
         {
+            void* targetSp = m_sp;
             COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
-            auto ret = ContextSwitch(&ctx->m_sp, m_sp,
+            COOP_TSAN_SWITCH(m_tsanThreadFiber);
+            auto ret = ContextSwitch(&ctx->m_sp, targetSp,
                                      static_cast<int>(SchedulerJumpResult::YIELDED));
             COOP_ASAN_SWITCH_END();
             assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
@@ -1638,16 +1661,20 @@ void Cooperator::YieldFrom(Context* ctx)
                                      static_cast<uint32_t>(m_directYieldsRemaining),
                                      perf::kFlightFlagDirectSwitch);
 
+        void* nextSp = next->m_sp;
         COOP_ASAN_SWITCH_BEGIN(detail::StackOf(next));
-        auto ret = ContextSwitch(&ctx->m_sp, next->m_sp,
+        COOP_TSAN_SWITCH(next->m_tsanFiber);
+        auto ret = ContextSwitch(&ctx->m_sp, nextSp,
                                  static_cast<int>(SchedulerJumpResult::RESUMED));
         COOP_ASAN_SWITCH_END();
         assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
         return;
     }
 
+    void* targetSp = m_sp;
     COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
-    auto ret = ContextSwitch(&ctx->m_sp, m_sp, static_cast<int>(SchedulerJumpResult::YIELDED));
+    COOP_TSAN_SWITCH(m_tsanThreadFiber);
+    auto ret = ContextSwitch(&ctx->m_sp, targetSp, static_cast<int>(SchedulerJumpResult::YIELDED));
     COOP_ASAN_SWITCH_END();
     assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
 }
@@ -1725,8 +1752,10 @@ void Cooperator::Resume(Context* ctx)
     COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextResume,
                            reinterpret_cast<uintptr_t>(ctx),
                            static_cast<uint32_t>(!m_yielded.IsEmpty()));
+    void* targetSp = ctx->m_sp;
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
-    auto ret = ContextSwitch(&m_sp, ctx->m_sp, static_cast<int>(SchedulerJumpResult::RESUMED));
+    COOP_TSAN_SWITCH(ctx->m_tsanFiber);
+    auto ret = ContextSwitch(&m_sp, targetSp, static_cast<int>(SchedulerJumpResult::RESUMED));
     COOP_ASAN_SWITCH_END();
     HandleCooperatorResumption(static_cast<SchedulerJumpResult>(ret));
 }
@@ -1794,16 +1823,20 @@ void Cooperator::Block(Context* ctx)
                                      static_cast<uint32_t>(m_directYieldsRemaining),
                                      perf::kFlightFlagDirectSwitch);
 
+        void* nextSp = next->m_sp;
         COOP_ASAN_SWITCH_BEGIN(detail::StackOf(next));
-        auto ret = ContextSwitch(&ctx->m_sp, next->m_sp,
+        COOP_TSAN_SWITCH(next->m_tsanFiber);
+        auto ret = ContextSwitch(&ctx->m_sp, nextSp,
                                  static_cast<int>(SchedulerJumpResult::RESUMED));
         COOP_ASAN_SWITCH_END();
         assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
         return;
     }
 
+    void* targetSp = m_sp;
     COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
-    auto ret = ContextSwitch(&ctx->m_sp, m_sp, static_cast<int>(SchedulerJumpResult::BLOCKED));
+    COOP_TSAN_SWITCH(m_tsanThreadFiber);
+    auto ret = ContextSwitch(&ctx->m_sp, targetSp, static_cast<int>(SchedulerJumpResult::BLOCKED));
     COOP_ASAN_SWITCH_END();
     assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
 }
@@ -1877,8 +1910,10 @@ void Cooperator::Unblock(Context* ctx, const bool schedule)
                                  1u,
                                  perf::kFlightFlagDirectSwitch);
 
+    void* targetSp = ctx->m_sp;
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
-    auto ret = ContextSwitch(&prev->m_sp, ctx->m_sp, static_cast<int>(SchedulerJumpResult::RESUMED));
+    COOP_TSAN_SWITCH(ctx->m_tsanFiber);
+    auto ret = ContextSwitch(&prev->m_sp, targetSp, static_cast<int>(SchedulerJumpResult::RESUMED));
     COOP_ASAN_SWITCH_END();
     assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
 }
@@ -2114,21 +2149,30 @@ extern "C" void CoopContextEntry(coop::Context* ctx)
     // callable cleanup, context variables, child joining and the final switch all finish.
     //
     auto* submission = ctx->m_ownedSubmission;
+#if COOP_HAVE_TSAN
+    void* tsanFiber = ctx->m_tsanFiber;
+#endif
 
     // Context destructor must run while we're still on this context's stack so that kill signals
     // can context-switch to waiters safely.
     //
     ctx->~Context();
-    coop::Cooperator::thread_cooperator->m_retiringSubmission = submission;
+    auto* co = coop::Cooperator::thread_cooperator;
+    co->m_retiringSubmission = submission;
+#if COOP_HAVE_TSAN
+    co->m_retiringTsanFiber = tsanFiber;
+#endif
 
     // The last switch this stack ever makes. It is not bracketed, because there is no return to
     // bracket: the cooperator reclaims the segment on the far side.
     //
     void* dummy;
-    COOP_ASAN_SWITCH_BEGIN_FINAL(coop::Cooperator::thread_cooperator->m_asanThreadStack);
+    void* targetSp = co->m_sp;
+    COOP_ASAN_SWITCH_BEGIN_FINAL(co->m_asanThreadStack);
+    COOP_TSAN_SWITCH(co->m_tsanThreadFiber);
     ContextSwitch(
         &dummy,
-        coop::Cooperator::thread_cooperator->m_sp,
+        targetSp,
         static_cast<int>(coop::SchedulerJumpResult::EXITED));
 }
 
@@ -2182,8 +2226,15 @@ void Cooperator::EnterContext(Context* ctx)
         m_inThunk = false;
     }
 
+#if COOP_HAVE_TSAN
+    if (isSelf && m_tsanThreadFiber == nullptr)
+    {
+        m_tsanThreadFiber = detail::TsanCurrentFiber();
+    }
+#endif
     void* init_sp = ContextInit(ctx->m_segment.Top(), ctx);
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
+    COOP_TSAN_SWITCH(ctx->m_tsanFiber);
     auto ret = ContextSwitch(save_sp, init_sp, 0);
     COOP_ASAN_SWITCH_END();
 

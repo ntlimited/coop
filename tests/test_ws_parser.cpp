@@ -37,6 +37,7 @@ struct SendClock
 }
 
 extern "C" int __real_clock_gettime(clockid_t, timespec*) noexcept;
+__attribute__((no_sanitize("thread")))
 extern "C" int __wrap_clock_gettime(clockid_t clock, timespec* value) noexcept
 {
     int64_t const now = simulatedNowUs.load();

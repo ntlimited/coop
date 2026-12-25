@@ -516,9 +516,9 @@ void* StackPool::RawAllocate(int bucketIdx, size_t stackSize)
         }
     }
 
-#if COOP_HAVE_ASAN
-    // AddressSanitizer's posix_memalign aborts on requests >= 1 TiB by default rather than
-    // returning ENOMEM. Refuse impossible sizes cleanly so spawn-failure paths work under ASan.
+#if COOP_HAVE_ASAN || COOP_HAVE_TSAN
+    // Sanitizer allocators abort on requests >= 1 TiB by default rather than returning ENOMEM.
+    // Refuse impossible sizes cleanly so spawn-failure paths work under ASan and TSan.
     //
     if (stackSize >= (static_cast<size_t>(1) << 40))
     {

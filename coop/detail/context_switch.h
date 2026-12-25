@@ -39,7 +39,19 @@ extern "C" int _coop_switch_context(void** from_sp, void* to_sp, int result);
 // switch — measures perf-neutral on this codebase and is unsafe precisely because it hides
 // the call. See docs/context_switch_core_01.md before reintroducing it.
 //
-static inline int ContextSwitch(void** from_sp, void* to_sp, int result)
+#if defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define COOP_SWITCH_WRAPPER_ATTR __attribute__((no_sanitize("thread"), always_inline))
+#  endif
+#endif
+#if !defined(COOP_SWITCH_WRAPPER_ATTR) && defined(__SANITIZE_THREAD__)
+#  define COOP_SWITCH_WRAPPER_ATTR __attribute__((no_sanitize("thread"), always_inline))
+#endif
+#if !defined(COOP_SWITCH_WRAPPER_ATTR)
+#  define COOP_SWITCH_WRAPPER_ATTR
+#endif
+
+static inline COOP_SWITCH_WRAPPER_ATTR int ContextSwitch(void** from_sp, void* to_sp, int result)
 {
     return _coop_switch_context(from_sp, to_sp, result);
 }

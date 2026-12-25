@@ -51,6 +51,10 @@ Context::Context(
     {
         m_cooperator->m_daemonCount++;
     }
+
+#if COOP_HAVE_TSAN
+    m_tsanFiber = detail::TsanCreateFiber();
+#endif
 }
 
 Context::~Context()
@@ -100,6 +104,14 @@ Context::~Context()
         m_cooperator->m_epochExact = epoch::Epoch::Unpinned();
     }
     m_cooperator->m_contexts.Remove(this);
+
+#if COOP_HAVE_TSAN
+    if (m_tsanFiber != nullptr && m_tsanFiber != detail::TsanCurrentFiber())
+    {
+        detail::TsanDestroyFiber(m_tsanFiber);
+        m_tsanFiber = nullptr;
+    }
+#endif
 }
 
 bool Context::Yield(const bool force /* = false */)

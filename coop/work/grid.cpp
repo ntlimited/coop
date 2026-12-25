@@ -842,8 +842,12 @@ void Grid::StealerLoop(Context* ctx, int shard)
     // Drain remaining Ergs queued on this shard before exiting: caller-owned Ergs (ParallelFor,
     // Ask, reusable pipelines) must run so unconditional CountdownLatches never hang during
     // shutdown, and stealer-owned Shed closures must destroy/recycle cleanly without leaking.
+    // Clear owner/targetCoop so the Grid never dereferences this Cooperator after Shutdown/destroy.
     //
     m_parts[shard].stealerActive.store(false, std::memory_order_release);
+    m_parts[shard].targetCoop.store(nullptr, std::memory_order_release);
+    m_parts[shard].owner.store(nullptr, std::memory_order_release);
+    ctx->GetCooperator()->m_participation = nullptr;
     DrainShardErgs(shard);
 }
 

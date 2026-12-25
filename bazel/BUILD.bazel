@@ -11,9 +11,15 @@ platform(
     constraint_values = ["@llvm//constraints/libc:gnu.2.31"],
 )
 
-# Zero selects the build default: 16 KiB normally, 64 KiB with address_sanitizer.
+# Zero selects the build default: 16 KiB normally, 64 KiB with address_sanitizer or thread_sanitizer.
 int_flag(name = "default_stack_size", build_setting_default = 0)
 bool_flag(name = "address_sanitizer", build_setting_default = False)
+bool_flag(name = "thread_sanitizer", build_setting_default = False)
+
+config_setting(
+    name = "tsan_enabled",
+    flag_values = {":thread_sanitizer": "True"},
+)
 int_flag(name = "perf_mode", build_setting_default = 1)
 int_flag(name = "spdlog_active_level", build_setting_default = 2)
 string_flag(name = "perf_user_counters", build_setting_default = "")

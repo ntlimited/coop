@@ -27,8 +27,6 @@ namespace work
 namespace detail
 {
 
-struct DeducedAskResult {};
-
 struct ExceptionBox
 {
     std::atomic<bool>  hasException{false};
@@ -408,124 +406,7 @@ inline void ParallelContexts(size_t count, Fn&& fn)
     ParallelContexts(Self(), count, s_defaultConfiguration, std::forward<Fn>(fn));
 }
 
-// Shed a single run-to-completion computation onto the Grid and cooperatively await its return
-// value on `ctx` with zero heap allocations. Both the caller-owned Erg and the CountdownLatch
-// live on `ctx`'s stack frame until completion arrives.
-//
-template<typename R = detail::DeducedAskResult, typename Fn>
-inline auto Ask(Context* ctx, Fn&& fn)
-    -> std::conditional_t<
-        std::is_same_v<R, detail::DeducedAskResult>,
-        std::invoke_result_t<Fn&>,
-        R>
-{
-    using Result = std::conditional_t<
-        std::is_same_v<R, detail::DeducedAskResult>,
-        std::invoke_result_t<Fn&>,
-        R>;
-
-    Cooperator* co = ctx->GetCooperator();
-    Participation* part = co->m_participation;
-    if (!part)
-    {
-        if constexpr (std::is_void_v<Result>)
-        {
-            fn();
-            return;
-        }
-        else
-        {
-            return static_cast<Result>(fn());
-        }
-    }
-    if (co->IsShuttingDown() || !part->stealerActive.load(std::memory_order_acquire))
-    {
-        coop::detail::ThunkScope inThunk;
-        if constexpr (std::is_void_v<Result>)
-        {
-            fn();
-            return;
-        }
-        else
-        {
-            return static_cast<Result>(fn());
-        }
-    }
-
-    using Storage = std::conditional_t<
-        std::is_void_v<Result>,
-        char,
-        std::optional<std::remove_cv_t<Result>>>;
-
-    struct AskErg final : Erg
-    {
-        decltype((fn))     m_fn;
-        Storage            m_result{};
-        std::exception_ptr m_exception{};
-        CountdownLatch     m_latch{1};
-
-        explicit AskErg(decltype((fn)) f) noexcept
-        : m_fn(f)
-        {
-            m_stealerOwned = false;
-        }
-
-        void Run() final
-        {
-            try
-            {
-                if constexpr (std::is_void_v<Result>)
-                {
-                    m_fn();
-                }
-                else
-                {
-                    m_result.emplace(static_cast<Result>(m_fn()));
-                }
-            }
-            catch (...)
-            {
-                m_exception = std::current_exception();
-            }
-            // Do not touch any member of AskErg after Arrive(): the waiting Context may resume
-            // on another core and unwind Ask()'s stack frame immediately.
-            //
-            m_latch.Arrive();
-        }
-    };
-
-    AskErg erg(fn);
-    if (part->grid->ShedErg(part->shard, &erg))
-    {
-        part->doorbell.Release(nullptr, /*schedule=*/false);
-        part->grid->WakeIdlePeers(part->shard, 1);
-        erg.m_latch.Wait(ctx);
-    }
-    else
-    {
-        RunErg(&erg);
-        erg.m_latch.Wait(ctx);
-    }
-
-    if (erg.m_exception)
-    {
-        std::rethrow_exception(erg.m_exception);
-    }
-    if constexpr (!std::is_void_v<Result>)
-    {
-        return std::move(*erg.m_result);
-    }
-}
-
-template<typename R = detail::DeducedAskResult, typename Fn>
-inline auto Ask(Fn&& fn)
-    -> std::conditional_t<
-        std::is_same_v<R, detail::DeducedAskResult>,
-        std::invoke_result_t<Fn&>,
-        R>
-{
-    return Ask<R>(Self(), std::forward<Fn>(fn));
-}
-
 } // end namespace work
 } // end namespace coop
+
+#include "coop/work/ask.h"

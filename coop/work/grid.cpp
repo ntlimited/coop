@@ -156,6 +156,7 @@ void Grid::Init(int n, time::Interval recheckMin, time::Interval recheckMax, int
     m_idleGrowAfter = idleGrowAfter;
     m_joined.store(0, std::memory_order_relaxed);
     m_ready.store(0, std::memory_order_relaxed);
+    m_externalCursor.store(0, std::memory_order_relaxed);
     m_parkedMask.store(0, std::memory_order_relaxed);
     m_shards.Init(n);
     m_parts.reset(new Participation[n]);
@@ -425,6 +426,67 @@ void Grid::EnqueueContextErg(int targetShard, ContextErg* e)
             return;
         }
     }
+}
+
+bool Grid::InjectExternalErg(Erg* e, ExternalInjectSlot* slot) noexcept
+{
+    if (m_n <= 0 || m_joined.load(std::memory_order_acquire) <= 0)
+    {
+        return false;
+    }
+
+    const uint32_t start = m_externalCursor.fetch_add(1, std::memory_order_relaxed);
+    for (int step = 0; step < m_n; ++step)
+    {
+        const int targetShard =
+            static_cast<int>((start + static_cast<uint32_t>(step)) % static_cast<uint32_t>(m_n));
+        Participation* part = &m_parts[targetShard];
+        Cooperator* targetCoop = part->targetCoop.load(std::memory_order_acquire);
+        if (!targetCoop || targetCoop->IsShuttingDown())
+        {
+            continue;
+        }
+
+        slot->m_next = nullptr;
+        slot->m_inline = true;
+        slot->m_grid = this;
+        slot->m_part = part;
+        slot->m_erg = e;
+        slot->m_destroy = [](SubmissionEntry*) {};
+        slot->m_invoke = [](SubmissionEntry* entry, Context*)
+        {
+            auto* s = static_cast<ExternalInjectSlot*>(entry);
+            Grid* g = s->m_grid;
+            Participation* p = s->m_part;
+            Erg* erg = s->m_erg;
+            Cooperator* owner = Cooperator::thread_cooperator;
+            if (owner && owner == p->owner.load(std::memory_order_relaxed) &&
+                !owner->IsShuttingDown() &&
+                p->stealerActive.load(std::memory_order_acquire))
+            {
+                if (g->ShedErg(p->shard, erg))
+                {
+                    p->doorbell.Release(nullptr, /*schedule=*/false);
+                    g->WakeIdlePeers(p->shard, 1);
+                    return;
+                }
+            }
+            try
+            {
+                RunErg(erg);
+            }
+            catch (...)
+            {
+                ::coop::detail::ReportUnhandledException("grid injected work item");
+            }
+        };
+
+        if (targetCoop->PostNotification(slot))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 void Grid::WakeIdlePeers(int localShard, size_t maxWakes)

@@ -1,7 +1,9 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <semaphore>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -9,7 +11,10 @@
 
 #include "coop/cooperator.h"
 #include "coop/countdown_latch.h"
+#include "coop/group.h"
 #include "coop/thread.h"
+#include "coop/work/ask.h"
+#include "coop/work/blocking_pool.h"
 #include "coop/work/detail/deque.h"
 #include "coop/work/erg.h"
 #include "coop/work/grid.h"
@@ -628,3 +633,219 @@ static void BM_Grid_ShedContext(benchmark::State& state)
     state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(fanout));
 }
 BENCHMARK(BM_Grid_ShedContext)->Arg(4)->Arg(16)->UseRealTime();
+
+// Zero-allocation stack-resident work::Ask cross-core round-trip over a 2-cooperator Grid.
+//
+static void BM_Grid_Ask_RoundTrip(benchmark::State& state)
+{
+    constexpr int kWorkers = 2;
+
+    coop::work::Grid grid;
+    grid.Init(kWorkers);
+    std::vector<std::unique_ptr<coop::Cooperator>> coops(kWorkers);
+    std::vector<std::unique_ptr<coop::Thread>> threads(kWorkers);
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m] = std::make_unique<coop::Cooperator>();
+        threads[m] = std::make_unique<coop::Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->SubmitSync([](coop::Context*) {});
+    }
+
+    coops[0]->SubmitSync([&](coop::Context* ctx)
+    {
+        uint64_t seq = 1;
+        for (auto _ : state)
+        {
+            uint64_t res = coop::work::Ask(ctx, grid, [seq]() noexcept -> uint64_t
+            {
+                return seq * 0x9E3779B97F4A7C15ULL + 1ULL;
+            });
+            benchmark::DoNotOptimize(res);
+            ++seq;
+        }
+    });
+
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->Shutdown();
+    }
+    threads.clear();
+    coops.clear();
+    state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_Grid_Ask_RoundTrip)->UseRealTime();
+
+// Zero-allocation stack-resident Task<Fn> fan-out + Await across a 4-cooperator Grid.
+//
+static void BM_Grid_Task_Fanout(benchmark::State& state)
+{
+    constexpr int kWorkers = 4;
+    const size_t fanout = static_cast<size_t>(state.range(0));
+
+    coop::work::Grid grid;
+    grid.Init(kWorkers);
+    std::vector<std::unique_ptr<coop::Cooperator>> coops(kWorkers);
+    std::vector<std::unique_ptr<coop::Thread>> threads(kWorkers);
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m] = std::make_unique<coop::Cooperator>();
+        threads[m] = std::make_unique<coop::Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->SubmitSync([](coop::Context*) {});
+    }
+
+    coops[0]->SubmitSync([&](coop::Context* ctx)
+    {
+        auto makeFn = [](uint64_t seed)
+        {
+            return [seed]() noexcept -> uint64_t
+            {
+                uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
+                z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+                return z ^ (z >> 27);
+            };
+        };
+        using Fn = decltype(makeFn(0));
+
+        std::array<coop::work::Task<Fn>, 16> tasks;
+        assert(fanout <= tasks.size());
+
+        uint64_t iter = 0;
+        for (auto _ : state)
+        {
+            for (size_t i = 0; i < fanout; ++i)
+            {
+                tasks[i] = coop::work::DeferTask(grid, makeFn(iter + i));
+            }
+            coop::work::StartBatch(
+                ctx, std::span<coop::work::Task<Fn>>(tasks.data(), fanout));
+
+            uint64_t sum = 0;
+            for (size_t i = 0; i < fanout; ++i)
+            {
+                sum += tasks[i].Await(ctx);
+            }
+            benchmark::DoNotOptimize(sum);
+            ++iter;
+        }
+    });
+
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->Shutdown();
+    }
+    threads.clear();
+    coops.clear();
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(fanout));
+}
+BENCHMARK(BM_Grid_Task_Fanout)->Arg(4)->Arg(16)->UseRealTime();
+
+// Zero-allocation stack-resident OffloadBlocking throughput across a 4-thread BlockingPool
+// (1 = single in-flight round-trip latency; 8 = 8 concurrent cooperative contexts offloading
+// without stalling the origin Cooperator).
+//
+static void BM_BlockingPool_Offload(benchmark::State& state)
+{
+    const size_t concurrency = static_cast<size_t>(state.range(0));
+    coop::work::BlockingPool pool(4, "coop-bm-bg");
+
+    coop::Cooperator co;
+    {
+        coop::Thread thread(&co);
+        co.SubmitSync([&](coop::Context* ctx)
+        {
+            if (concurrency <= 1)
+            {
+                uint64_t seq = 1;
+                for (auto _ : state)
+                {
+                    uint64_t v = coop::work::OffloadBlocking(ctx, pool, [seq]() noexcept -> uint64_t
+                    {
+                        return seq ^ 0xA5A55A5AA5A55A5AULL;
+                    });
+                    benchmark::DoNotOptimize(v);
+                    ++seq;
+                }
+                return;
+            }
+
+            // Persistent worker contexts synchronize on start/done Signals per round so fiber
+            // spawn/teardown cost is excluded from the measured OffloadBlocking throughput.
+            //
+            std::atomic<bool> stop{false};
+            coop::CountdownLatch workersReady(static_cast<uint32_t>(concurrency - 1));
+            std::unique_ptr<coop::Coordinator[]> startGates(
+                new coop::Coordinator[concurrency - 1]);
+            coop::CountdownLatch roundDone(0);
+
+            for (size_t w = 0; w < concurrency - 1; ++w)
+            {
+                startGates[w].TryAcquire(ctx);
+            }
+
+            coop::Group workers(ctx);
+            for (size_t w = 0; w < concurrency - 1; ++w)
+            {
+                workers.Go([&, w](coop::Context* fiber)
+                {
+                    workersReady.Arrive();
+                    uint64_t localSeq = static_cast<uint64_t>(w + 1);
+                    for (;;)
+                    {
+                        startGates[w].Acquire(fiber);
+                        if (stop.load(std::memory_order_relaxed))
+                        {
+                            break;
+                        }
+                        uint64_t v = coop::work::OffloadBlocking(
+                            fiber, pool, [localSeq]() noexcept -> uint64_t
+                            {
+                                return localSeq * 0x9E3779B97F4A7C15ULL;
+                            });
+                        benchmark::DoNotOptimize(v);
+                        ++localSeq;
+                        roundDone.Arrive();
+                    }
+                });
+            }
+            workersReady.Wait(ctx);
+
+            uint64_t mainSeq = 1000;
+            for (auto _ : state)
+            {
+                roundDone.Reset(static_cast<uint32_t>(concurrency - 1));
+                for (size_t w = 0; w < concurrency - 1; ++w)
+                {
+                    startGates[w].Release(ctx, /*schedule=*/false);
+                }
+                uint64_t v = coop::work::OffloadBlocking(
+                    ctx, pool, [mainSeq]() noexcept -> uint64_t
+                    {
+                        return mainSeq * 0x9E3779B97F4A7C15ULL;
+                    });
+                benchmark::DoNotOptimize(v);
+                ++mainSeq;
+                roundDone.Wait(ctx);
+            }
+
+            stop.store(true, std::memory_order_relaxed);
+            for (size_t w = 0; w < concurrency - 1; ++w)
+            {
+                startGates[w].Release(ctx, /*schedule=*/false);
+            }
+            workers.Wait();
+        });
+        co.Shutdown();
+    }
+
+    pool.Shutdown();
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(concurrency));
+}
+BENCHMARK(BM_BlockingPool_Offload)->Arg(1)->Arg(8)->UseRealTime();

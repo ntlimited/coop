@@ -299,6 +299,7 @@ add_executable(coop_tests
     tests/test_work_deque.cpp
     tests/test_work_pool.cpp
     tests/test_grid.cpp
+    tests/test_ask_blocking.cpp
     tests/test_countdown_latch.cpp
     tests/test_cooperate.cpp
     tests/test_dispatch.cpp

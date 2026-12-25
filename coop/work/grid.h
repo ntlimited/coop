@@ -68,11 +68,25 @@ class Grid
     void Join(Cooperator* co);
 
     int Size() const noexcept { return m_n; }
+    int JoinedCount() const noexcept { return m_joined.load(std::memory_order_acquire); }
+
+    struct ExternalInjectSlot : SubmissionEntry
+    {
+        Grid*          m_grid = nullptr;
+        Participation* m_part = nullptr;
+        Erg*           m_erg  = nullptr;
+    };
 
     // Owner of shard's cooperator only (the local stealer, or in-cooperator code that ran there).
     // Returns false if the shard is full (the caller decides how to absorb the overflow).
     //
     bool ShedErg(int shard, Erg* e) { return m_shards.Shed(shard, e); }
+
+    // Inject a caller-owned Erg from a non-participating cooperator onto a live joined shard using
+    // a caller-hosted inline SubmissionEntry (zero heap allocation). Returns false without touching
+    // *slot if no joined participant cooperator is live to accept admission.
+    //
+    bool InjectExternalErg(Erg* e, ExternalInjectSlot* slot) noexcept;
 
     // Wake up to one parked peer stealer when localShard has surplus queued work (>= 2 items) that
     // an idle peer can steal immediately instead of waiting out its adaptive recheck timer.
@@ -145,6 +159,7 @@ class Grid
     std::unique_ptr<Participation[]> m_parts;
     std::atomic<int>                 m_joined{0};
     std::atomic<int>                 m_ready{0};
+    std::atomic<uint32_t>            m_externalCursor{0};
     int                              m_n = 0;
     time::Interval                   m_recheckMin    = std::chrono::microseconds(10);
     time::Interval                   m_recheckMax    = std::chrono::microseconds(200);
@@ -280,3 +295,4 @@ inline void ShedContext(Fn&& fn)
 } // end namespace coop
 
 #include "parallel.h"
+#include "ask.h"

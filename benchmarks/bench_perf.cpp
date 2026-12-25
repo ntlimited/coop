@@ -8,6 +8,7 @@
 #include "coop/self.h"
 #include "coop/thread.h"
 #include "coop/perf/counters.h"
+#include "coop/perf/flight_recorder.h"
 #include "coop/perf/patch.h"
 
 // ---------------------------------------------------------------------------
@@ -170,3 +171,91 @@ static void BM_Perf_YieldScaled(benchmark::State& state)
     });
 }
 BENCHMARK(BM_Perf_YieldScaled)->Arg(4)->Arg(16)->Arg(64);
+
+// ---------------------------------------------------------------------------
+// BM_FlightRecorder_Disabled_Probe — disarmed COOP_FLIGHT_RECORD cost (~0 cycles)
+// ---------------------------------------------------------------------------
+
+static void BM_FlightRecorder_Disabled_Probe(benchmark::State& state)
+{
+    coop::perf::FlightRecorder::DisableAutoTrigger();
+    coop::perf::FlightRecorder::Disarm();
+
+    RunBenchmark(state, [](coop::Context*, benchmark::State& state)
+    {
+        uint64_t seq = 0;
+        for (auto _ : state)
+        {
+            COOP_FLIGHT_RECORD(coop::perf::FlightEventKind::UserMarker, seq, 1u);
+            benchmark::DoNotOptimize(++seq);
+        }
+    });
+}
+BENCHMARK(BM_FlightRecorder_Disabled_Probe);
+
+// ---------------------------------------------------------------------------
+// BM_FlightRecorder_Armed_Record — atomic-RMW-free seqlock ring write (~2-3 ns)
+// ---------------------------------------------------------------------------
+
+static void BM_FlightRecorder_Armed_Record(benchmark::State& state)
+{
+    coop::perf::FlightRecorder::DisableAutoTrigger();
+    coop::perf::FlightRecorder::Reset();
+    coop::perf::FlightRecorder::Arm();
+
+    RunBenchmark(state, [](coop::Context* ctx, benchmark::State& state)
+    {
+        auto* co = ctx->GetCooperator();
+        coop::perf::FlightRing* ring = co->GetFlightRing();
+        coop::perf::FlightRing fallbackRing;
+        if (!ring)
+        {
+            ring = &fallbackRing;
+        }
+        ring->EnsureAllocated();
+
+        coop::perf::FlightEvent ev{};
+        ev.tsc = coop::perf::FlightTicks();
+        ev.contextId = reinterpret_cast<uintptr_t>(ctx);
+        ev.arg1 = 1u;
+        ev.cooperatorId = co->FlightSlotId();
+        ev.kind = coop::perf::FlightEventKind::UserMarker;
+        ev.flags = 0;
+
+        uint64_t seq = 0;
+        for (auto _ : state)
+        {
+            ev.arg0 = ++seq;
+            ring->Record(ev);
+            benchmark::ClobberMemory();
+        }
+    });
+
+    coop::perf::FlightRecorder::Disarm();
+    coop::perf::FlightRecorder::Reset();
+}
+BENCHMARK(BM_FlightRecorder_Armed_Record);
+
+// ---------------------------------------------------------------------------
+// BM_FlightRecorder_Armed_Probe — full armed probe + HwTicks + ring write
+// ---------------------------------------------------------------------------
+
+static void BM_FlightRecorder_Armed_Probe(benchmark::State& state)
+{
+    coop::perf::FlightRecorder::DisableAutoTrigger();
+    coop::perf::FlightRecorder::Reset();
+    coop::perf::FlightRecorder::Arm();
+
+    RunBenchmark(state, [](coop::Context*, benchmark::State& state)
+    {
+        uint64_t seq = 0;
+        for (auto _ : state)
+        {
+            COOP_FLIGHT_RECORD(coop::perf::FlightEventKind::UserMarker, ++seq, 1u);
+        }
+    });
+
+    coop::perf::FlightRecorder::Disarm();
+    coop::perf::FlightRecorder::Reset();
+}
+BENCHMARK(BM_FlightRecorder_Armed_Probe);

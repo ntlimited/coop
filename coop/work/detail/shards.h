@@ -312,7 +312,8 @@ class Shards
     // Batch-steal variant of StealPeers: claims up to a fair-share batch from the first non-empty
     // victim in the tier with a single m_top CAS.
     //
-    size_t StealPeersBatch(const int* peers, int count, int start, T* out, size_t maxBatch)
+    size_t StealPeersBatch(
+        const int* peers, int count, int start, T* out, size_t maxBatch, int* victimOut = nullptr)
     {
         if (count <= 0 || maxBatch == 0)
         {
@@ -338,6 +339,10 @@ class Shards
                 const size_t cap = std::clamp<size_t>(approx / workers, 1, maxBatch);
                 if (const size_t n = m_shards[v].StealBatch(out, cap, /*takeHalf=*/true))
                 {
+                    if (victimOut)
+                    {
+                        *victimOut = v;
+                    }
                     return n;
                 }
                 if (m_shards[v].MayHaveWork())

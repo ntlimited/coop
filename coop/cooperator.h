@@ -49,6 +49,7 @@ class CountdownLatch;
 class CooperateSubmission;
 
 namespace work { class Grid; struct Participation; }
+namespace perf { class FlightRing; }
 namespace detail
 {
     bool EnterThunk() noexcept;
@@ -494,6 +495,8 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     int NumaNode() const { return m_numaNode; }
 
     perf::Counters& GetPerfCounters() { return m_perf; }
+    uint16_t FlightSlotId() const noexcept { return m_flightSlot; }
+    perf::FlightRing* GetFlightRing() const noexcept { return m_flightRing; }
 
     epoch::Manager& GetEpochManager() { return m_epochMgr; }
 
@@ -717,8 +720,10 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     int64_t          m_timerDeadlineUs{0};
     struct __kernel_timespec m_timerTs{};
 
-    perf::Counters  m_perf;
-    char            m_name[COOPERATOR_NAME_MAX];
+    perf::Counters    m_perf;
+    perf::FlightRing* m_flightRing{nullptr};
+    uint16_t          m_flightSlot{UINT16_MAX};
+    char              m_name[COOPERATOR_NAME_MAX];
 
     // Cache-line partitioning of the Cooperator's hottest fields. m_sp and the runnable/blocked
     // scheduler lists sit together on the owner-hot cache-line group so context switches, blocks,

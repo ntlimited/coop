@@ -1,5 +1,6 @@
 #include "burst.h"
 #include "context.h"
+#include "perf/flight_recorder.h"
 #include "time/now.h"
 #include "thunk.h"
 #include "cooperator.h"
@@ -205,7 +206,18 @@ int64_t Context::RemainingUs() const
 static void FireKill(Context* ctx, KillCause cause, Signal& signal, Context* notifier,
                      const bool schedule)
 {
+    const bool firstKill = (ctx->WhyKilled() == KillCause::None);
     ctx->RecordKillCause(cause);
+    if (firstKill)
+    {
+        COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextKill,
+                               static_cast<uint64_t>(cause),
+                               static_cast<uint32_t>(schedule));
+        if (cause == KillCause::Deadline) [[unlikely]]
+        {
+            perf::FlightRecorder::OnDeadlineKill(ctx);
+        }
+    }
     ctx->FireKillHooks();
     signal.Notify(notifier, schedule);
 }

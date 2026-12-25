@@ -13,6 +13,11 @@ namespace perf
 // probe sites to NOPs so counter increments fall through. Only patches sites whose enabled
 // state actually changes, so toggling one family doesn't re-patch the others.
 //
+// Safety: text patching is permitted only when no other thread is executing cooperator code
+// (0 active cooperators, or 1 active cooperator and the caller is running on that cooperator
+// thread). Calls when sibling cooperator threads are active log a warning and leave text
+// unchanged.
+//
 void Enable(Family families = Family::All);
 
 // Disable performance probes for the given families. Restores original JMP instructions.

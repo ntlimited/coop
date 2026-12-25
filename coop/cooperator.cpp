@@ -32,6 +32,7 @@
 #include "io/descriptor.h"
 #include "io/read.h"
 #include "launchable.h"
+#include "perf/flight_recorder.h"
 #include "perf/patch.h"
 #include "perf/probe.h"
 #include "perf/sampler.h"
@@ -334,6 +335,10 @@ Cooperator::Cooperator(CooperatorConfiguration const& config)
     assert(registry.TotalSize() <= LOCAL_STORAGE_SIZE
            && "CooperatorVar registrations exceed LOCAL_STORAGE_SIZE");
     registry.ConstructAll(m_localStorage);
+
+#if COOP_PERF_MODE > 0
+    m_flightSlot = perf::FlightRecorder::AcquireSlot(&m_flightRing);
+#endif
 }
 
 Cooperator::~Cooperator()
@@ -377,6 +382,15 @@ Cooperator::~Cooperator()
     {
         s_registry.Remove(this);
     }
+
+#if COOP_PERF_MODE > 0
+    if (m_flightSlot != perf::FlightRecorder::kExternalCooperatorId)
+    {
+        perf::FlightRecorder::ReleaseSlot(m_flightSlot);
+        m_flightSlot = perf::FlightRecorder::kExternalCooperatorId;
+        m_flightRing = nullptr;
+    }
+#endif
 }
 
 void Cooperator::Shutdown()
@@ -782,6 +796,13 @@ void Cooperator::DrainSubmissions()
         m_eventfdNotified.store(false, std::memory_order_seq_cst);
         if (SubmissionEntry* fresh = ReverseSubmissions(PopAllSubmissions()))
         {
+            auto countSubmissions = [](SubmissionEntry const* p) noexcept -> uint64_t
+            {
+                uint64_t n = 0;
+                for (; p != nullptr; p = p->m_next) ++n;
+                return n;
+            };
+            COOP_FLIGHT_RECORD(perf::FlightEventKind::SubmissionDrain, countSubmissions(fresh), 0);
             if (m_drainingSubmissionsHead == nullptr)
             {
                 m_drainingSubmissionsHead = fresh;
@@ -954,6 +975,13 @@ void Cooperator::DrainRemainingSubmissions()
     m_eventfdNotified.store(false, std::memory_order_seq_cst);
     if (SubmissionEntry* fresh = ReverseSubmissions(PopAllSubmissions()))
     {
+        auto countSubmissions = [](SubmissionEntry const* p) noexcept -> uint64_t
+        {
+            uint64_t n = 0;
+            for (; p != nullptr; p = p->m_next) ++n;
+            return n;
+        };
+        COOP_FLIGHT_RECORD(perf::FlightEventKind::SubmissionDrain, countSubmissions(fresh), 0);
         if (m_drainingSubmissionsHead == nullptr)
         {
             m_drainingSubmissionsHead = fresh;
@@ -1531,6 +1559,9 @@ void Cooperator::YieldFrom(Context* ctx)
 {
     detail::AssertYieldAllowed(this, "Yield");
     assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+    COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextYield,
+                           reinterpret_cast<uintptr_t>(ctx),
+                           static_cast<uint32_t>(m_directYieldsRemaining));
 
     // Direct-yield fastpath: when another context is already runnable, switch straight into it
     // instead of trampolining back through the cooperator loop (which would cost a second switch
@@ -1602,6 +1633,10 @@ void Cooperator::YieldFrom(Context* ctx)
         next->m_state = SchedulerState::RUNNING;
         m_scheduled = next;
         StallEnter();
+        COOP_FLIGHT_RECORD_CTX_FLAGS(next, perf::FlightEventKind::ContextResume,
+                                     reinterpret_cast<uintptr_t>(ctx),
+                                     static_cast<uint32_t>(m_directYieldsRemaining),
+                                     perf::kFlightFlagDirectSwitch);
 
         COOP_ASAN_SWITCH_BEGIN(detail::StackOf(next));
         auto ret = ContextSwitch(&ctx->m_sp, next->m_sp,
@@ -1687,6 +1722,9 @@ void Cooperator::Resume(Context* ctx)
     m_directYieldsRemaining = m_config.directYieldBudget;
 
     COOP_PERF_INC(m_perf, perf::Counter::ContextResume);
+    COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextResume,
+                           reinterpret_cast<uintptr_t>(ctx),
+                           static_cast<uint32_t>(!m_yielded.IsEmpty()));
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
     auto ret = ContextSwitch(&m_sp, ctx->m_sp, static_cast<int>(SchedulerJumpResult::RESUMED));
     COOP_ASAN_SWITCH_END();
@@ -1703,12 +1741,18 @@ void Cooperator::Block(Context* ctx)
         ctx->m_state = SchedulerState::BLOCKED;
         m_yielded.Remove(ctx);
         m_blockedCount++;
+        COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextBlock,
+                               reinterpret_cast<uintptr_t>(m_scheduled),
+                               static_cast<uint32_t>(m_blockedCount));
 
         return;
     }
 
     detail::AssertYieldAllowed(this, "Block");
     assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+    COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextBlock,
+                           reinterpret_cast<uintptr_t>(ctx),
+                           static_cast<uint32_t>(m_blockedCount + 1));
 
     // The currently running context is placing itself into a blocked state. Direct-switch fastpath:
     // mark it blocked and switch straight into the next runnable, skipping the loop trampoline
@@ -1745,6 +1789,10 @@ void Cooperator::Block(Context* ctx)
         next->m_state = SchedulerState::RUNNING;
         m_scheduled = next;
         StallEnter();
+        COOP_FLIGHT_RECORD_CTX_FLAGS(next, perf::FlightEventKind::ContextResume,
+                                     reinterpret_cast<uintptr_t>(ctx),
+                                     static_cast<uint32_t>(m_directYieldsRemaining),
+                                     perf::kFlightFlagDirectSwitch);
 
         COOP_ASAN_SWITCH_BEGIN(detail::StackOf(next));
         auto ret = ContextSwitch(&ctx->m_sp, next->m_sp,
@@ -1779,6 +1827,9 @@ void Cooperator::Unblock(Context* ctx, const bool schedule)
 
     assert(m_blockedCount > 0);
     m_blockedCount--;
+    COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextUnblock,
+                           reinterpret_cast<uintptr_t>(m_scheduled),
+                           static_cast<uint32_t>(schedule));
 
     // Adversarial policy: a scheduled wake hands control straight from the waker to the waiter, so
     // no third context ever runs in the interval between the release and the waiter resuming. That
@@ -1821,6 +1872,10 @@ void Cooperator::Unblock(Context* ctx, const bool schedule)
     ctx->m_state = SchedulerState::RUNNING;
     m_scheduled = ctx;
     StallEnter();
+    COOP_FLIGHT_RECORD_CTX_FLAGS(ctx, perf::FlightEventKind::ContextResume,
+                                 reinterpret_cast<uintptr_t>(prev),
+                                 1u,
+                                 perf::kFlightFlagDirectSwitch);
 
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
     auto ret = ContextSwitch(&prev->m_sp, ctx->m_sp, static_cast<int>(SchedulerJumpResult::RESUMED));

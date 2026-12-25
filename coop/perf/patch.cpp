@@ -2,10 +2,15 @@
 
 #if COOP_PERF_MODE == 2
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <sys/mman.h>
+#include <unistd.h>
 #include <spdlog/spdlog.h>
+
+#include "coop/cooperator.h"
 
 namespace coop
 {
@@ -30,7 +35,7 @@ struct ProbeSite
 {
     uint8_t* addr;
     uint8_t  origBytes[5];  // enough for both JEB (2 bytes) and JMP (5 bytes)
-    uint8_t  origLen;       // instruction length (2 or 5)
+    uint8_t  origLen;       // instruction length (2, 4, or 5)
     uint32_t counterId;
 };
 
@@ -54,23 +59,88 @@ extern "C"
     extern char __stop_coop_perf_sites[] __attribute__((weak));
 }
 
+static std::mutex s_patchMutex;
 static ProbeSite* s_sites = nullptr;
 static size_t     s_siteCount = 0;
 static bool       s_initialized = false;
 static Family     s_enabledFamilies{};
 
-// Patch `len` bytes at `addr`. Makes the containing page(s) writable, writes, restores.
-// On aarch64, flushes the instruction cache after patching (icache is not coherent with dcache).
-//
-static void PatchBytes(uint8_t* addr, const uint8_t* bytes, size_t len)
+static uintptr_t PageMask() noexcept
 {
-    uintptr_t pageStart = reinterpret_cast<uintptr_t>(addr) & ~0xFFFUL;
-    uintptr_t pageEnd   = (reinterpret_cast<uintptr_t>(addr) + len + 0xFFF) & ~0xFFFUL;
-    size_t    pageLen    = pageEnd - pageStart;
+    static const uintptr_t s_mask = []() noexcept -> uintptr_t
+    {
+        const long ps = sysconf(_SC_PAGESIZE);
+        if (ps > 0 && (static_cast<uintptr_t>(ps) & (static_cast<uintptr_t>(ps) - 1)) == 0)
+        {
+            return static_cast<uintptr_t>(ps) - 1;
+        }
+        return 4096UL - 1;
+    }();
+    return s_mask;
+}
 
-    mprotect(reinterpret_cast<void*>(pageStart), pageLen, PROT_READ | PROT_WRITE | PROT_EXEC);
+// Verify no sibling thread is concurrently executing cooperator text pages. Unaligned multi-byte
+// x86-64 JMP<->NOP rewrites are unsafe as cross-modifying code (Intel SDM 9.1.3) without a
+// stop-the-world / INT3+IPI protocol, so live patching is permitted only pre-launch / post-join
+// (0 active cooperators) or synchronously from the sole active cooperator thread itself.
+//
+static bool CanPatchTextSafely()
+{
+    size_t activeCount = 0;
+    bool callerIsSoleActive = false;
+    Cooperator* self = Cooperator::thread_cooperator;
+
+    Cooperator::VisitRegistry([&](Cooperator* co) -> bool
+    {
+        ++activeCount;
+        if (activeCount == 1 && self != nullptr && co == self)
+        {
+            callerIsSoleActive = true;
+        }
+        else
+        {
+            callerIsSoleActive = false;
+        }
+        return activeCount <= 1;
+    });
+
+    if (activeCount == 0 || (activeCount == 1 && callerIsSoleActive))
+    {
+        return true;
+    }
+
+    SPDLOG_WARN("perf: refusing live text patching while {} cooperator(s) active "
+                "(caller_on_cooperator={})",
+                activeCount, self != nullptr);
+    return false;
+}
+
+// Patch `len` bytes at `addr`. Queries the kernel's actual page size (supporting 4K, 16K, and 64K
+// pages), checks mprotect return status so W^X policies fail closed rather than faulting in memcpy,
+// and flushes icache on AArch64.
+//
+static bool PatchBytes(uint8_t* addr, const uint8_t* bytes, size_t len) noexcept
+{
+    const uintptr_t mask      = PageMask();
+    const uintptr_t pageStart = reinterpret_cast<uintptr_t>(addr) & ~mask;
+    const uintptr_t pageEnd   = (reinterpret_cast<uintptr_t>(addr) + len + mask) & ~mask;
+    const size_t    pageLen   = pageEnd - pageStart;
+
+    if (mprotect(reinterpret_cast<void*>(pageStart), pageLen,
+                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+    {
+        SPDLOG_WARN("perf: mprotect(RWX) failed at {:p} (len={}, errno={}), aborting patch",
+                    static_cast<void*>(addr), pageLen, errno);
+        return false;
+    }
+
     memcpy(addr, bytes, len);
-    mprotect(reinterpret_cast<void*>(pageStart), pageLen, PROT_READ | PROT_EXEC);
+
+    if (mprotect(reinterpret_cast<void*>(pageStart), pageLen, PROT_READ | PROT_EXEC) != 0)
+    {
+        SPDLOG_WARN("perf: mprotect(RX) restore failed at {:p} (len={}, errno={})",
+                    static_cast<void*>(addr), pageLen, errno);
+    }
 
 #if defined(__aarch64__)
     // AArch64 has non-coherent icache — must explicitly flush after code patching.
@@ -78,9 +148,10 @@ static void PatchBytes(uint8_t* addr, const uint8_t* bytes, size_t len)
     __builtin___clear_cache(reinterpret_cast<char*>(addr),
                             reinterpret_cast<char*>(addr + len));
 #endif
+    return true;
 }
 
-static void InitSites()
+static void InitSitesLocked()
 {
     if (s_initialized) return;
     s_initialized = true;
@@ -161,110 +232,142 @@ static void InitSites()
     SPDLOG_INFO("perf: initialized {} probe sites", s_siteCount);
 }
 
+static bool ApplyFamiliesLocked(Family target)
+{
+    InitSitesLocked();
+    if (target == s_enabledFamilies)
+    {
+        return true;
+    }
+    if (!CanPatchTextSafely())
+    {
+        return false;
+    }
+
+    size_t patchedUntil = 0;
+    bool ok = true;
+    for (size_t i = 0; i < s_siteCount; i++)
+    {
+        auto& site = s_sites[i];
+        Counter c = static_cast<Counter>(site.counterId);
+        Family f = CounterFamily(c);
+        bool wasEnabled = HasFamily(s_enabledFamilies, f);
+        bool wantEnabled = HasFamily(target, f);
+
+        if (!wasEnabled && wantEnabled)
+        {
+#if defined(__x86_64__)
+            const uint8_t* nop = (site.origLen == 2) ? s_nop2 : s_nop5;
+#elif defined(__aarch64__)
+            const uint8_t* nop = s_nop4;
+#endif
+            if (!PatchBytes(site.addr, nop, site.origLen))
+            {
+                ok = false;
+                patchedUntil = i;
+                break;
+            }
+        }
+        else if (wasEnabled && !wantEnabled)
+        {
+            if (!PatchBytes(site.addr, site.origBytes, site.origLen))
+            {
+                ok = false;
+                patchedUntil = i;
+                break;
+            }
+        }
+    }
+
+    if (!ok)
+    {
+        // Best-effort rollback of sites mutated before the failing mprotect so enabled state
+        // stays consistent.
+        //
+        for (size_t i = 0; i < patchedUntil; i++)
+        {
+            auto& site = s_sites[i];
+            Counter c = static_cast<Counter>(site.counterId);
+            Family f = CounterFamily(c);
+            bool wasEnabled = HasFamily(s_enabledFamilies, f);
+            bool wantEnabled = HasFamily(target, f);
+            if (!wasEnabled && wantEnabled)
+            {
+                (void)PatchBytes(site.addr, site.origBytes, site.origLen);
+            }
+            else if (wasEnabled && !wantEnabled)
+            {
+#if defined(__x86_64__)
+                const uint8_t* nop = (site.origLen == 2) ? s_nop2 : s_nop5;
+#elif defined(__aarch64__)
+                const uint8_t* nop = s_nop4;
+#endif
+                (void)PatchBytes(site.addr, nop, site.origLen);
+            }
+        }
+        return false;
+    }
+
+    s_enabledFamilies = target;
+    return true;
+}
+
 } // end anonymous namespace
 
 void Enable(Family families)
 {
-    InitSites();
+    std::lock_guard<std::mutex> lock(s_patchMutex);
     Family target = s_enabledFamilies | families;
-
-    for (size_t i = 0; i < s_siteCount; i++)
+    if (ApplyFamiliesLocked(target))
     {
-        auto& site = s_sites[i];
-        Counter c = static_cast<Counter>(site.counterId);
-        Family f = CounterFamily(c);
-        bool wasEnabled = HasFamily(s_enabledFamilies, f);
-        bool wantEnabled = HasFamily(target, f);
-
-        if (!wasEnabled && wantEnabled)
-        {
-#if defined(__x86_64__)
-            const uint8_t* nop = (site.origLen == 2) ? s_nop2 : s_nop5;
-#elif defined(__aarch64__)
-            const uint8_t* nop = s_nop4;
-#endif
-            PatchBytes(site.addr, nop, site.origLen);
-        }
+        SPDLOG_INFO("perf: enabled families 0x{:x} (now 0x{:x})",
+                    static_cast<uint64_t>(families), static_cast<uint64_t>(s_enabledFamilies));
     }
-
-    s_enabledFamilies = target;
-    SPDLOG_INFO("perf: enabled families 0x{:x} (now 0x{:x})",
-                static_cast<uint64_t>(families), static_cast<uint64_t>(s_enabledFamilies));
 }
 
 void Disable(Family families)
 {
+    std::lock_guard<std::mutex> lock(s_patchMutex);
     Family target = s_enabledFamilies & ~families;
-
-    for (size_t i = 0; i < s_siteCount; i++)
+    if (ApplyFamiliesLocked(target))
     {
-        auto& site = s_sites[i];
-        Counter c = static_cast<Counter>(site.counterId);
-        Family f = CounterFamily(c);
-        bool wasEnabled = HasFamily(s_enabledFamilies, f);
-        bool wantEnabled = HasFamily(target, f);
-
-        if (wasEnabled && !wantEnabled)
-        {
-            PatchBytes(site.addr, site.origBytes, site.origLen);
-        }
+        SPDLOG_INFO("perf: disabled families 0x{:x} (now 0x{:x})",
+                    static_cast<uint64_t>(families), static_cast<uint64_t>(s_enabledFamilies));
     }
-
-    s_enabledFamilies = target;
-    SPDLOG_INFO("perf: disabled families 0x{:x} (now 0x{:x})",
-                static_cast<uint64_t>(families), static_cast<uint64_t>(s_enabledFamilies));
 }
 
 void SetFamilies(Family families)
 {
-    InitSites();
-
-    for (size_t i = 0; i < s_siteCount; i++)
+    std::lock_guard<std::mutex> lock(s_patchMutex);
+    if (ApplyFamiliesLocked(families))
     {
-        auto& site = s_sites[i];
-        Counter c = static_cast<Counter>(site.counterId);
-        Family f = CounterFamily(c);
-        bool wasEnabled = HasFamily(s_enabledFamilies, f);
-        bool wantEnabled = HasFamily(families, f);
-
-        if (!wasEnabled && wantEnabled)
-        {
-#if defined(__x86_64__)
-            const uint8_t* nop = (site.origLen == 2) ? s_nop2 : s_nop5;
-#elif defined(__aarch64__)
-            const uint8_t* nop = s_nop4;
-#endif
-            PatchBytes(site.addr, nop, site.origLen);
-        }
-        else if (wasEnabled && !wantEnabled)
-        {
-            PatchBytes(site.addr, site.origBytes, site.origLen);
-        }
+        SPDLOG_INFO("perf: set families to 0x{:x}", static_cast<uint64_t>(s_enabledFamilies));
     }
-
-    s_enabledFamilies = families;
-    SPDLOG_INFO("perf: set families to 0x{:x}", static_cast<uint64_t>(families));
 }
 
 void Toggle()
 {
-    if (s_enabledFamilies != Family{}) Disable();
-    else Enable();
+    std::lock_guard<std::mutex> lock(s_patchMutex);
+    Family target = (s_enabledFamilies != Family{}) ? Family{} : Family::All;
+    (void)ApplyFamiliesLocked(target);
 }
 
 Family EnabledFamilies()
 {
+    std::lock_guard<std::mutex> lock(s_patchMutex);
     return s_enabledFamilies;
 }
 
 bool IsEnabled()
 {
+    std::lock_guard<std::mutex> lock(s_patchMutex);
     return s_enabledFamilies != Family{};
 }
 
 size_t ProbeCount()
 {
-    InitSites();
+    std::lock_guard<std::mutex> lock(s_patchMutex);
+    InitSitesLocked();
     return s_siteCount;
 }
 

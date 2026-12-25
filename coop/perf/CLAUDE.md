@@ -28,6 +28,9 @@ Linux kernel `static_key` pattern. Supports per-family selective enable/disable.
 - `patch.h` — `Enable(Family)`/`Disable(Family)`/`SetFamilies()`/`EnabledFamilies()`/
   `Toggle()`/`IsEnabled()`/`ProbeCount()` API; stubs for non-dynamic modes
 - `patch.cpp` — Mode 2 patching engine (ELF section scanning, family-aware patching)
+- `flight_recorder.h` / `flight_recorder.cpp` — Self-triggering tail-latency flight recorder
+  (`COOP_FLIGHT_RECORD`, per-cooperator atomic-RMW-free seqlock `FlightRing`, `KillCause::Deadline`
+  & `StallDetector` anomaly triggers)
 
 ## Counter Families
 
@@ -88,10 +91,39 @@ which families are active. `Enable(families)` OR's into the mask and patches new
 sites. `Disable(families)` AND-NOT's the mask and restores newly-disabled sites. Only sites
 whose enabled state actually changes are patched — toggling one family doesn't re-patch others.
 
-**Thread safety**: patching is safe under cooperative scheduling — between context switches
-only the cooperator thread executes, so no probe site is being executed concurrently during
-patching. On x86-64, the 2-byte NOP/JMP write is atomic (naturally aligned), and the icache
-is coherent with the dcache (syncs on next taken branch).
+**Thread & page safety**: `patch.cpp` computes page boundaries dynamically from
+`sysconf(_SC_PAGESIZE)` (supporting 4 KiB, 16 KiB, and 64 KiB kernels) and checks `mprotect()`
+return codes so W^X hosts fail closed with a warning instead of faulting inside `memcpy`.
+Because `asm goto` `JMP` sites are unaligned multi-byte instructions (2 or 5 bytes on x86-64)
+that can straddle cache lines or fetch windows, rewriting them while sibling threads execute the
+same text pages violates x86-64 cross-modifying code rules (Intel SDM §9.1.3) without a
+stop-the-world / `INT3`+IPI protocol. `Enable()`/`Disable()`/`SetFamilies()`/`Toggle()` therefore
+verify via `Cooperator::VisitRegistry` that either **0 cooperators are active** (pre-launch /
+post-join, e.g. `COOP_PERF=1` startup or benchmark setup) or **1 cooperator is active and the
+caller is executing on that cooperator's own thread**. Requests made while sibling cooperator
+threads are active log a warning and refuse live text modification.
+
+## Tail-Latency Flight Recorder (`flight_recorder.h`, `flight_recorder.cpp`)
+
+Compact 32-byte event ring (`FlightEvent`) capturing causal runtime transitions (`ContextResume`,
+`ContextYield`, `ContextBlock`, `ContextUnblock`, `ContextKill`, `UringSubmit`, `UringCqe`,
+`SubmissionDrain`, `GridSteal`, `StallDetected`, `UserMarker`) with hardware timestamps (`rdtsc` /
+`cntvct_el0`).
+
+- **Multi-cooperator-safe probe gate**: Under `COOP_PERF_MODE > 0`, `COOP_FLIGHT_RECORD` gates on a
+  cache-line-isolated relaxed atomic load (`detail::g_flightArmed`, predicted not-taken when
+  disarmed). Unlike `patch.cpp` text rewriting, arming and self-disarming the flight recorder is
+  100% safe live across any number of concurrently running cooperators and on strict W^X hosts.
+  Under `COOP_PERF_MODE == 0`, probes compile to zero bytes.
+- **Per-cooperator atomic-RMW-free seqlock ring (`FlightRing`)**: 1024 entries (32 KiB) lazily
+  allocated per cooperator slot. The owning cooperator thread is the sole writer of `m_writeSeq`
+  (relaxed load, odd sequence store + release fence, 32-byte word store, release even store — zero
+  atomic RMWs, ~2–3 ns/write). Cross-thread `FlightRecorder::Snapshot()` reads a tear-free tail
+  across all cooperators and sorts records into causal `tsc` order without locking cooperators.
+- **Autonomous anomaly triggers (`EnableAutoTrigger`)**: Integrates with `KillCause::Deadline` and
+  `StallDetector` in two modes: `BurstOnAnomaly` (steady-state disarmed; live-arms on anomaly for
+  `captureWindowUs` / `postTriggerEvents`, snapshots, and self-disarms) and `RollingRingFreeze`
+  (continuously armed; freezes pre-anomaly causal history immediately on trigger).
 
 ## Status API
 

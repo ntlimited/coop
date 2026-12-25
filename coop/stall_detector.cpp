@@ -15,6 +15,7 @@
 #include "cooperator.h"
 #include "detail/stack_walk.h"
 #include "detail/stall_capture.h"
+#include "perf/flight_recorder.h"
 #include "time/now.h"
 
 namespace coop
@@ -238,6 +239,7 @@ void StallDetector::Watch()
         }
 
         m_stallCount.fetch_add(1, std::memory_order_relaxed);
+        perf::FlightRecorder::OnStallDetected(m_co, rep.context, rep.stalledForUs, rep.depth);
         if (m_hook) m_hook(rep);
     }
 }

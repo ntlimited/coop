@@ -10,6 +10,7 @@
 #include "coop/coordinate_with.h"
 #include "coop/coordinator.h"
 #include "coop/detail/exception.h"
+#include "coop/perf/flight_recorder.h"
 #include "coop/prng.h"
 #include "coop/time/sleep.h"
 #include "coop/topology.h"
@@ -670,9 +671,13 @@ void Grid::StealerLoop(Context* ctx, int shard)
         {
             const auto& span = stealTiers.tiers[t];
             const int start = static_cast<int>(rng.Below(static_cast<uint64_t>(span.count)));
+            int victim = -1;
             if (const size_t n = m_shards.StealPeersBatch(
-                    peers + span.offset, span.count, start, batch, kStealBatchMax))
+                    peers + span.offset, span.count, start, batch, kStealBatchMax, &victim))
             {
+                COOP_FLIGHT_RECORD(perf::FlightEventKind::GridSteal,
+                                   static_cast<uint64_t>(victim >= 0 ? victim : 0),
+                                   static_cast<uint32_t>(n));
                 batchIdx = 1;
                 batchCount = n;
                 return batch[0];

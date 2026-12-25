@@ -15,6 +15,7 @@
 
 #include "coop/context.h"
 #include "coop/cooperator.h"
+#include "coop/perf/flight_recorder.h"
 #include "coop/perf/probe.h"
 
 // Compat defines for kernels/liburing that don't expose these yet. These are stable kernel ABI.
@@ -470,6 +471,12 @@ int Uring::Submit()
     {
         m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
         UringLedgerResetSubmitWindow(this);
+        if (submitted > 0)
+        {
+            COOP_FLIGHT_RECORD(perf::FlightEventKind::UringSubmit,
+                               static_cast<uint64_t>(submitted),
+                               static_cast<uint32_t>(m_pendingOps));
+        }
         return submitted;
     }
 
@@ -514,6 +521,12 @@ void Uring::FlushFullSq()
     {
         m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
         UringLedgerResetSubmitWindow(this);
+        if (submitted > 0)
+        {
+            COOP_FLIGHT_RECORD(perf::FlightEventKind::UringSubmit,
+                               static_cast<uint64_t>(submitted),
+                               static_cast<uint32_t>(m_pendingOps));
+        }
     }
     else
     {
@@ -791,6 +804,12 @@ int Uring::Poll()
         {
             m_pendingSqes = (submitted >= m_pendingSqes) ? 0 : (m_pendingSqes - submitted);
             UringLedgerResetSubmitWindow(this);
+            if (submitted > 0)
+            {
+                COOP_FLIGHT_RECORD(perf::FlightEventKind::UringSubmit,
+                                   static_cast<uint64_t>(submitted),
+                                   static_cast<uint32_t>(m_pendingOps));
+            }
         }
         else
         {
@@ -834,6 +853,9 @@ int Uring::Poll()
     if (dispatched > 0)
     {
         io_uring_cq_advance(&m_ring, dispatched);
+        COOP_FLIGHT_RECORD(perf::FlightEventKind::UringCqe,
+                           static_cast<uint64_t>(dispatched),
+                           static_cast<uint32_t>(m_pendingOps));
     }
 
     return dispatched;
@@ -865,6 +887,9 @@ int Uring::ReapReadySlow()
     if (dispatched > 0)
     {
         io_uring_cq_advance(&m_ring, dispatched);
+        COOP_FLIGHT_RECORD(perf::FlightEventKind::UringCqe,
+                           static_cast<uint64_t>(dispatched),
+                           static_cast<uint32_t>(m_pendingOps));
     }
 
     return dispatched;
@@ -918,6 +943,12 @@ int Uring::WaitAndPoll()
     {
         m_pendingSqes = (ret >= m_pendingSqes) ? 0 : (m_pendingSqes - ret);
         UringLedgerResetSubmitWindow(this);
+        if (ret > 0)
+        {
+            COOP_FLIGHT_RECORD(perf::FlightEventKind::UringSubmit,
+                               static_cast<uint64_t>(ret),
+                               static_cast<uint32_t>(m_pendingOps));
+        }
     }
     else
     {

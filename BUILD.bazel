@@ -128,6 +128,7 @@ cc_library(
         "tests/test_continuation.cpp",
         "tests/test_registered.cpp",
         "tests/test_semaphore.cpp",
+        "tests/test_coalescer.cpp",
         "tests/test_deadline.cpp",
         "tests/test_group.cpp",
         "tests/test_virtual_time.cpp",
@@ -341,6 +342,7 @@ cc_binary(
         "benchmarks/bench_embedded_list.cpp",
         "benchmarks/bench_channel.cpp",
         "benchmarks/bench_coordinator.cpp",
+        "benchmarks/bench_coalescer.cpp",
         "benchmarks/bench_continuation.cpp",
         "benchmarks/bench_fanout.cpp",
         "benchmarks/bench_fanout_pool.cpp",
@@ -471,4 +473,12 @@ cc_binary(
     srcs = ["benchmarks/bench_wake.cpp"],
     copts = COOP_COPTS,
     deps = [":coop"],
+)
+
+cc_binary(
+    name = "bench_coalescer",
+    srcs = ["benchmarks/bench_coalescer.cpp"],
+    copts = COOP_COPTS,
+    linkopts = ["-rdynamic"],
+    deps = [":coop", "@google_benchmark//:benchmark_main"],
 )

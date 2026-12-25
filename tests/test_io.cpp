@@ -45,6 +45,7 @@
 #include "coop/io/uring.h"
 
 #include "coop/time/interval.h"
+#include "coop/time/sleep.h"
 
 #include "test_helpers.h"
 
@@ -2217,4 +2218,134 @@ TEST(IoTest, WaitKillCancelsFastpathAndBlockingOpsWithIdleParkedHandles)
             EXPECT_EQ(ring->PendingOps(), baselinePending);
         }
     });
+}
+
+// Verify that when 2+ compute-spinning contexts keep m_yielded continuously non-empty across
+// 16-iteration scheduler batches (directYield = false), the batch-boundary NeedsPoll() and
+// ServiceExpiredTimers() gates still promptly flush deferred SQEs, service both KernelPerTimer and
+// UserspaceQueue sleeps, and harvest externally triggered pipe/socket CQEs within < 50ms.
+//
+TEST(IoTest, SustainedSpinnersDoNotStarveDeferredSqesTimersOrIncomingCqes)
+{
+    for (auto timerMode : {coop::TimerMode::KernelPerTimer, coop::TimerMode::UserspaceQueue})
+    {
+        coop::CooperatorConfiguration config;
+        config.directYield = false;
+        config.timerMode = timerMode;
+
+        coop::Cooperator cooperator(config);
+        coop::Thread thread(&cooperator);
+
+        cooperator.Submit([&](coop::Context* ctx)
+        {
+            bool stopSpinners = false;
+            std::atomic<uint64_t> spinnerTurns{0};
+
+            auto spawnSpinner = [&]()
+            {
+                ASSERT_TRUE(ctx->GetCooperator()->Spawn([&](coop::Context* spinner)
+                {
+                    while (!stopSpinners && !spinner->IsKilled())
+                    {
+                        spinnerTurns.fetch_add(1, std::memory_order_relaxed);
+                        spinner->Yield(true);
+                    }
+                }));
+            };
+
+            spawnSpinner();
+            spawnSpinner();
+
+            // Let both spinners establish sustained non-empty m_yielded batches.
+            //
+            for (int i = 0; i < 32; ++i)
+            {
+                ctx->Yield(true);
+            }
+            ASSERT_GE(spinnerTurns.load(std::memory_order_relaxed), 64u);
+
+            // (a1) Deferred SQE: MarkFastPathArmed() causes Handle::Wait() to skip its eager
+            // inline Poll(), leaving m_pendingSqes > 0 until the batch-boundary NeedsPoll() flushes
+            // it under sustained spinner traffic.
+            //
+            {
+                SocketPair sp;
+                char const sent = 'd';
+                ASSERT_EQ(::send(sp.fds[1], &sent, 1, MSG_NOSIGNAL), 1);
+
+                coop::io::Descriptor reader(coop::io::borrowed, sp.fds[0]);
+                coop::Coordinator coord;
+                coop::io::Handle handle(ctx, reader, &coord);
+                char received = '\0';
+
+                auto t0 = std::chrono::steady_clock::now();
+                ASSERT_TRUE(coop::io::Recv(handle, &received, 1));
+                handle.MarkFastPathArmed();
+                EXPECT_GT(coop::GetUring()->PendingOps(), 0);
+                EXPECT_TRUE(coop::GetUring()->HasPendingSubmissions());
+
+                int rc = handle.Wait();
+                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+
+                EXPECT_EQ(rc, 1);
+                EXPECT_EQ(received, sent);
+                EXPECT_LT(elapsedMs, 50);
+            }
+
+            // (a2) Sleep under both KernelPerTimer and UserspaceQueue completes promptly.
+            //
+            {
+                auto t0 = std::chrono::steady_clock::now();
+                auto sleepRes = coop::time::Sleep(ctx, std::chrono::milliseconds(1));
+                auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+
+                EXPECT_EQ(sleepRes, coop::time::SleepResult::Ok);
+                EXPECT_LT(elapsedMs, 50);
+            }
+
+            // (b) Incoming socket CQE on an already-submitted SQE (m_pendingSqes == 0 while
+            // spinners saturate the scheduler loop) wakes promptly when an external writer delivers
+            // data.
+            //
+            {
+                SocketPair sp;
+                coop::io::Descriptor reader(coop::io::borrowed, sp.fds[0]);
+                char received = '\0';
+
+                uint64_t const baselineTurns = spinnerTurns.load(std::memory_order_relaxed);
+                std::atomic<int64_t> sendNs{0};
+
+                std::jthread writer([&]()
+                {
+                    while (spinnerTurns.load(std::memory_order_relaxed) < baselineTurns + 128)
+                    {
+                        std::this_thread::yield();
+                    }
+                    char const byte = 'w';
+                    sendNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count(),
+                        std::memory_order_release);
+                    ssize_t n = ::send(sp.fds[1], &byte, 1, MSG_NOSIGNAL);
+                    assert(n == 1);
+                    (void)n;
+                });
+
+                int rc = coop::io::Recv(reader, &received, 1);
+                auto doneNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                int64_t const startedNs = sendNs.load(std::memory_order_acquire);
+                ASSERT_GT(startedNs, 0);
+
+                EXPECT_EQ(rc, 1);
+                EXPECT_EQ(received, 'w');
+                EXPECT_LT((doneNs - startedNs) / 1000000, 50);
+            }
+
+            stopSpinners = true;
+            ctx->JoinChildren();
+            ctx->GetCooperator()->Shutdown();
+        });
+    }
 }

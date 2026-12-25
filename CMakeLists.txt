@@ -283,6 +283,7 @@ add_executable(coop_tests
     tests/test_continuation.cpp
     tests/test_registered.cpp
     tests/test_semaphore.cpp
+    tests/test_coalescer.cpp
     tests/test_deadline.cpp
     tests/test_group.cpp
     tests/test_virtual_time.cpp
@@ -458,6 +459,7 @@ add_executable(coop_benchmarks
     benchmarks/bench_embedded_list.cpp
     benchmarks/bench_channel.cpp
     benchmarks/bench_coordinator.cpp
+    benchmarks/bench_coalescer.cpp
     benchmarks/bench_continuation.cpp
     benchmarks/bench_fanout.cpp
     benchmarks/bench_fanout_pool.cpp
@@ -511,5 +513,8 @@ add_dependencies(diag_ktls test-certs)
 
 add_executable(bench_wake benchmarks/bench_wake.cpp)
 target_link_libraries(bench_wake PRIVATE coop)
+
+add_executable(bench_coalescer benchmarks/bench_coalescer.cpp)
+target_link_libraries(bench_coalescer PRIVATE coop benchmark::benchmark_main)
 
 endif() # COOP_STANDALONE

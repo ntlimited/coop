@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <liburing.h>
@@ -14,6 +15,17 @@
 
 #include "coop/coordinator.h"
 #include "coop/detail/embedded_list.h"
+#include "coop/perf/probe.h"
+
+#ifndef IORING_SETUP_DEFER_TASKRUN
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
+#ifndef IORING_SQ_TASKRUN
+#define IORING_SQ_TASKRUN (1U << 0)
+#endif
+#ifndef IORING_SQ_CQ_OVERFLOW
+#define IORING_SQ_CQ_OVERFLOW (1U << 1)
+#endif
 
 namespace coop
 {
@@ -76,6 +88,20 @@ struct Uring
     //
     bool HasPendingSubmissions() const { return m_pendingSqes > 0; }
 
+    // True when Poll() has work to do — deferred SQEs awaiting io_uring_submit, CQEs already
+    // materialized in the completion ring, kernel task_work or CQ overflow requiring an enter, or
+    // in-flight operations under DEFER_TASKRUN where completions only materialize on an explicit
+    // io_uring_get_events(). Pure userspace reads of ring state; zero syscalls when idle.
+    //
+    bool NeedsPoll() const
+    {
+        return m_pendingSqes > 0 ||
+               io_uring_cq_ready(&m_ring) > 0 ||
+               (IO_URING_READ_ONCE(*m_ring.sq.kflags) &
+                (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) ||
+               ((m_ring.flags & IORING_SETUP_DEFER_TASKRUN) && m_pendingOps > 0);
+    }
+
     void Init();
     void Teardown();
 
@@ -90,15 +116,29 @@ struct Uring
     int Poll();
 
     // Process already-materialized CQEs without entering the kernel — no io_uring_submit and
-    // no get_events. The scheduler calls this between resumes within a batch so that SQEs armed
-    // by successive resumes accumulate into a single submit at the batch boundary, rather than
-    // one io_uring_enter per resume.
+    // no get_events. The scheduler calls ReapIfReady between resumes within a batch so that SQEs
+    // armed by successive resumes accumulate into a single submit at the batch boundary, rather
+    // than one io_uring_enter per resume, while skipping the cross-TU call altogether when the CQ
+    // ring is empty.
     //
     // Under COOP_TASKRUN completions only surface on an io_uring_enter, so mid-batch this only
     // dispatches what a prior submit already delivered; the batch-boundary Poll() is what flushes
     // the accumulated SQEs and harvests their task_work. Returns the number of CQEs dispatched.
     //
     int ReapOnly();
+
+    int ReapIfReady(perf::Counters& perf)
+    {
+        assert(m_initialized && "ReapIfReady called on uninitialized or torn-down ring");
+        COOP_PERF_INC(perf, perf::Counter::PollCycle);
+        if (io_uring_cq_ready(&m_ring) == 0) [[likely]]
+        {
+            return 0;
+        }
+        return ReapReadySlow();
+    }
+
+    int ReapReadySlow();
 
     // Block until at least one CQE is available. Submits pending SQEs first. Used by the
     // cooperator when all contexts are blocked on IO, and by Handle::WaitWithoutYield from a

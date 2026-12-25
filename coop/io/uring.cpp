@@ -804,21 +804,21 @@ int Uring::Poll()
         dispatched++;
     }
 
-    io_uring_cq_advance(&m_ring, dispatched);
+    if (dispatched > 0)
+    {
+        io_uring_cq_advance(&m_ring, dispatched);
+    }
 
     return dispatched;
 }
 
-int Uring::ReapOnly()
+int Uring::ReapReadySlow()
 {
-    assert(m_initialized && "ReapOnly called on uninitialized or torn-down ring");
-    COOP_PERF_INC(Cooperator::thread_cooperator->GetPerfCounters(), perf::Counter::PollCycle);
-
     // Dispatch the completions a prior submit already materialized, without entering the kernel.
     // As in Poll(), the callbacks only read cqe->res and never advance the CQ head themselves, so
     // the whole ready batch is reaped with io_uring_for_each_cqe and the head is moved once with a
     // single io_uring_cq_advance(dispatched). Peeking without that advance would re-dispatch the
-    // same CQE forever.
+    // same CQE forever; guarding on dispatched > 0 avoids a release store to *cq.khead when empty.
     //
     int dispatched = 0;
     struct io_uring_cqe* cqe;
@@ -835,9 +835,23 @@ int Uring::ReapOnly()
         dispatched++;
     }
 
-    io_uring_cq_advance(&m_ring, dispatched);
+    if (dispatched > 0)
+    {
+        io_uring_cq_advance(&m_ring, dispatched);
+    }
 
     return dispatched;
+}
+
+int Uring::ReapOnly()
+{
+    assert(m_initialized && "ReapOnly called on uninitialized or torn-down ring");
+    COOP_PERF_INC(Cooperator::thread_cooperator->GetPerfCounters(), perf::Counter::PollCycle);
+    if (io_uring_cq_ready(&m_ring) == 0)
+    {
+        return 0;
+    }
+    return ReapReadySlow();
 }
 
 int Uring::WaitAndPoll()

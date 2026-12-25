@@ -1152,7 +1152,7 @@ void Cooperator::Launch()
             // into is submitted a scheduler traversal later), so it is intentionally left as a
             // per-op submit in Wait().
             //
-            m_uring.ReapOnly();
+            m_uring.ReapIfReady(m_perf);
 
             if (m_hasSubmissions.load(std::memory_order_acquire))
             {
@@ -1177,19 +1177,25 @@ void Cooperator::Launch()
             }
         }
 
-        // Batch boundary: flush the SQEs accumulated across the resumes above and harvest any
-        // completions in one io_uring_enter. This bounds unsubmitted SQEs to a single batch —
-        // when the runnable list stays non-empty across batches the outer loop skips its own
-        // Poll(), so without this flush armed IO (including Handle-destructor cancels feeding a
-        // Flash barrier) could sit unsubmitted indefinitely.
+        // Batch boundary: when runnable contexts remain (!m_yielded.IsEmpty()), the next outer
+        // iteration bypasses the idle branch above. Flush accumulated deferred SQEs, harvest
+        // pending completions (including COOP_TASKRUN / DEFER_TASKRUN task_work), and service due
+        // timers only when work is actually present, keeping pure compute/coordinator batches free
+        // of cross-TU Poll calls and syscalls while bounding IO and timer latency to at most one
+        // 16-resume batch. When m_yielded is empty, the outer loop wraps directly into the idle
+        // branch's Poll() and ServiceExpiredTimers(), avoiding a duplicate back-to-back Poll.
         //
-        m_uring.Poll();
-
-        // Service due sleeps on the busy path too. A loop that never goes idle would otherwise only
-        // service timers in the idle branch above; here the loop's own iteration rate is the clock,
-        // and no kernel timer is needed while there is other work to run.
-        //
-        ServiceExpiredTimers();
+        if (!m_yielded.IsEmpty())
+        {
+            if (m_uring.NeedsPoll())
+            {
+                m_uring.Poll();
+            }
+            if (!m_timers.Empty())
+            {
+                ServiceExpiredTimers();
+            }
+        }
     }
 
     epoch::SetManager(nullptr);

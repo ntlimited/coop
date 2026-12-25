@@ -288,12 +288,12 @@ struct Context : EmbeddedListHookups<Context, int, CONTEXT_LIST_ALL>
     SchedulerState m_state;
     int m_priority;
     int m_currentPriority;
-    Cooperator* m_cooperator;
-    Signal m_killedSignal;
     KillCause m_killCause{KillCause::None};
     bool m_killHooksFired{false};
-    int64_t m_deadlineUs{0};
     bool m_daemon{false};
+    Cooperator* m_cooperator;
+    Signal m_killedSignal;
+    int64_t m_deadlineUs{0};
     KillHook* m_killHooks{nullptr};
     ContextChildrenList m_children;
     Coordinator m_lastChild;

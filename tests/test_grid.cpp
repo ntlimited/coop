@@ -634,8 +634,8 @@ TEST(GridTest, PooledErgDestructorsLocalAndStolen)
     ASSERT_TRUE(coops[0]->SubmitSync([&](Context*)
     {
         work::Erg* e0 = work::MakeErg(PaddedTask<8>{TrackedCapture(&live, &destroyed), &runs});
-        EXPECT_TRUE(e0->m_poolTag.IsPooled());
-        EXPECT_EQ(e0->m_poolTag.ClassIndex(), 0u);
+        EXPECT_TRUE(e0->IsPooled());
+        EXPECT_EQ(e0->PoolClassIndex(), 0u);
         firstSlot = e0;
         work::RunErg(e0);
 
@@ -777,12 +777,12 @@ TEST(GridTest, LargeAndOverAlignedClosuresBypassPoolCleanly)
         LargeClosure large{TrackedCapture(&live, &destroyed), &runs, {}};
         for (int i = 0; i < 80; ++i) large.payload[i] = 7;
         work::Erg* eLarge = work::MakeErg(std::move(large));
-        EXPECT_FALSE(eLarge->m_poolTag.IsPooled());
+        EXPECT_FALSE(eLarge->IsPooled());
         work::RunErg(eLarge);
 
         work::Erg* eAligned = work::MakeErg(
             OverAlignedClosure{TrackedCapture(&live, &destroyed), &runs});
-        EXPECT_FALSE(eAligned->m_poolTag.IsPooled());
+        EXPECT_FALSE(eAligned->IsPooled());
         work::RunErg(eAligned);
     }));
     EXPECT_EQ(runs.load(), 2);

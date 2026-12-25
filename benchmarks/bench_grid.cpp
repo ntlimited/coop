@@ -202,12 +202,11 @@ static void BM_ErgAllocFree_GridCrossCoop(benchmark::State& state)
 
     coop::work::Grid grid;
     grid.Init(2, std::chrono::hours(1), std::chrono::hours(1));
-    coop::Cooperator producerCo;
-    coop::Cooperator consumerCo;
+    coop::Cooperator producerCo({.cpuAffinity = 1});
+    coop::Cooperator consumerCo({.cpuAffinity = 3});
     {
         coop::Thread producerThread(&producerCo);
         coop::Thread consumerThread(&consumerCo);
-        consumerThread.PinToCore(3);
         grid.Join(&producerCo);
         grid.Join(&consumerCo);
         producerCo.SubmitSync([](coop::Context*) {});

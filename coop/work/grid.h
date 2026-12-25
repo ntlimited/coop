@@ -124,7 +124,7 @@ inline void Shed(Fn&& fn)
     Cooperator* co = GetCooperator();
     if (work::Participation* p = co->m_participation)
     {
-        work::Erg* e = work::MakeErg(std::forward<Fn>(fn));
+        work::Erg* e = work::MakeErg(p->ergPool, std::forward<Fn>(fn));
         if (!p->grid->ShedErg(p->shard, e))
         {
             // The bounded shard cannot take ownership. Execute and free the Erg here rather than

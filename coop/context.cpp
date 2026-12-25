@@ -18,10 +18,10 @@ Context::Context(
 , m_state(SchedulerState::LAUNCHING)
 , m_priority(config.priority)
 , m_currentPriority(config.priority)
-, m_cooperator(cooperator)
-, m_deadlineUs(parent ? parent->m_deadlineUs : 0)
 , m_daemon(config.daemon)
+, m_cooperator(cooperator)
 , m_killedSignal(this)
+, m_deadlineUs(parent ? parent->m_deadlineUs : 0)
 {
     if (m_handle)
     {

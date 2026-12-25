@@ -70,18 +70,38 @@ struct State
 
     ~State()
     {
+#ifndef NDEBUG
         assert(!m_appLinked && "epoch::State destroyed while linked in ApplicationPinHeap");
+#endif
+        assert(application.IsUnpinned()
+               && "epoch::State destroyed while linked in ApplicationPinHeap");
     }
 
-    bool ApplicationLinked() const { return m_appLinked; }
+    bool ApplicationLinked() const
+    {
+#ifndef NDEBUG
+        assert(m_appLinked == !application.IsUnpinned());
+#endif
+        return !application.IsUnpinned();
+    }
 
 private:
     friend struct ApplicationPinHeap;
 
+#ifdef NDEBUG
+    // Left uninitialized at Context spawn so unpinned contexts pay zero setup writes beyond the
+    // two 8-byte Epoch slots above; ApplicationPinHeap::Insert initializes all three links before
+    // any read.
+    //
+    State* m_appChild;
+    State* m_appNext;
+    State* m_appPrev;
+#else
     State* m_appChild{nullptr};
     State* m_appNext{nullptr};
     State* m_appPrev{nullptr};
     bool   m_appLinked{false};
+#endif
 };
 
 // Per-cooperator intrusive pairing heap of live Context application pins, keyed by
@@ -107,29 +127,56 @@ struct ApplicationPinHeap
     void Insert(State* node, Epoch epoch)
     {
         assert(node != nullptr);
-        assert(!node->m_appLinked);
+        assert(!node->ApplicationLinked());
         assert(!epoch.IsUnpinned());
         node->application = epoch;
         node->m_appChild = nullptr;
         node->m_appNext = nullptr;
         node->m_appPrev = nullptr;
+#ifndef NDEBUG
         node->m_appLinked = true;
+#endif
         ++m_count;
+        if (!m_root) [[likely]]
+        {
+            m_root = node;
+            return;
+        }
         m_root = Meld(m_root, node);
         m_root->m_appPrev = nullptr;
     }
 
     // Remove a node from the heap and reset node->application to Epoch::Unpinned().
     // Idempotent: a no-op if the node is not currently linked, so ~Context cleanup
-    // paths remain unconditionally safe.
+    // paths remain unconditionally safe. Fast-paths the common sole-pin (K == 1) case inline.
     //
-    void Remove(State* node);
+    void Remove(State* node)
+    {
+        if (!node || !node->ApplicationLinked()) [[unlikely]]
+        {
+            return;
+        }
+        if (node == m_root && !node->m_appChild) [[likely]]
+        {
+#ifndef NDEBUG
+            node->m_appLinked = false;
+            node->m_appNext = nullptr;
+            node->m_appPrev = nullptr;
+#endif
+            node->application = Epoch::Unpinned();
+            m_root = nullptr;
+            m_count = 0;
+            return;
+        }
+        RemoveSlow(node);
+    }
 
     // Heap-order, back-link, and count check. A test/debug helper, not used on any hot path.
     //
     bool Validate() const;
 
 private:
+    void RemoveSlow(State* node);
     static State* Meld(State* a, State* b)
     {
         if (!a) return b;

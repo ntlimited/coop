@@ -92,11 +92,20 @@ struct Erg : Thunk
     //
     bool m_stealerOwned = true;
 
-    // Non-zero when MakeErg allocated this Erg from a shard's ErgPool; zero for direct heap
-    // allocations and caller-owned reusable Ergs.
+    // 1..ErgPool::kClasses when MakeErg allocated this Erg from a shard's ErgPool; 0 for direct
+    // heap allocations and caller-owned reusable Ergs. Packed into Erg's existing tail padding so
+    // sizeof(Erg) remains two words (16 bytes on 64-bit).
     //
-    detail::ErgPoolTag m_poolTag{};
+    uint8_t m_poolClass = 0;
+
+    bool IsPooled() const noexcept { return m_poolClass != 0; }
+    size_t PoolClassIndex() const noexcept
+    {
+        assert(m_poolClass != 0);
+        return static_cast<size_t>(m_poolClass - 1);
+    }
 };
+static_assert(sizeof(Erg) == 2 * sizeof(void*));
 
 template<typename Fn>
 struct ErgImpl final : Erg
@@ -107,6 +116,32 @@ struct ErgImpl final : Erg
 };
 
 template<typename Fn>
+inline Erg* MakeErg(detail::ErgPool& pool, Fn&& fn)
+{
+    using Impl = ErgImpl<std::decay_t<Fn>>;
+    if constexpr (sizeof(Impl) <= detail::ErgPool::kMaxSize &&
+                  alignof(Impl) <= __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+    {
+        constexpr size_t kClass = detail::ErgPool::ClassFor(sizeof(Impl));
+        void* raw = pool.Allocate(kClass);
+        Impl* e;
+        try
+        {
+            e = ::new (raw) Impl(std::forward<Fn>(fn));
+        }
+        catch (...)
+        {
+            pool.FreeLocal(raw, kClass);
+            throw;
+        }
+        assert(static_cast<void*>(static_cast<Erg*>(e)) == raw);
+        e->m_poolClass = static_cast<uint8_t>(kClass + 1);
+        return e;
+    }
+    return new Impl(std::forward<Fn>(fn));
+}
+
+template<typename Fn>
 inline Erg* MakeErg(Fn&& fn)
 {
     using Impl = ErgImpl<std::decay_t<Fn>>;
@@ -115,21 +150,7 @@ inline Erg* MakeErg(Fn&& fn)
     {
         if (detail::ErgPool* pool = detail::CurrentErgPool())
         {
-            constexpr size_t kClass = detail::ErgPool::ClassFor(sizeof(Impl));
-            void* raw = pool->Allocate(kClass);
-            Impl* e;
-            try
-            {
-                e = ::new (raw) Impl(std::forward<Fn>(fn));
-            }
-            catch (...)
-            {
-                pool->FreeLocal(raw, kClass);
-                throw;
-            }
-            assert(static_cast<void*>(static_cast<Erg*>(e)) == raw);
-            e->m_poolTag = detail::ErgPoolTag::Make(pool, kClass);
-            return e;
+            return MakeErg(*pool, std::forward<Fn>(fn));
         }
     }
     return new Impl(std::forward<Fn>(fn));
@@ -138,16 +159,10 @@ inline Erg* MakeErg(Fn&& fn)
 namespace detail
 {
 
-inline void DestroyErg(Erg* e, ErgPoolTag tag) noexcept
+inline void DestroyPooledErg(Erg* e, size_t classIdx) noexcept
 {
-    if (!tag.IsPooled())
-    {
-        delete e;
-        return;
-    }
+    ErgPool* pool = ErgPool::OwnerOf(e, classIdx);
     e->~Erg();
-    ErgPool* pool = tag.Pool();
-    const size_t classIdx = tag.ClassIndex();
     if (CurrentErgPool() == pool)
     {
         pool->FreeLocal(e, classIdx);
@@ -156,6 +171,16 @@ inline void DestroyErg(Erg* e, ErgPoolTag tag) noexcept
     {
         pool->FreeRemote(e, classIdx);
     }
+}
+
+inline void DestroyErg(Erg* e, uint8_t poolClass) noexcept
+{
+    if (poolClass == 0)
+    {
+        delete e;
+        return;
+    }
+    DestroyPooledErg(e, static_cast<size_t>(poolClass - 1));
 }
 
 } // end namespace detail
@@ -167,7 +192,7 @@ inline void RunErg(Erg* e)
     // peer during Run(). The retiring invocation must not access caller-owned e afterward.
     //
     const bool owned = e->m_stealerOwned;
-    const detail::ErgPoolTag tag = e->m_poolTag;
+    const uint8_t poolClass = e->m_poolClass;
     // Preserve synchronous exception delivery while retiring owned storage. Grid stealers catch
     // this boundary to keep consuming work; an inline caller may catch the exception itself.
     try
@@ -176,12 +201,12 @@ inline void RunErg(Erg* e)
     }
     catch (...)
     {
-        if (owned) detail::DestroyErg(e, tag);
+        if (owned) detail::DestroyErg(e, poolClass);
         throw;
     }
     if (owned)
     {
-        detail::DestroyErg(e, tag);
+        detail::DestroyErg(e, poolClass);
     }
 }
 

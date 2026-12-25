@@ -75,13 +75,12 @@ State* ApplicationPinHeap::MergePairs(State* first)
     return result;
 }
 
-void ApplicationPinHeap::Remove(State* node)
+void ApplicationPinHeap::RemoveSlow(State* node)
 {
-    if (!node || !node->m_appLinked)
-    {
-        return;
-    }
+    assert(node != nullptr && node->ApplicationLinked());
+#ifndef NDEBUG
     node->m_appLinked = false;
+#endif
     node->application = Epoch::Unpinned();
     assert(m_count > 0);
     --m_count;
@@ -124,9 +123,11 @@ void ApplicationPinHeap::Remove(State* node)
         }
     }
 
+#ifndef NDEBUG
     node->m_appChild = nullptr;
     node->m_appNext = nullptr;
     node->m_appPrev = nullptr;
+#endif
 }
 
 bool ApplicationPinHeap::Validate() const
@@ -148,7 +149,7 @@ bool ApplicationPinHeap::Validate() const
     {
         if (descending)
         {
-            if (!cur->m_appLinked || cur->application.IsUnpinned())
+            if (!cur->ApplicationLinked())
             {
                 return false;
             }

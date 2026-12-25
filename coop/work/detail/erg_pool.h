@@ -13,41 +13,6 @@ namespace work
 namespace detail
 {
 
-class ErgPool;
-
-// Packed back-reference from a pooled Erg to its originating shard's ErgPool and size class.
-// ErgPool is 64-byte aligned, leaving the low 3 bits free to encode (classIdx + 1) in 1..4.
-// Zero represents unpooled storage (direct heap new/delete or a caller-owned reusable Erg).
-//
-struct ErgPoolTag
-{
-    uintptr_t m_bits = 0;
-
-    static constexpr uintptr_t kClassMask = 0x7;
-
-    static constexpr ErgPoolTag Unpooled() noexcept { return ErgPoolTag{0}; }
-
-    static ErgPoolTag Make(ErgPool* pool, size_t classIdx) noexcept
-    {
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(pool);
-        assert((addr & kClassMask) == 0);
-        assert(classIdx < 4);
-        return ErgPoolTag{addr | (static_cast<uintptr_t>(classIdx) + 1)};
-    }
-
-    bool IsPooled() const noexcept { return m_bits != 0; }
-
-    ErgPool* Pool() const noexcept
-    {
-        return reinterpret_cast<ErgPool*>(m_bits & ~kClassMask);
-    }
-
-    size_t ClassIndex() const noexcept
-    {
-        return static_cast<size_t>((m_bits & kClassMask) - 1);
-    }
-};
-
 // Per-shard size-class slab pool for transient Ergs, combining zero-atomic owner-local recycling
 // with a lock-free MPSC return list for Ergs stolen and retired on peer cores.
 //
@@ -58,13 +23,24 @@ struct ErgPoolTag
 // allocator's cross-arena lock. Once m_localFree for a class runs empty, Allocate claims the
 // entire m_remoteFree chain in a single atomic exchange.
 //
+// Each slab slot is a cache-line multiple (64..512 bytes) whose trailing 8 bytes permanently
+// record the owning ErgPool*. Erg itself carries only a 1-byte size-class tag in its existing
+// padding after m_stealerOwned, so sizeof(Erg) stays 16 bytes (zero growth for unpooled or
+// caller-owned Ergs) and recycled slots never rewrite the owner back-pointer.
+//
 class alignas(64) ErgPool
 {
   public:
     static constexpr size_t   kClasses = 4;
-    static constexpr size_t   kSizes[kClasses] = {64, 128, 256, 512};
+    static constexpr size_t   kSlotBytes[kClasses] = {64, 128, 256, 512};
+    static constexpr size_t   kSizes[kClasses] = {
+        kSlotBytes[0] - sizeof(ErgPool*),
+        kSlotBytes[1] - sizeof(ErgPool*),
+        kSlotBytes[2] - sizeof(ErgPool*),
+        kSlotBytes[3] - sizeof(ErgPool*),
+    };
     static constexpr size_t   kMaxSize = kSizes[kClasses - 1];
-    static constexpr uint32_t kCaps[kClasses]  = {4096, 2048, 1024, 512};
+    static constexpr uint32_t kCaps[kClasses] = {4096, 2048, 1024, 512};
 
     ErgPool() = default;
     ErgPool(const ErgPool&) = delete;
@@ -91,6 +67,13 @@ class alignas(64) ErgPool
         return kClasses;
     }
 
+    static ErgPool* OwnerOf(void const* raw, size_t c) noexcept
+    {
+        assert(c < kClasses);
+        auto const* slot = static_cast<char const*>(raw) + kSizes[c];
+        return *reinterpret_cast<ErgPool* const*>(slot);
+    }
+
     // Owner cooperator thread only.
     //
     void* Allocate(size_t c)
@@ -108,7 +91,9 @@ class alignas(64) ErgPool
             return AdoptRemoteBatch(remote, c);
         }
 
-        return ::operator new(kSizes[c]);
+        void* raw = ::operator new(kSlotBytes[c]);
+        *reinterpret_cast<ErgPool**>(static_cast<char*>(raw) + kSizes[c]) = this;
+        return raw;
     }
 
     // Owner cooperator thread only.

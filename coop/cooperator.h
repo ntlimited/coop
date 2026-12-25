@@ -593,22 +593,19 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     int64_t          m_timerDeadlineUs{0};
     struct __kernel_timespec m_timerTs{};
 
-    StackPool       m_stackPool;
     perf::Counters  m_perf;
     char            m_name[COOPERATOR_NAME_MAX];
 
-    // Cache-line partitioning of the Cooperator's hottest fields. m_sp is written on every
-    // context switch (the scheduler saves its own stack pointer here before resuming a context).
-    // The submission quartet below is dirtied by external producer threads on every cross-thread
-    // Submit, and m_epochWatermark is read cross-thread by peers computing the reclamation
-    // horizon. Left adjacent, a producer's Submit (or a peer's epoch-horizon read) would
-    // invalidate the very line the owner needs for its next context switch — false sharing on the
-    // single hottest write in the runtime. The alignas(64) markers isolate three distinct access
-    // groups onto their own lines: owner-hot (m_sp), cross-thread-inbound (the submission
-    // quartet), and cross-thread-published (m_epochWatermark). The effect grows on weak-memory
-    // architectures (aarch64), where remote-line acquisition is costlier than on x86 TSO.
+    // Cache-line partitioning of the Cooperator's hottest fields. m_sp and the runnable/blocked
+    // scheduler lists sit together on the owner-hot cache-line group so context switches, blocks,
+    // and wakes stay localized within the first ~1.5 KiB of Cooperator rather than straddling past
+    // large inline pools. The submission quartet below is dirtied by external producer threads on
+    // every cross-thread Submit, and m_epochWatermark is read cross-thread by peers computing the
+    // reclamation horizon. The alignas(64) markers isolate the three distinct access groups onto
+    // their own lines: owner-hot (m_sp + runnable state), cross-thread-inbound (the submission
+    // quartet), and cross-thread-published (m_epochWatermark).
     //
-    alignas(64) void*       m_sp{nullptr};
+    alignas(64) void*           m_sp{nullptr};
 
 #if COOP_HAVE_ASAN
     // The bounds of the OS thread stack m_sp points into, resolved when the scheduler loop takes
@@ -616,8 +613,18 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // switch is heading for, and half of every switch heads here — to a thread stack, which unlike
     // a Context has no Segment to read them from.
     //
-    detail::StackRegion     m_asanThreadStack{};
+    detail::StackRegion         m_asanThreadStack{};
 #endif
+
+    Context::AllContextsList    m_contexts;
+    size_t                      m_daemonCount{0};
+    Context::ContextStateList   m_yielded;
+    size_t                      m_blockedCount{0};
+    Coordinated::List           m_pendingContinuations;
+    Context::ContextStateList   m_zombie;
+
+    // Published only immediately before EXITED; no context can yield with this set.
+    CooperateSubmission*        m_retiringSubmission{nullptr};
 
     // Public work must pass the shutdown gate. Completion notifications finish already-admitted
     // Cooperate calls and must still be queued while their caller is shutting down.
@@ -702,22 +709,17 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     template<typename T>
     friend struct CooperatorVar;
 
-    Context::AllContextsList    m_contexts;
-    size_t                      m_daemonCount{0};
-    Context::ContextStateList   m_yielded;
-    size_t                      m_blockedCount{0};
-    Coordinated::List           m_pendingContinuations;
+    // Large owner-thread pools live in the cold tail ahead of m_localStorage so the scheduler's
+    // hot control fields stay compact near the base of Cooperator.
+    //
+    StackPool                   m_stackPool;
     ContinuationPool            m_continuationPool;
-    Context::ContextStateList   m_zombie;
 
     // Per-cooperator extensible storage for higher layers without
     // coupling the scheduler to those subsystems. Offsets are assigned at static init via
     // CooperatorVarRegistry; access is thread-local cooperator + constant offset.
     //
     alignas(kCooperatorVarAlignment) char m_localStorage[LOCAL_STORAGE_SIZE];
-
-    // Published only immediately before EXITED; no context can yield with this set.
-    CooperateSubmission* m_retiringSubmission{nullptr};
 
     static std::atomic<bool> s_registryShutdown;
     static std::mutex        s_registryMutex;

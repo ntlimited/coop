@@ -95,6 +95,10 @@ Filter: `--filter='BM_Epoch_'`
 | `BM_Epoch_Guard_Parked` | Sole `Guard` (`Enter` + `Exit`) latency with 0–4096 parked contexts |
 | `BM_Epoch_OverlappingGuard_Parked` | `Guard` (`Enter` + `Exit`) while a sibling holds a traversal pin, 0–4096 parked contexts |
 | `BM_Epoch_SnapshotPins_Parked` | `SnapshotPins()` query latency with 0–4096 parked contexts |
+| `BM_Epoch_AdvancePin_Parked` | Fence-free monotonic `AdvancePin` latency with 0–4096 parked contexts |
+| `BM_Epoch_Reclaim_Empty` | `Reclaim()` fast return on an empty retire queue |
+| `BM_Epoch_Reclaim_Blocked` | `Reclaim()` witness-slot short-circuit while a remote pin blocks reclamation |
+| `BM_Epoch_SafeEpoch_MultiCoop` | Lock-free contiguous `SafeEpoch()` scan across 1–32 live cooperators |
 
 ## Coding Standards
 

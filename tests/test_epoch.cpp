@@ -2039,3 +2039,727 @@ TEST(EpochWatermarkTest, EntryHandshakeSeenByConcurrentReclaimer)
         if (readerSawOld[i] && !reclaimerSawPin[i]) ++missed;
     EXPECT_EQ(missed, 0) << "reader loaded the old pointer while the reclaimer missed its pin";
 }
+
+// ---- Monotone AdvancePin, witness short-circuit, and lock-free watermark table ----
+
+TEST(EpochTest, AdvancePinMonotonicSingleAndMultiContext)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        for (int i = 0; i < 60; ++i) mgr.Advance();
+        auto* co = driver->GetCooperator();
+        std::atomic<Epoch> external{Epoch::Alive()};
+        mgr.SetExternalWatermark(&external);
+
+        // 1. Sole pin fast path (K == 1, no children) + idempotent same-epoch no-op.
+        //
+        mgr.Pin(driver, Epoch{5});
+        EXPECT_EQ(Watermark(driver), Epoch{5});
+        EXPECT_EQ(external.load(std::memory_order_acquire), Epoch{5});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+
+        bool r5 = false, r12 = false, r20 = false;
+        TestEntry e5, e12, e20;
+        e5.Init(&r5);
+        e12.Init(&r12);
+        e20.Init(&r20);
+        // Stamp entries at epochs 5, 12, and 20 via a helper Manager or direct progression:
+        // create a dedicated retirement sequence on a second cooperator-local Manager.
+        //
+        coop::epoch::Manager writerMgr(co);
+        coop::epoch::SetManager(&writerMgr);
+        while (writerMgr.Current() < Epoch{5}) writerMgr.Advance();
+        writerMgr.Retire(&e5);
+        while (writerMgr.Current() < Epoch{12}) writerMgr.Advance();
+        writerMgr.Retire(&e12);
+        while (writerMgr.Current() < Epoch{20}) writerMgr.Advance();
+        writerMgr.Retire(&e20);
+        while (writerMgr.Current() < mgr.Current()) writerMgr.Advance();
+        coop::epoch::SetManager(&mgr);
+
+        mgr.AdvancePin(driver, Epoch{5});  // no-op
+        EXPECT_EQ(Watermark(driver), Epoch{5});
+
+        coop::epoch::SetManager(&writerMgr);
+        EXPECT_EQ(writerMgr.Reclaim(), 0u);
+        coop::epoch::SetManager(&mgr);
+        EXPECT_FALSE(r5);
+
+        mgr.AdvancePin(driver, Epoch{12});
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+        EXPECT_EQ(external.load(std::memory_order_acquire), Epoch{12});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+
+        // Ensure Guard Exit restores the advanced pin (12), not the stale pre-advance pin (5).
+        //
+        {
+            coop::epoch::Guard guard(mgr, driver);
+            EXPECT_EQ(Watermark(driver), Epoch{1});
+        }
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        // e5 (retiredAt=5 < 12) is now reclaimable; e12 (retiredAt=12) and e20 stay protected.
+        //
+        coop::epoch::SetManager(&writerMgr);
+        EXPECT_EQ(writerMgr.Reclaim(), 1u);
+        coop::epoch::SetManager(&mgr);
+        EXPECT_TRUE(r5);
+        EXPECT_FALSE(r12);
+        EXPECT_FALSE(r20);
+
+        // 2. Multi-context heap: advance root past children, advance non-root internal nodes,
+        // and advance leaf nodes while checking heap order and minimum watermark at every step.
+        //
+        ParkedContext pA(driver), pB(driver), pC(driver), pD(driver);
+        mgr.Pin(pA.ctx, Epoch{8});
+        mgr.Pin(pB.ctx, Epoch{15});
+        mgr.Pin(pC.ctx, Epoch{10});
+        mgr.Pin(pD.ctx, Epoch{18});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch{8});
+
+        // Advance current root (pA: 8 -> 25); minimum moves to pC (10).
+        //
+        mgr.AdvancePin(pA.ctx, Epoch{25});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch{10});
+
+        // Advance pC (10 -> 14); driver (12) becomes the new root.
+        //
+        mgr.AdvancePin(pC.ctx, Epoch{14});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        // Advance non-root nodes pC (14 -> 30) and pB (15 -> 35) while a Guard is open so
+        // Exit must recompute and land on driver (12), then advance driver (12 -> 20).
+        //
+        mgr.Enter(pD.ctx);
+        mgr.AdvancePin(pC.ctx, Epoch{30});
+        mgr.AdvancePin(pB.ctx, Epoch{35});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch{1});
+        mgr.Exit(pD.ctx);
+        EXPECT_EQ(Watermark(driver), Epoch{12});
+
+        mgr.AdvancePin(driver, Epoch{20});
+        mgr.AdvancePin(pD.ctx, Epoch{22});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch{20});
+
+        // e12 (retiredAt=12 < 20) reclaims; e20 (retiredAt=20) remains protected.
+        //
+        coop::epoch::SetManager(&writerMgr);
+        EXPECT_EQ(writerMgr.Reclaim(), 1u);
+        coop::epoch::SetManager(&mgr);
+        EXPECT_TRUE(r12);
+        EXPECT_FALSE(r20);
+
+        // 3. ManagedPin::Advance and Manager::AdvancePin(ManagedPin&, Epoch).
+        //
+        coop::epoch::ManagedPin managed;
+        mgr.Pin(managed, Epoch{16});
+        EXPECT_EQ(Watermark(driver), Epoch{16});
+        managed.Advance(Epoch{19});
+        EXPECT_EQ(managed.PinnedEpoch(), Epoch{19});
+        EXPECT_EQ(Watermark(driver), Epoch{19});
+        mgr.AdvancePin(managed, Epoch{40});
+        EXPECT_EQ(Watermark(driver), Epoch{20});
+
+        // Advance driver past 20 -> minimum becomes pD (22), unlocking e20.
+        //
+        mgr.AdvancePin(driver, Epoch{28});
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch{22});
+        EXPECT_EQ(external.load(std::memory_order_acquire), Epoch{22});
+
+        coop::epoch::SetManager(&writerMgr);
+        EXPECT_EQ(writerMgr.Reclaim(), 1u);
+        coop::epoch::SetManager(&mgr);
+        EXPECT_TRUE(r20);
+
+        mgr.Unpin(managed);
+        mgr.Unpin(driver);
+        mgr.Unpin(pA.ctx);
+        mgr.Unpin(pB.ctx);
+        mgr.Unpin(pC.ctx);
+        mgr.Unpin(pD.ctx);
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        mgr.SetExternalWatermark(nullptr);
+
+        pA.Release(driver);
+        pB.Release(driver);
+        pC.Release(driver);
+        pD.Release(driver);
+    });
+}
+
+TEST(EpochTest, ReclaimEmptyAndWitnessBlockerShortCircuit)
+{
+    std::binary_semaphore readyB{0}, readyC{0};
+    std::binary_semaphore stepB1{0}, doneB1{0};
+    std::binary_semaphore stepC1{0}, doneC1{0};
+    std::binary_semaphore stepC2{0}, doneC2{0};
+
+    coop::Cooperator coopA, coopB, coopC;
+    coop::Thread threadA(&coopA), threadB(&coopB), threadC(&coopC);
+
+    // Cooperator B pins at Epoch{1}, blocking A's oldest retirement first.
+    //
+    coopB.Submit([&](coop::Context* ctx)
+    {
+        auto& mgrB = *coop::epoch::GetManager();
+        for (int i = 0; i < 20; ++i) mgrB.Advance();
+        mgrB.Pin(ctx, Epoch{1});
+        readyB.release();
+
+        stepB1.acquire();
+        mgrB.Unpin(ctx);
+        doneB1.release();
+
+        ctx->GetCooperator()->Shutdown();
+    });
+
+    // Cooperator C pins at Epoch{2}, becoming the second witness blocker after B unpins, then
+    // monotonically advances to Epoch{3} via AdvancePin before finally unpinning.
+    //
+    coopC.Submit([&](coop::Context* ctx)
+    {
+        auto& mgrC = *coop::epoch::GetManager();
+        for (int i = 0; i < 20; ++i) mgrC.Advance();
+        mgrC.Pin(ctx, Epoch{2});
+        readyC.release();
+
+        stepC1.acquire();
+        mgrC.AdvancePin(ctx, Epoch{3});
+        doneC1.release();
+
+        stepC2.acquire();
+        mgrC.Unpin(ctx);
+        doneC2.release();
+
+        ctx->GetCooperator()->Shutdown();
+    });
+
+    coopA.Submit([&](coop::Context* ctx)
+    {
+        auto& mgrA = *coop::epoch::GetManager();
+
+        // Empty retire queue fast-returns 0 without touching watermarks.
+        //
+        for (int i = 0; i < 8; ++i)
+        {
+            EXPECT_EQ(mgrA.Reclaim(), 0u);
+        }
+
+        readyB.acquire();
+        readyC.acquire();
+
+        bool r1 = false, r2 = false, r3 = false;
+        TestEntry e1, e2, e3;
+        e1.Init(&r1);
+        e2.Init(&r2);
+        e3.Init(&r3);
+
+        mgrA.Retire(&e1);  // retiredAt = 1
+        mgrA.Advance();    // 2
+        mgrA.Retire(&e2);  // retiredAt = 2
+        mgrA.Advance();    // 3
+        mgrA.Retire(&e3);  // retiredAt = 3
+        mgrA.Advance();    // 4
+
+        // First Reclaim scans and caches B (pinned at 1) as the witness blocker; repeated polls
+        // short-circuit on B's witness slot and continue returning 0.
+        //
+        for (int poll = 0; poll < 16; ++poll)
+        {
+            EXPECT_EQ(mgrA.Reclaim(), 0u);
+        }
+        EXPECT_FALSE(r1);
+
+        // Unpin B -> A notices B's witness slot cleared to Alive(), scans all slots, discovers C
+        // pinned at 2, reclaims e1 (1 < 2), and caches C as the new witness blocker for e2 (2).
+        //
+        stepB1.release();
+        doneB1.acquire();
+        EXPECT_EQ(mgrA.Reclaim(), 1u);
+        EXPECT_TRUE(r1);
+        EXPECT_FALSE(r2);
+        EXPECT_FALSE(r3);
+
+        for (int poll = 0; poll < 16; ++poll)
+        {
+            EXPECT_EQ(mgrA.Reclaim(), 0u);
+        }
+
+        // C advances pin monotonically 2 -> 3: e2 reclaims, e3 remains blocked on C's witness.
+        //
+        stepC1.release();
+        doneC1.acquire();
+        EXPECT_EQ(mgrA.Reclaim(), 1u);
+        EXPECT_TRUE(r2);
+        EXPECT_FALSE(r3);
+        EXPECT_EQ(mgrA.Reclaim(), 0u);
+
+        // C unpins -> e3 reclaims, leaving queue empty again.
+        //
+        stepC2.release();
+        doneC2.acquire();
+        EXPECT_EQ(mgrA.Reclaim(), 1u);
+        EXPECT_TRUE(r3);
+        EXPECT_EQ(mgrA.PendingCount(), 0u);
+        EXPECT_EQ(mgrA.Reclaim(), 0u);
+
+        ctx->GetCooperator()->Shutdown();
+    });
+}
+
+TEST(EpochWatermarkTest, RandomizedWithAdvancePinMatchesIndependentMinimum)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        constexpr size_t kOperations = 300'000;
+        constexpr size_t kMaxContexts = 12;
+        constexpr size_t kManaged = 6;
+        auto* co = driver->GetCooperator();
+        for (int i = 0; i < 40; ++i) mgr.Advance();
+
+        struct Slot
+        {
+            std::unique_ptr<ParkedContext> parked;
+            coop::Context* ctx;
+            bool traversal{false};
+            uint64_t app{0};
+        };
+        std::vector<Slot> slots;
+        for (int i = 0; i < 6; ++i)
+        {
+            auto p = std::make_unique<ParkedContext>(driver);
+            coop::Context* c = p->ctx;
+            slots.push_back({std::move(p), c});
+        }
+
+        coop::epoch::ManagedPin managed[kManaged];
+        uint64_t managedEpoch[kManaged]{};
+        std::atomic<Epoch> external{Epoch::Alive()};
+        mgr.SetExternalWatermark(&external);
+        bool stale = false;
+
+        auto expected = [&]() -> Epoch
+        {
+            uint64_t m = UINT64_MAX;
+            for (auto const& s : slots)
+            {
+                if (s.traversal) m = std::min<uint64_t>(m, 1);
+                if (s.app) m = std::min(m, s.app);
+            }
+            for (auto e : managedEpoch)
+            {
+                if (e) m = std::min(m, e);
+            }
+            return Epoch{m};
+        };
+
+        std::mt19937_64 rng(0x5eed'ad7aULL);
+        auto pick = [&](size_t n) { return static_cast<size_t>(rng() % n); };
+
+        for (size_t op = 0; op < kOperations; ++op)
+        {
+            bool published = true;
+            switch (pick(16))
+            {
+            case 0: case 1:  // Enter
+            {
+                auto& s = slots[pick(slots.size())];
+                if (s.traversal) { published = false; break; }
+                s.traversal = true;
+                mgr.Enter(s.ctx);
+                break;
+            }
+            case 2: case 3:  // Exit
+            {
+                auto& s = slots[pick(slots.size())];
+                if (!s.traversal) { published = false; break; }
+                s.traversal = false;
+                mgr.Exit(s.ctx);
+                break;
+            }
+            case 4: case 5: case 6:  // Pin
+            {
+                auto& s = slots[pick(slots.size())];
+                if (s.app) { published = false; break; }
+                s.app = 1 + pick(mgr.Current().Value());
+                mgr.Pin(s.ctx, Epoch{s.app});
+                break;
+            }
+            case 7: case 8: case 9: case 10:  // AdvancePin on context
+            {
+                auto& s = slots[pick(slots.size())];
+                if (!s.app) { published = false; break; }
+                uint64_t const cur = mgr.Current().Value();
+                uint64_t const span = cur - s.app;
+                uint64_t const newer = s.app + (span ? pick(span + 1) : 0);
+                if (newer == s.app)
+                {
+                    published = false;
+                }
+                s.app = newer;
+                mgr.AdvancePin(s.ctx, Epoch{newer});
+                break;
+            }
+            case 11: case 12:  // Unpin
+            {
+                auto& s = slots[pick(slots.size())];
+                if (!s.app) { published = false; break; }
+                s.app = 0;
+                mgr.Unpin(s.ctx);
+                break;
+            }
+            case 13:  // ManagedPin Pin / Advance / Unpin
+            {
+                size_t const i = pick(kManaged);
+                if (!managedEpoch[i])
+                {
+                    managedEpoch[i] = 1 + pick(mgr.Current().Value());
+                    mgr.Pin(managed[i], Epoch{managedEpoch[i]});
+                }
+                else if (pick(3) < 2)
+                {
+                    uint64_t const cur = mgr.Current().Value();
+                    uint64_t const span = cur - managedEpoch[i];
+                    uint64_t const newer = managedEpoch[i] + (span ? pick(span + 1) : 0);
+                    if (newer == managedEpoch[i])
+                    {
+                        published = false;
+                    }
+                    managedEpoch[i] = newer;
+                    managed[i].Advance(Epoch{newer});
+                }
+                else
+                {
+                    managedEpoch[i] = 0;
+                    mgr.Unpin(managed[i]);
+                }
+                break;
+            }
+            case 14:  // Context churn
+            {
+                published = false;
+                if (slots.size() < kMaxContexts && pick(2))
+                {
+                    auto p = std::make_unique<ParkedContext>(driver);
+                    coop::Context* c = p->ctx;
+                    slots.push_back({std::move(p), c});
+                }
+                else if (slots.size() > 1)
+                {
+                    size_t const i = pick(slots.size());
+                    if (slots[i].traversal || slots[i].app) stale = true;
+                    slots[i].parked->Release(driver);
+                    slots.erase(slots.begin() + i);
+                }
+                break;
+            }
+            default:  // Advance global counter
+                mgr.Advance();
+                published = false;
+                break;
+            }
+
+            if (published) stale = false;
+            if ((op & 63) == 0 && !coop::EpochWatermarkTestAccess::ValidateHeap(co))
+            {
+                ADD_FAILURE() << "op " << op << ": ApplicationPinHeap::Validate failed";
+                break;
+            }
+            Epoch const want = expected();
+            Epoch const got = Watermark(driver);
+            bool ok = stale ? (got <= want) : (got == want && mgr.SafeEpoch() == want);
+            if (ok && !stale)
+            {
+                ok = external.load(std::memory_order_acquire) == want;
+            }
+            if (!ok)
+            {
+                ADD_FAILURE() << "op " << op << ": published " << got.Value()
+                              << " external " << external.load().Value()
+                              << " expected " << want.Value();
+                break;
+            }
+        }
+
+        for (size_t i = 0; i < kManaged; ++i)
+        {
+            if (managedEpoch[i]) mgr.Unpin(managed[i]);
+        }
+        for (auto& s : slots)
+        {
+            if (s.traversal) mgr.Exit(s.ctx);
+            if (s.app) mgr.Unpin(s.ctx);
+        }
+        EXPECT_TRUE(coop::EpochWatermarkTestAccess::ValidateHeap(co));
+        EXPECT_EQ(Watermark(driver), Epoch::Alive());
+        mgr.SetExternalWatermark(nullptr);
+        for (auto& s : slots)
+        {
+            s.parked->Release(driver);
+        }
+    });
+}
+
+namespace
+{
+
+struct VersionedNode : coop::epoch::RetireEntry
+{
+    static constexpr uint64_t kLive = 0x5afe'c0de'11fe'beefULL;
+    std::atomic<uint64_t> magic{kLive};
+    uint64_t              bornAt{1};
+};
+
+} // end namespace
+
+// Multi-thread stress test racing fence-free AdvancePin readers against a writer advancing a
+// shared epoch, swapping versioned nodes, retiring the displaced node, and reclaiming via the
+// lock-free watermark table. Readers pin once at startup and monotonically AdvancePin across
+// thousands of snapshots without ever calling Unpin until teardown.
+//
+TEST(EpochWatermarkTest, ConcurrentAdvancePinNeverFreesProtectedNode)
+{
+    constexpr int kReaders = 3;
+    constexpr int kSwaps = 20'000;
+
+    auto* initial = new VersionedNode;
+    initial->bornAt = 1;
+    std::atomic<VersionedNode*> currentSlot{initial};
+    std::atomic<uint64_t> sharedEpoch{1};
+    std::atomic<bool> done{false};
+    std::atomic<int> readersPinned{0};
+    std::atomic<uint64_t> poisoned{0};
+    std::atomic<uint64_t> advances{0};
+
+    {
+        coop::Cooperator coopW;
+        coop::Thread threadW(&coopW);
+        std::vector<std::unique_ptr<coop::Cooperator>> readerCoops;
+        std::vector<std::unique_ptr<coop::Thread>> readerThreads;
+
+        for (int r = 0; r < kReaders; ++r)
+        {
+            readerCoops.push_back(std::make_unique<coop::Cooperator>());
+            readerThreads.push_back(std::make_unique<coop::Thread>(readerCoops.back().get()));
+            readerCoops.back()->Submit([&](coop::Context* ctx)
+            {
+                auto& mgr = *coop::epoch::GetManager();
+                mgr.Pin(ctx, Epoch{1});
+                readersPinned.fetch_add(1, std::memory_order_release);
+
+                uint64_t localAdvances = 0;
+                while (!done.load(std::memory_order_acquire))
+                {
+                    uint64_t const target = sharedEpoch.load(std::memory_order_acquire);
+                    while (mgr.Current().Value() < target)
+                    {
+                        mgr.Advance();
+                    }
+                    mgr.AdvancePin(ctx, Epoch{target});
+
+                    // Any node observable in currentSlot after sharedEpoch reached target was
+                    // either still live at target or installed at >= target, so it cannot be
+                    // retired at an epoch < target and must remain valid while pinned at target.
+                    //
+                    VersionedNode* node = currentSlot.load(std::memory_order_acquire);
+                    for (int spin = 0; spin < 128; ++spin)
+                    {
+                        if (node->magic.load(std::memory_order_relaxed) != VersionedNode::kLive)
+                        {
+                            poisoned.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    ++localAdvances;
+                    if ((localAdvances & 31) == 0)
+                    {
+                        ctx->Yield(true);
+                    }
+                }
+
+                mgr.Unpin(ctx);
+                advances.fetch_add(localAdvances, std::memory_order_relaxed);
+                ctx->GetCooperator()->Shutdown();
+            });
+        }
+
+        coopW.Submit([&](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            while (readersPinned.load(std::memory_order_acquire) < kReaders)
+            {
+                ctx->Yield(true);
+            }
+
+            auto reclaimFn = [](coop::epoch::RetireEntry* e)
+            {
+                auto* n = static_cast<VersionedNode*>(e);
+                n->magic.store(0xdead'dead'dead'deadULL, std::memory_order_relaxed);
+                delete n;
+            };
+
+            for (int i = 0; i < kSwaps; ++i)
+            {
+                uint64_t const nextEp = mgr.Current().Value() + 1;
+                auto* fresh = new VersionedNode;
+                fresh->bornAt = nextEp;
+
+                // Unlink old during the current epoch, retire it at m_current, then advance
+                // m_current and publish the new shared epoch only after the unlink is visible.
+                //
+                VersionedNode* old = currentSlot.exchange(fresh, std::memory_order_acq_rel);
+                old->reclaim = reclaimFn;
+                mgr.Retire(old);
+                Epoch const advanced = mgr.Advance();
+                sharedEpoch.store(advanced.Value(), std::memory_order_release);
+
+                mgr.Reclaim();
+                if ((i & 63) == 0)
+                {
+                    ctx->Yield(true);
+                }
+            }
+
+            done.store(true, std::memory_order_release);
+            for (int spin = 0; mgr.PendingCount() && spin < 1'000'000; ++spin)
+            {
+                mgr.Reclaim();
+                ctx->Yield(true);
+            }
+            EXPECT_EQ(mgr.PendingCount(), 0u);
+            delete currentSlot.load(std::memory_order_acquire);
+            ctx->GetCooperator()->Shutdown();
+        });
+    }
+
+    EXPECT_EQ(poisoned.load(), 0u);
+    EXPECT_GT(advances.load(), 0u);
+}
+
+// Exercises >64 concurrent cooperators (overflowing the 64-slot root chunk of WatermarkTable
+// into a second dynamically linked chunk) followed by >80 dynamic cooperator launch/exit cycles
+// reusing vacated slots.
+//
+TEST(EpochWatermarkTest, WatermarkTableOverflowAndDynamicSlotReuse)
+{
+    constexpr int kConcurrentPeers = 70;  // + 1 driver = 71 concurrent cooperators (> 64)
+
+    coop::CooperatorConfiguration compactConfig;
+    compactConfig.uring.entries = 8;
+    compactConfig.uring.registeredSlots = 0;
+
+    coop::Cooperator driverCoop(compactConfig);
+    coop::Thread driverThread(&driverCoop);
+
+    std::atomic<int> peersPinned{0};
+    std::binary_semaphore releaseOverflowMin{0};
+    std::binary_semaphore overflowMinAdvanced{0};
+    std::counting_semaphore<128> releaseAllPeers{0};
+
+    std::vector<std::unique_ptr<coop::Cooperator>> peerCoops;
+    std::vector<std::unique_ptr<coop::Thread>> peerThreads;
+    peerCoops.reserve(kConcurrentPeers);
+    peerThreads.reserve(kConcurrentPeers);
+
+    for (int idx = 0; idx < kConcurrentPeers; ++idx)
+    {
+        peerCoops.push_back(std::make_unique<coop::Cooperator>(compactConfig));
+        peerThreads.push_back(std::make_unique<coop::Thread>(peerCoops.back().get()));
+        peerCoops.back()->Submit([&, idx](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            for (int a = 0; a < 30; ++a) mgr.Advance();
+
+            // Peer 68 lands in the overflow chunk (> slot 63) and holds the global minimum (2);
+            // all other peers pin at Epoch{10}.
+            //
+            bool const isOverflowMin = (idx == kConcurrentPeers - 1);
+            mgr.Pin(ctx, isOverflowMin ? Epoch{2} : Epoch{10});
+            peersPinned.fetch_add(1, std::memory_order_release);
+
+            if (isOverflowMin)
+            {
+                releaseOverflowMin.acquire();
+                mgr.AdvancePin(ctx, Epoch{15});
+                overflowMinAdvanced.release();
+            }
+
+            releaseAllPeers.acquire();
+            mgr.Unpin(ctx);
+            ctx->GetCooperator()->Shutdown();
+        });
+    }
+
+    std::binary_semaphore phase1Checked{0};
+    driverCoop.Submit([&](coop::Context* ctx)
+    {
+        auto& mgr = *coop::epoch::GetManager();
+        for (int a = 0; a < 30; ++a) mgr.Advance();
+
+        while (peersPinned.load(std::memory_order_acquire) < kConcurrentPeers)
+        {
+            ctx->Yield(true);
+        }
+
+        // The minimum pin (Epoch{2}) lives in the overflow chunk; SafeEpoch() must observe it.
+        //
+        EXPECT_EQ(mgr.SafeEpoch(), Epoch{2});
+
+        // Once the overflow-chunk minimum advances to 15, the remaining 69 peers at 10 govern.
+        //
+        releaseOverflowMin.release();
+        overflowMinAdvanced.acquire();
+        EXPECT_EQ(mgr.SafeEpoch(), Epoch{10});
+
+        for (int i = 0; i < kConcurrentPeers; ++i)
+        {
+            releaseAllPeers.release();
+        }
+        phase1Checked.release();
+    });
+
+    phase1Checked.acquire();
+    peerThreads.clear();
+    peerCoops.clear();
+
+    // All 70 peers have exited Launch() and released their slots. Sequentially launch and exit
+    // 80 more short-lived cooperators (some dying with open pins) to verify vacated slots reset
+    // to Alive() on Launch() exit and reuse cleanly without wedging SafeEpoch().
+    //
+    for (int wave = 0; wave < 80; ++wave)
+    {
+        coop::Cooperator transient(compactConfig);
+        coop::Thread t(&transient);
+        transient.Submit([wave](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            mgr.Advance();
+            mgr.Pin(ctx, Epoch{1});
+            if ((wave & 1) == 0)
+            {
+                mgr.Unpin(ctx);
+            }
+            // Odd waves deliberately let the context exit while still pinned; Launch() teardown
+            // must still reset the global watermark slot to Alive() when the cooperator exits.
+            //
+            ctx->GetCooperator()->Shutdown();
+        });
+    }
+
+    std::binary_semaphore finalChecked{0};
+    driverCoop.Submit([&](coop::Context* ctx)
+    {
+        auto& mgr = *coop::epoch::GetManager();
+        EXPECT_EQ(mgr.SafeEpoch(), Epoch::Alive());
+        finalChecked.release();
+        ctx->GetCooperator()->Shutdown();
+    });
+    finalChecked.acquire();
+}

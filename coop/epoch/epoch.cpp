@@ -9,6 +9,191 @@ namespace epoch
 
 static __thread Manager* t_manager{nullptr};
 
+namespace detail
+{
+namespace
+{
+
+// Each running cooperator claims one dedicated 64-byte cache line for the duration of Launch()
+// so frequent pin/unpin stores on independent cores never false-share, while SafeEpoch() streams
+// sequentially across contiguous slots without acquiring s_registryMutex or chasing Cooperator
+// pointers across scattered thread stacks.
+//
+// Unoccupied slots always hold Epoch::Alive() (the identity element for min), so readers scan
+// 0 .. m_activeBound - 1 with a single acquire load per slot and never branch on occupancy.
+// Overflow chunks allocate lazily if more than 64 cooperators run concurrently and remain linked
+// for the lifetime of the process so scans are wait-free with no reclamation or ABA hazard.
+//
+struct alignas(64) WatermarkSlot
+{
+    std::atomic<Epoch> m_watermark{Epoch::Alive()};
+    std::atomic<bool>  m_occupied{false};
+};
+
+static_assert(std::atomic<Epoch>::is_always_lock_free);
+static_assert(sizeof(WatermarkSlot) == 64);
+
+struct WatermarkTable
+{
+    static constexpr uint32_t kChunkSlots = 64;
+
+    struct Chunk
+    {
+        WatermarkSlot       m_slots[kChunkSlots]{};
+        std::atomic<Chunk*> m_next{nullptr};
+    };
+
+    Chunk                 m_root{};
+    std::atomic<uint32_t> m_activeBound{0};
+
+    std::atomic<Epoch>* Acquire(Epoch initial, uint32_t* slotIndexOut)
+    {
+        Chunk* chunk = &m_root;
+        uint32_t base = 0;
+
+        while (true)
+        {
+            for (uint32_t i = 0; i < kChunkSlots; ++i)
+            {
+                WatermarkSlot& slot = chunk->m_slots[i];
+                if (slot.m_occupied.load(std::memory_order_relaxed))
+                {
+                    continue;
+                }
+                bool expected = false;
+                if (slot.m_occupied.compare_exchange_strong(
+                        expected, true,
+                        std::memory_order_acq_rel,
+                        std::memory_order_relaxed))
+                {
+                    uint32_t const globalIdx = base + i;
+                    slot.m_watermark.store(initial, std::memory_order_release);
+
+                    uint32_t bound = m_activeBound.load(std::memory_order_acquire);
+                    while (bound <= globalIdx &&
+                           !m_activeBound.compare_exchange_weak(
+                               bound, globalIdx + 1,
+                               std::memory_order_release,
+                               std::memory_order_acquire))
+                    {
+                    }
+
+                    // Order slot activation and any pre-existing watermark before context
+                    // execution or external observation of Launch() registration.
+                    //
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    *slotIndexOut = globalIdx;
+                    return &slot.m_watermark;
+                }
+            }
+
+            Chunk* next = chunk->m_next.load(std::memory_order_acquire);
+            if (!next)
+            {
+                auto* candidate = new Chunk();
+                Chunk* expectedNull = nullptr;
+                if (chunk->m_next.compare_exchange_strong(
+                        expectedNull, candidate,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire))
+                {
+                    next = candidate;
+                }
+                else
+                {
+                    delete candidate;
+                    next = expectedNull;
+                }
+            }
+            chunk = next;
+            base += kChunkSlots;
+        }
+    }
+
+    WatermarkSlot& Locate(uint32_t slotIndex) noexcept
+    {
+        Chunk* chunk = &m_root;
+        uint32_t rem = slotIndex;
+        while (rem >= kChunkSlots)
+        {
+            chunk = chunk->m_next.load(std::memory_order_acquire);
+            assert(chunk != nullptr);
+            rem -= kChunkSlots;
+        }
+        return chunk->m_slots[rem];
+    }
+
+    void Release(uint32_t slotIndex) noexcept
+    {
+        WatermarkSlot& slot = Locate(slotIndex);
+        assert(slot.m_occupied.load(std::memory_order_relaxed));
+        // Restore Alive() before clearing m_occupied so concurrent SafeEpoch() scans and any
+        // subsequent occupier never observe a retired cooperator's stale pin.
+        //
+        slot.m_watermark.store(Epoch::Alive(), std::memory_order_release);
+        slot.m_occupied.store(false, std::memory_order_release);
+    }
+
+    Epoch Peek(uint32_t slotIndex) noexcept
+    {
+        if (slotIndex < kChunkSlots) [[likely]]
+        {
+            return m_root.m_slots[slotIndex].m_watermark.load(std::memory_order_relaxed);
+        }
+        return Locate(slotIndex).m_watermark.load(std::memory_order_relaxed);
+    }
+
+    Epoch ScanMin(uint32_t* blockerSlotOut) noexcept
+    {
+        Epoch safe = Epoch::Alive();
+        uint32_t blocker = UINT32_MAX;
+        uint32_t const bound = m_activeBound.load(std::memory_order_acquire);
+        Chunk* chunk = &m_root;
+        uint32_t base = 0;
+
+        while (base < bound && chunk != nullptr)
+        {
+            uint32_t const limit = (bound - base < kChunkSlots) ? (bound - base) : kChunkSlots;
+            for (uint32_t i = 0; i < limit; ++i)
+            {
+                Epoch const w = chunk->m_slots[i].m_watermark.load(std::memory_order_acquire);
+                if (w < safe)
+                {
+                    safe = w;
+                    blocker = base + i;
+                }
+            }
+            base += kChunkSlots;
+            if (base < bound) [[unlikely]]
+            {
+                chunk = chunk->m_next.load(std::memory_order_acquire);
+            }
+        }
+
+        if (blockerSlotOut)
+        {
+            *blockerSlotOut = blocker;
+        }
+        return safe;
+    }
+};
+
+WatermarkTable s_watermarkTable;
+
+} // end anonymous namespace
+
+std::atomic<Epoch>* AcquireWatermarkSlot(Epoch initial, uint32_t* slotIndexOut)
+{
+    return s_watermarkTable.Acquire(initial, slotIndexOut);
+}
+
+void ReleaseWatermarkSlot(uint32_t slotIndex) noexcept
+{
+    s_watermarkTable.Release(slotIndex);
+}
+
+} // end namespace detail
+
 Manager* GetManager()
 {
     return t_manager;
@@ -130,6 +315,53 @@ void ApplicationPinHeap::RemoveSlow(State* node)
 #endif
 }
 
+void ApplicationPinHeap::IncreaseKeySlow(State* node, Epoch newer)
+{
+    assert(node != nullptr && node->ApplicationLinked());
+    assert(node->m_appChild != nullptr);
+    assert(newer > node->application);
+
+    State* children = node->m_appChild;
+    node->m_appChild = nullptr;
+
+    if (node == m_root)
+    {
+        node->application = newer;
+        State* sub = MergePairs(children);
+        sub->m_appPrev = nullptr;
+        m_root = Meld(node, sub);
+        m_root->m_appPrev = nullptr;
+        return;
+    }
+
+    // Unlink node from its parent or left sibling; parent <= old < newer already held, while
+    // node's detached children may contain keys < newer and are re-merged with node below.
+    //
+    if (node->m_appPrev->m_appChild == node)
+    {
+        node->m_appPrev->m_appChild = node->m_appNext;
+    }
+    else
+    {
+        node->m_appPrev->m_appNext = node->m_appNext;
+    }
+    if (node->m_appNext)
+    {
+        node->m_appNext->m_appPrev = node->m_appPrev;
+    }
+
+    node->m_appNext = nullptr;
+    node->m_appPrev = nullptr;
+    node->application = newer;
+
+    State* sub = MergePairs(children);
+    sub->m_appPrev = nullptr;
+    State* combined = Meld(node, sub);
+    combined->m_appPrev = nullptr;
+    m_root = Meld(m_root, combined);
+    m_root->m_appPrev = nullptr;
+}
+
 bool ApplicationPinHeap::Validate() const
 {
     if (!m_root)
@@ -223,19 +455,15 @@ Manager::~Manager()
 {
     assert(m_managedPinHead == nullptr &&
            "epoch::Manager destroyed with live managed application pins");
-    // Reset both watermarks so SafeEpoch() doesn't block on a dead manager.
-    //
-    m_cooperator->m_epochWatermark.store(Epoch::Alive(), std::memory_order_release);
-
     // Alive() is not the minimum over the pins that other Managers or contexts still hold, so
     // the next traversal on this cooperator must not trust it.
     //
     m_cooperator->m_epochExact = Epoch::Unpinned();
 
-    if (m_externalWatermark)
-    {
-        m_externalWatermark->store(Epoch::Alive(), std::memory_order_release);
-    }
+    // Reset published watermarks (cooperator, table slot, and external) so SafeEpoch() does not
+    // block on a dead manager.
+    //
+    Store(Epoch::Alive());
 }
 
 void Manager::SetExternalWatermark(std::atomic<Epoch>* wm)
@@ -282,14 +510,15 @@ void Manager::PublishWatermark()
 
 void Manager::Store(Epoch value)
 {
-    // Always write to m_epochWatermark so SafeEpoch() (which reads m_epochWatermark
-    // via the cooperator registry) returns correct values even in mixed mode. Without
-    // this, a no-arg Reclaim() on an externally managed cooperator would see Alive() for
-    // all externally managed watermarks and reclaim everything — use-after-free.
+    // Publish with a single release store directly into the active watermark slot (which points to
+    // the cooperator's contiguous global-table line while launched, or to m_epochWatermark before
+    // Launch / after teardown), keeping Enter/Exit/Pin/Unpin down to one STLR on AArch64 and one
+    // MOV on x86-64.
     //
-    m_cooperator->m_epochWatermark.store(value, std::memory_order_release);
+    m_cooperator->m_epochWatermarkSlot.load(std::memory_order_relaxed)->store(
+        value, std::memory_order_release);
 
-    if (m_externalWatermark)
+    if (m_externalWatermark) [[unlikely]]
     {
         m_externalWatermark->store(value, std::memory_order_release);
     }
@@ -400,6 +629,37 @@ void Manager::Pin(Context* ctx, Epoch epoch)
         perf::Counter::EpochPin);
 }
 
+void Manager::AdvancePin(Epoch newer)
+{
+    assert(t_manager == this && "epoch::Manager not set for this cooperator; was bootstrap skipped?");
+    AdvancePin(Self(), newer);
+}
+
+// Unlike Pin() from Unpinned() (where the pre-store watermark can be Alive() > newer, requiring
+// a seq_cst store-load fence so subsequent pointer loads cannot speculate ahead of the pin),
+// AdvancePin transitions monotonically from old <= newer < Alive() to newer. Both the pre-store
+// watermark (<= old <= newer) and the post-store watermark (<= newer) block reclamation of every
+// epoch >= newer, while PublishWatermark()'s release store orders all prior reads of [old, newer)
+// objects before any reclaimer's acquire load can observe the raised horizon.
+//
+void Manager::AdvancePin(Context* ctx, Epoch newer)
+{
+    assert(ctx != nullptr && "epoch::Manager::AdvancePin requires a non-null context");
+    Epoch const old = ctx->m_epochState.application;
+    assert(!old.IsUnpinned()
+           && "application epoch is not pinned; call Pin before AdvancePin");
+    assert(newer >= old && "AdvancePin requires newer >= current pinned epoch");
+    assert(newer <= m_current && "cannot advance pin to a future epoch");
+    if (newer == old)
+    {
+        return;
+    }
+    m_cooperator->m_applicationPins.IncreaseKey(&ctx->m_epochState, newer);
+    PublishWatermark();
+    COOP_PERF_INC(m_cooperator->GetPerfCounters(),
+        perf::Counter::EpochPin);
+}
+
 void Manager::Unpin()
 {
     assert(t_manager == this && "epoch::Manager not set for this cooperator; was bootstrap skipped?");
@@ -444,6 +704,23 @@ void Manager::Pin(ManagedPin& pin, Epoch epoch)
     PublishWatermark();
     std::atomic_thread_fence(std::memory_order_seq_cst);
     COOP_PERF_INC(Cooperator::thread_cooperator->GetPerfCounters(),
+        perf::Counter::EpochPin);
+}
+
+void Manager::AdvancePin(ManagedPin& pin, Epoch newer)
+{
+    assert(t_manager == this && "epoch::Manager not set for this cooperator; was bootstrap skipped?");
+    assert(pin.m_owner == this && "managed pin belongs to another manager or is unpinned");
+    assert(newer >= pin.m_epoch && "AdvancePin requires newer >= current pinned epoch");
+    assert(newer <= m_current && "cannot advance pin to a future epoch");
+    if (newer == pin.m_epoch)
+    {
+        return;
+    }
+
+    pin.m_epoch = newer;
+    PublishWatermark();
+    COOP_PERF_INC(m_cooperator->GetPerfCounters(),
         perf::Counter::EpochPin);
 }
 
@@ -514,6 +791,11 @@ Manager::PinSnapshot Manager::SnapshotPins()
 
 Epoch Manager::SafeEpoch()
 {
+    return SafeEpoch(nullptr);
+}
+
+Epoch Manager::SafeEpoch(uint32_t* blockerSlotOut)
+{
     // EBR reclaim handshake: callers physically unlink with release stores
     // before scanning. Paired with the reader's post-pin fence, this forbids
     // the store-buffering outcome where the reader obtains the old pointer
@@ -521,29 +803,55 @@ Epoch Manager::SafeEpoch()
     //
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
-    // Read the published watermark from every cooperator in the registry. Each watermark is
-    // the minimum pinned epoch across all contexts on that cooperator, or Alive() if none
-    // are pinned. We take the global minimum — reclamation is blocked by the oldest reader
-    // anywhere in the system.
+    // Scan the contiguous lock-free watermark table across all launched cooperators. Each slot
+    // carries the minimum pinned epoch on its cooperator, or Alive() when unpinned or vacant.
     //
-    Epoch safe = Epoch::Alive();
+    Epoch safe = detail::s_watermarkTable.ScanMin(blockerSlotOut);
 
-    Cooperator::VisitRegistry([&](Cooperator* co) -> bool
+    if (m_cooperator->m_epochWatermarkSlotIdx == UINT32_MAX) [[unlikely]]
     {
-        Epoch w = co->m_epochWatermark.load(std::memory_order_acquire);
-        if (w < safe)
+        Epoch const local = m_cooperator->GetEpochWatermark();
+        if (local < safe)
         {
-            safe = w;
+            safe = local;
+            if (blockerSlotOut)
+            {
+                *blockerSlotOut = UINT32_MAX;
+            }
         }
-        return true;
-    });
+    }
 
     return safe;
 }
 
 size_t Manager::Reclaim()
 {
-    Epoch safe = SafeEpoch();
+    if (!m_retireHead)
+    {
+        return 0;
+    }
+
+    // The retire FIFO is monotonically ordered by m_retiredAt, so m_retireHead holds the oldest
+    // queued retirement. Any active watermark <= oldest forces SafeEpoch() <= oldest and leaves
+    // zero entries eligible. Probing the local cooperator's watermark and the last observed
+    // blocker slot first skips the seq_cst fence and cross-core scan during futile polls while
+    // preserving the full SafeEpoch() handshake whenever reclamation can proceed.
+    //
+    Epoch const oldest = m_retireHead->m_retiredAt;
+    if (m_cooperator->m_epochWatermarkSlot.load(std::memory_order_relaxed)->load(
+            std::memory_order_relaxed) <= oldest)
+    {
+        return 0;
+    }
+    if (m_lastBlockerSlot != UINT32_MAX &&
+        detail::s_watermarkTable.Peek(m_lastBlockerSlot) <= oldest)
+    {
+        return 0;
+    }
+
+    uint32_t blocker = UINT32_MAX;
+    Epoch const safe = SafeEpoch(&blocker);
+    m_lastBlockerSlot = blocker;
     return Reclaim(safe);
 }
 

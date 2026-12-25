@@ -335,6 +335,15 @@ Cooperator::~Cooperator()
         close(m_submitFd);
     }
 
+    if (m_epochWatermarkSlotIdx != UINT32_MAX)
+    {
+        auto* slot = m_epochWatermarkSlot.load(std::memory_order_relaxed);
+        m_epochWatermark.store(slot->load(std::memory_order_relaxed), std::memory_order_release);
+        m_epochWatermarkSlot.store(&m_epochWatermark, std::memory_order_release);
+        epoch::detail::ReleaseWatermarkSlot(m_epochWatermarkSlotIdx);
+        m_epochWatermarkSlotIdx = UINT32_MAX;
+    }
+
     // The run loop already removed us on exit (the common path); a cooperator destroyed without
     // running never registered. Disconnected() is debug-only now, so check membership by walking the
     // registry -- O(n) in the (small) cooperator count, paid once at teardown.
@@ -827,9 +836,17 @@ void Cooperator::Launch()
         std::lock_guard<std::mutex> lock(s_registryMutex);
         refused = s_registryShutdown.load(detail::kLoadFlag);
         if (refused)
+        {
             Shutdown();
+        }
         else
+        {
+            auto* slot = epoch::detail::AcquireWatermarkSlot(
+                m_epochWatermark.load(std::memory_order_relaxed),
+                &m_epochWatermarkSlotIdx);
+            m_epochWatermarkSlot.store(slot, std::memory_order_release);
             s_registry.Push(this);
+        }
     }
     if (refused)
     {
@@ -1180,6 +1197,15 @@ void Cooperator::Launch()
     // Signal any SubmitSync callers that arrived after the loop exited
     //
     DrainRemainingSubmissions();
+
+    if (m_epochWatermarkSlotIdx != UINT32_MAX)
+    {
+        auto* slot = m_epochWatermarkSlot.load(std::memory_order_relaxed);
+        m_epochWatermark.store(slot->load(std::memory_order_relaxed), std::memory_order_release);
+        m_epochWatermarkSlot.store(&m_epochWatermark, std::memory_order_release);
+        epoch::detail::ReleaseWatermarkSlot(m_epochWatermarkSlotIdx);
+        m_epochWatermarkSlotIdx = UINT32_MAX;
+    }
 
     {
         std::lock_guard<std::mutex> lock(s_registryMutex);

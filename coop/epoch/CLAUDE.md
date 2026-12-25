@@ -29,10 +29,11 @@ each holding an epoch value or zero (`Epoch::Unpinned()`):
   manager-local current counters are not a shared numeric epoch domain.
 
 - `application` — long-lived, managed explicitly by the application. Held for the duration
-  of a transaction or snapshot. Set to an epoch supplied by the caller (`Pin`), cleared by
-  `Unpin`. Coop internals never touch this slot. Applications that need snapshot ownership
-  decoupled from any single `Context` lifetime use an intrusive `ManagedPin` registered on
-  `Manager` instead.
+  of a transaction or snapshot. Set to an epoch supplied by the caller (`Pin`), monotonically
+  raised in place when refreshing a session's snapshot (`AdvancePin`), and cleared by `Unpin`.
+  Coop internals never touch this slot. Applications that need snapshot ownership decoupled
+  from any single `Context` lifetime use an intrusive `ManagedPin` registered on `Manager`
+  (`Pin`, `AdvancePin` / `ManagedPin::Advance`, `Unpin`).
 
 A cooperator may host hundreds or thousands of parked contexts whose stack segments are cold in
 cache, while only active pins constrain reclamation. Active context pins are therefore tracked
@@ -41,10 +42,11 @@ intrusively on `Cooperator` rather than discovered by walking `m_contexts`:
 - `Cooperator::m_activeTraversalPins` counts live context traversals. Because every traversal pins
   `Epoch{1}`, a non-zero count immediately fixes the cooperator's minimum at `Epoch{1}`.
 - `Cooperator::m_applicationPins` (`ApplicationPinHeap`) is an intrusive pairing heap threaded
-  through `State` and keyed by `State::application`. `Insert` (`Pin`), `MinEpoch`
-  (`PublishWatermark`, `SnapshotPins`), and `Count` (`SnapshotPins`) are $O(1)$; `Remove`
-  (`Unpin`, or `~Context` of a context dying while pinned) is amortized $O(\log K)$ in the number
-  of actively pinned contexts $K$, never touching unpinned contexts and never allocating.
+  through `State` and keyed by `State::application`. `Insert` (`Pin`), `IncreaseKey`
+  (`AdvancePin` on a sole pin or leaf), `MinEpoch` (`PublishWatermark`, `SnapshotPins`), and
+  `Count` (`SnapshotPins`) are $O(1)$; `Remove` (`Unpin`, or `~Context` of a context dying while
+  pinned) and non-leaf `IncreaseKey` are amortized $O(\log K)$ in the number of actively pinned
+  contexts $K$, never touching unpinned contexts and never allocating.
 - `Manager::m_managedPinHead` links only actively pinned `ManagedPin` instances owned by that
   `Manager`.
 
@@ -78,6 +80,19 @@ Reclamation condition: `entry->m_retiredAt < SafeEpoch()`. Strict less-than mean
 retired at epoch E is not freed while any context is pinned at epoch E — it may still be
 reading an object that was live at E.
 
+Because periodic drain loops often poll `Reclaim()` when nothing is eligible, `Manager::Reclaim()`
+short-circuits before paying `SafeEpoch()`'s `seq_cst` fence and cross-core scan when:
+
+1. `m_retireHead == nullptr` (nothing retired),
+2. the owning cooperator's own watermark is $\le \text{m\_retireHead->m\_retiredAt}$, or
+3. the witness slot `m_lastBlockerSlot` recorded on the most recent full scan still holds a
+   watermark $\le \text{m\_retireHead->m\_retiredAt}$ (`relaxed` probe).
+
+Because the retire FIFO is monotonically ordered by `m_retiredAt`, any active pin at or below
+`m_retireHead->m_retiredAt` forces `SafeEpoch()` at or below that oldest entry and guarantees zero
+reclaimable items. Returning `0` on a witness hit never authorizes a free; actual reclamation
+always runs the full `SafeEpoch()` fence and table scan.
+
 ### Manager lifecycle
 
 One `Manager` instance per cooperator, created and owned by the application (not the
@@ -107,24 +122,33 @@ manager.Reclaim();                    // may now free node if retired
 
 ## Multi-cooperator support
 
-`SafeEpoch` reads `m_epochWatermark` from every cooperator in the global registry via
-`Cooperator::VisitRegistry`. Each watermark is an `std::atomic<Epoch>` stored in the
-`Cooperator` struct itself, published by `Manager::PublishWatermark()`.
+Each running cooperator claims a dedicated 64-byte cache-line-aligned slot in the process-wide
+lock-free `detail::WatermarkTable` on `Cooperator::Launch()` entry and releases it (resetting the
+slot to `Epoch::Alive()`) on `Launch()` exit. `SafeEpoch()` scans `0 .. m_activeBound - 1` across
+contiguous slots with `acquire` loads — no mutexes and no pointer chasing across `Cooperator`
+instances. An inline root chunk covers up to 64 concurrent cooperators without heap allocation;
+overflow chunks of 64 slots link lazily via atomic CAS if more than 64 cooperators run at once and
+remain live for the process lifetime so scans stay wait-free.
 
 ### Watermark publish protocol
 
 `PublishWatermark()` recomputes and publishes the local cooperator's minimum pinned epoch after
-every application pin change (`Pin`, `Unpin`, and the `ManagedPin` overloads) and on any `Exit`
-that cannot take a direct fast path:
+every application pin change (`Pin`, `AdvancePin`, `Unpin`, and the `ManagedPin` overloads) and on
+any `Exit` that cannot take a direct fast path:
 
 1. If `m_cooperator->m_activeTraversalPins > 0`, the minimum is `Epoch{1}`.
 2. Otherwise start from `m_cooperator->m_applicationPins.MinEpoch()` ($O(1)$ pairing-heap root,
    or `Epoch::Alive()` when empty) and take the minimum across `m_managedPinHead`.
 3. Record `m_epochExact` (when publishing from the cooperator's own `Manager`; clear to
-   `Unpinned()` otherwise) and `release`-store the watermark into `Cooperator::m_epochWatermark`
-   (plus `m_externalWatermark` when attached).
-4. On reader entry (`Enter` and `Pin`), execute a `seq_cst` fence after publishing so the pin is
-   globally ordered before any subsequent structure-pointer load.
+   `Unpinned()` otherwise) and `release`-store the watermark into `Cooperator::m_epochWatermark`,
+   the cooperator's `WatermarkTable` slot, and `m_externalWatermark` when attached.
+4. On fresh reader entry (`Enter` and `Pin` from `Unpinned()`), execute a `seq_cst` fence after
+   publishing so the pin is globally ordered before any subsequent structure-pointer load.
+5. On monotonic snapshot refresh (`AdvancePin` from `old` to `newer` with `old <= newer < Alive()`),
+   no `seq_cst` fence is required and no transient `Alive()` value is published: both the pre-store
+   watermark ($\le \text{old} \le \text{newer}$) and the post-store watermark ($\le \text{newer}$)
+   block reclamation of every epoch $\ge \text{newer}$, while the `release` store orders all prior
+   reads of `[old, newer)` data before any reclaimer's `acquire` load observes the raised horizon.
 
 `Enter` increments `m_activeTraversalPins`, publishes `Epoch{1}` directly without consulting the
 heap or managed pins, and executes the `seq_cst` entry fence. Every watermark update and
@@ -195,11 +219,13 @@ A: watermark.load(acquire)  → sees E
 
 ### SafeEpoch
 
-O(cooperators) atomic reads. Returns the global minimum across all cooperator watermarks.
-A cooperator whose Manager has been destroyed resets its watermark to `Alive()` in `~Manager`.
-`SafeEpoch` executes a `seq_cst` fence after the caller's physical unlink and before loading
-watermarks. Together with the post-pin reader fence, this closes the unsignalled store-buffering
-race: the reader cannot obtain the pre-unlink pointer while the reclaimer also misses its pin.
+Wait-free $O(\text{active slots})$ contiguous `acquire` loads over `detail::WatermarkTable`.
+Returns the global minimum across all launched cooperators (plus the calling cooperator's local
+watermark if unlaunched). Unoccupied slots and cooperators whose `Manager` has been destroyed hold
+`Epoch::Alive()`. `SafeEpoch` executes a `seq_cst` fence after the caller's physical unlink and
+before scanning watermarks. Together with the post-pin reader fence, this closes the unsignalled
+store-buffering race: the reader cannot obtain the pre-unlink pointer while the reclaimer also
+misses its pin.
 
 ### State fields
 

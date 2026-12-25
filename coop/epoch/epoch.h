@@ -61,6 +61,10 @@ struct ManagedPin
     bool IsPinned() const { return m_owner != nullptr; }
     Epoch PinnedEpoch() const { return m_epoch; }
 
+    // Monotonically advance an active managed pin to a newer epoch through its owning Manager.
+    //
+    void Advance(Epoch newer);
+
 private:
     friend struct Manager;
     ManagedPin* m_next{nullptr};
@@ -133,6 +137,15 @@ struct Manager
     void Pin(Epoch epoch);
     void Pin(Context* ctx, Epoch epoch);
 
+    // Monotonically advance an active application pin to a newer epoch (>= current pin,
+    // <= Current()) without transiently unpinning or issuing a store-load seq_cst fence.
+    // Because both the old and new watermark values are <= newer, any concurrent reclaimer
+    // observes a watermark <= newer before and after the release store, keeping epochs >= newer
+    // protected while ordering prior reads of [old, newer) data before the raised horizon.
+    //
+    void AdvancePin(Epoch newer);
+    void AdvancePin(Context* ctx, Epoch newer);
+
     // Unpin the calling context's application slot.
     //
     void Unpin();
@@ -148,6 +161,7 @@ struct Manager
     // the intrusive ManagedPin storage and must keep it alive until Unpin().
     //
     void Pin(ManagedPin& pin, Epoch epoch);
+    void AdvancePin(ManagedPin& pin, Epoch newer);
     void Unpin(ManagedPin& pin);
 
     // ---- Retirement ----
@@ -230,6 +244,11 @@ private:
     //
     void Store(Epoch value);
 
+    // Full seq_cst fence + lock-free watermark-table scan, recording the slot index that
+    // achieved the global minimum when non-null.
+    //
+    Epoch SafeEpoch(uint32_t* blockerSlotOut);
+
     Epoch m_current{Epoch{1}};  // starts at 1; Epoch::Unpinned() (0) means "not pinned"
 
     // Back-pointer to the owning cooperator. Set in the Manager constructor from
@@ -264,7 +283,30 @@ private:
     size_t          m_retireCount{0};
     RetireObserver  m_retireObserver{nullptr};
     void*           m_retireObserverArg{nullptr};
+
+    // Slot index in the global watermark table that most recently held SafeEpoch() at or below
+    // the oldest queued retirement, or UINT32_MAX when none is cached. Allows Reclaim() to probe
+    // that single witness slot before paying a seq_cst fence and full table scan.
+    //
+    uint32_t        m_lastBlockerSlot{UINT32_MAX};
 };
+
+inline void ManagedPin::Advance(Epoch newer)
+{
+    assert(m_owner != nullptr && "cannot advance an unpinned ManagedPin");
+    m_owner->AdvancePin(*this, newer);
+}
+
+namespace detail
+{
+
+// Internal cooperator-lifecycle hooks for the lock-free global watermark table scanned by
+// Manager::SafeEpoch(). Acquired on Cooperator::Launch() entry and released on exit.
+//
+std::atomic<Epoch>* AcquireWatermarkSlot(Epoch initial, uint32_t* slotIndexOut);
+void ReleaseWatermarkSlot(uint32_t slotIndex) noexcept;
+
+} // end namespace detail
 
 // ---- Thread-local manager access ----
 

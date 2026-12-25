@@ -433,7 +433,8 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     epoch::Epoch GetEpochWatermark() const
     {
-        return m_epochWatermark.load(std::memory_order_acquire);
+        return m_epochWatermarkSlot.load(std::memory_order_acquire)->load(
+            std::memory_order_acquire);
     }
 
     const char* GetName() const { return m_name; }
@@ -685,6 +686,14 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     size_t                              m_activeTraversalPins{0};
     epoch::ApplicationPinHeap           m_applicationPins{};
+
+    // Dedicated cache-line-isolated slot in epoch::detail::WatermarkTable held for the duration
+    // of Launch(). Updated alongside m_epochWatermark so SafeEpoch() scans a contiguous lock-free
+    // table rather than acquiring s_registryMutex and chasing Cooperator addresses. Fits within
+    // the remaining bytes of the m_epochWatermark cache line.
+    //
+    std::atomic<std::atomic<epoch::Epoch>*> m_epochWatermarkSlot{&m_epochWatermark};
+    uint32_t                                m_epochWatermarkSlotIdx{UINT32_MAX};
 
     // Per-cooperator epoch manager. Constructed with this* so it can be a member even before
     // thread_cooperator is set. Declared after m_epochWatermark so its destructor (which resets

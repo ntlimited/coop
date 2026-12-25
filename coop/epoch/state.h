@@ -171,12 +171,33 @@ struct ApplicationPinHeap
         RemoveSlow(node);
     }
 
+    // Monotonically raise an already-linked node's application pin key without unlinking on
+    // the sole-pin or leaf fast path. Preserves min-heap order in O(1) when the node has no
+    // children (parent <= old <= newer) and amortized O(log K) otherwise.
+    //
+    void IncreaseKey(State* node, Epoch newer)
+    {
+        assert(node != nullptr && node->ApplicationLinked());
+        assert(newer >= node->application);
+        if (!node->m_appChild) [[likely]]
+        {
+            node->application = newer;
+            return;
+        }
+        if (newer == node->application)
+        {
+            return;
+        }
+        IncreaseKeySlow(node, newer);
+    }
+
     // Heap-order, back-link, and count check. A test/debug helper, not used on any hot path.
     //
     bool Validate() const;
 
 private:
     void RemoveSlow(State* node);
+    void IncreaseKeySlow(State* node, Epoch newer);
     static State* Meld(State* a, State* b)
     {
         if (!a) return b;

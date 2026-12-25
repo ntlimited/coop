@@ -576,4 +576,305 @@ TEST(SendInactivityClockTest, NoProgressExpiresAtTheBudget)
     simulatedNowUs.fetch_add(1);
     EXPECT_EQ(progress.Prepare(timeout), -ETIMEDOUT);
 }
+
+TEST(WsSimdTest, XorMask4AllAlignmentsOffsetsAndLengths)
+{
+    constexpr uint8_t kMask[4] = {0x37, 0xfa, 0x21, 0x3d};
+    constexpr uint8_t kZeroMask[4] = {0x00, 0x00, 0x00, 0x00};
+
+    alignas(64) uint8_t actualBuf[64 + 520 + 64];
+    alignas(64) uint8_t expectedBuf[520];
+
+    auto testLength = [&](size_t align, size_t maskOffset, size_t len)
+    {
+        std::memset(actualBuf, 0xCC, sizeof(actualBuf));
+        uint8_t* span = actualBuf + 16 + align;
+        for (size_t i = 0; i < len; ++i)
+        {
+            uint8_t const b = static_cast<uint8_t>((i * 131u + align * 17u + maskOffset) & 0xffu);
+            span[i] = b;
+            expectedBuf[i] = static_cast<uint8_t>(b ^ kMask[(maskOffset + i) & 3]);
+        }
+
+        size_t const nextOffset = coop::ws::detail::XorMask4(span, len, kMask, maskOffset);
+        ASSERT_EQ(nextOffset, (maskOffset + len) & 3);
+        ASSERT_EQ(std::memcmp(span, expectedBuf, len), 0);
+
+        // Canary bytes around the unaligned span must never be clobbered.
+        //
+        ASSERT_EQ(span[-1], 0xCCu);
+        ASSERT_EQ(span[len], 0xCCu);
+    };
+
+    for (size_t align = 0; align < 16; ++align)
+    {
+        for (size_t maskOffset = 0; maskOffset < 4; ++maskOffset)
+        {
+            for (size_t len = 0; len <= 257; ++len)
+            {
+                testLength(align, maskOffset, len);
+            }
+            for (size_t len : {size_t(511), size_t(512), size_t(513)})
+            {
+                testLength(align, maskOffset, len);
+            }
+        }
+    }
+
+    // Zero-mask fast path updates rolling phase without mutating payload bytes.
+    //
+    uint8_t sample[73];
+    for (size_t i = 0; i < sizeof(sample); ++i) sample[i] = static_cast<uint8_t>(i ^ 0x5Au);
+    uint8_t copy[73];
+    std::memcpy(copy, sample, sizeof(sample));
+    EXPECT_EQ(coop::ws::detail::XorMask4(sample, sizeof(sample), kZeroMask, 2), (2 + 73) & 3);
+    EXPECT_EQ(std::memcmp(sample, copy, sizeof(sample)), 0);
+}
+
+TEST(WsSimdTest, XorMask4ArbitraryChunkSplitsMatchSinglePass)
+{
+    constexpr uint8_t kMask[4] = {0x9b, 0x4e, 0xc3, 0x71};
+    std::vector<uint8_t> single(600);
+    for (size_t i = 0; i < single.size(); ++i)
+    {
+        single[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xffu);
+    }
+    std::vector<uint8_t> chunked = single;
+
+    size_t const expectedEnd = coop::ws::detail::XorMask4(single.data(), single.size(), kMask, 1);
+
+    constexpr size_t kChunks[] = {1, 2, 3, 5, 7, 13, 17, 31, 63, 64, 65, 129};
+    size_t pos = 0;
+    size_t phase = 1;
+    size_t idx = 0;
+    while (pos < chunked.size())
+    {
+        size_t const step = std::min(kChunks[idx % std::size(kChunks)], chunked.size() - pos);
+        phase = coop::ws::detail::XorMask4(chunked.data() + pos, step, kMask, phase);
+        pos += step;
+        ++idx;
+    }
+    EXPECT_EQ(phase, expectedEnd);
+    EXPECT_EQ(chunked, single);
+}
+
+TEST(WsParserTest, FragmentedMultiChunkMaskedFramesAcrossStrides)
+{
+    auto frameWithMask = [](Opcode opcode, bool fin, std::string_view data,
+                            uint8_t const mask[4])
+    {
+        std::string result;
+        result += static_cast<char>((fin ? 0x80 : 0) | static_cast<unsigned>(opcode));
+        size_t const size = data.size();
+        if (size <= 125)
+        {
+            result += static_cast<char>(0x80 | size);
+        }
+        else
+        {
+            result += static_cast<char>(0x80 | 126);
+            result += static_cast<char>(size >> 8);
+            result += static_cast<char>(size);
+        }
+        result.append(reinterpret_cast<char const*>(mask), 4);
+        for (size_t i = 0; i < size; ++i)
+        {
+            result += static_cast<char>(static_cast<uint8_t>(data[i]) ^ mask[i & 3]);
+        }
+        return result;
+    };
+
+    std::string part1(193, '\0');
+    std::string pingPayload(37, '\0');
+    std::string part2(257, '\0');
+    std::string part3(71, '\0');
+    for (size_t i = 0; i < part1.size(); ++i) part1[i] = static_cast<char>('A' + (i % 26));
+    for (size_t i = 0; i < pingPayload.size(); ++i) pingPayload[i] = static_cast<char>('0' + (i % 10));
+    for (size_t i = 0; i < part2.size(); ++i) part2[i] = static_cast<char>(i & 0xff);
+    for (size_t i = 0; i < part3.size(); ++i) part3[i] = static_cast<char>((i * 7) & 0xff);
+
+    constexpr uint8_t m1[4] = {0xa1, 0xb2, 0xc3, 0xd4};
+    constexpr uint8_t m2[4] = {0x55, 0xaa, 0x33, 0xcc};
+    constexpr uint8_t m3[4] = {0x0f, 0xf0, 0x81, 0x18};
+    constexpr uint8_t m4[4] = {0x7e, 0x2d, 0x99, 0x4b};
+
+    std::string const wire = frameWithMask(Opcode::Binary, false, part1, m1)
+                           + frameWithMask(Opcode::Ping, true, pingPayload, m2)
+                           + frameWithMask(Opcode::Continuation, false, part2, m3)
+                           + frameWithMask(Opcode::Continuation, true, part3, m4);
+    std::string const expectedData = part1 + part2 + part3;
+
+    for (size_t recvBuf : {size_t(16), size_t(33), size_t(128)})
+    {
+        for (size_t stride : {size_t(1), size_t(2), size_t(3), size_t(7), size_t(15),
+                              size_t(16), size_t(17), size_t(63), size_t(64), size_t(65)})
+        {
+            SCOPED_TRACE(recvBuf * 1000 + stride);
+            Script script{wire};
+            script.stride = stride;
+            Owned<Ws> ws(script, recvBuf);
+
+            std::string gotData;
+            std::string gotPing;
+            bool sawFinData = false;
+            while (auto* f = ws->NextFrame())
+            {
+                if (f->IsPing())
+                {
+                    gotPing.append(static_cast<char const*>(f->data), f->size);
+                }
+                else
+                {
+                    ASSERT_TRUE(f->IsBinary());
+                    gotData.append(static_cast<char const*>(f->data), f->size);
+                    if (f->fin && f->complete)
+                    {
+                        sawFinData = true;
+                    }
+                }
+            }
+            EXPECT_TRUE(sawFinData);
+            EXPECT_EQ(gotPing, pingPayload);
+            EXPECT_EQ(gotData, expectedData);
+        }
+    }
+}
+
+TEST(WsSimdTest, IsValidUtf8ExhaustivePairsBoundariesAndChunkCrossings)
+{
+    using coop::ws::detail::IsValidUtf8;
+    using coop::ws::detail::IsValidUtf8Scalar;
+
+    // 1. Every 1-byte sequence (short path and >= 16-byte SIMD path).
+    //
+    for (unsigned b = 0; b < 256; ++b)
+    {
+        char one = static_cast<char>(b);
+        bool const expected = IsValidUtf8Scalar(&one, 1);
+        ASSERT_EQ(IsValidUtf8(&one, 1), expected);
+
+        std::string padded(32, 'a');
+        padded[15] = one;
+        ASSERT_EQ(IsValidUtf8(padded), IsValidUtf8Scalar(padded.data(), padded.size()));
+    }
+
+    // 2. Every 2-byte pair in [0..255] x [0..255] across both short (<16B) and SIMD (>=16B,
+    //    straddling the 16-byte vector boundary at offset 15..16!) paths.
+    //
+    std::string simdBuf(32, 'x');
+    for (unsigned b0 = 0; b0 < 256; ++b0)
+    {
+        for (unsigned b1 = 0; b1 < 256; ++b1)
+        {
+            char pair[2] = {static_cast<char>(b0), static_cast<char>(b1)};
+            bool const expected = IsValidUtf8Scalar(pair, 2);
+            ASSERT_EQ(IsValidUtf8(pair, 2), expected);
+
+            simdBuf[15] = pair[0];
+            simdBuf[16] = pair[1];
+            ASSERT_EQ(IsValidUtf8(simdBuf), expected);
+        }
+    }
+
+    // 3. RFC 3629 code-point boundaries, overlongs, surrogates, and > U+10FFFF placed at
+    //    every offset 0..80 inside a 96-byte buffer (crossing 16B and 64B chunk edges) and
+    //    right at EOF.
+    //
+    struct Case
+    {
+        std::string_view seq;
+        bool valid;
+    };
+
+    constexpr Case kCases[] = {
+        {std::string_view("\x00", 1), true},             // U+0000
+        {"\x7f", true},                                  // U+007F
+        {"\xc0\x80", false},                             // overlong NUL
+        {"\xc1\xbf", false},                             // overlong 2-byte max
+        {"\xc2\x80", true},                              // U+0080 min 2-byte
+        {"\xdf\xbf", true},                              // U+07FF max 2-byte
+        {"\xe0\x80\x80", false},                         // overlong 3-byte
+        {"\xe0\x9f\xbf", false},                         // overlong 3-byte boundary
+        {"\xe0\xa0\x80", true},                          // U+0800 min 3-byte
+        {"\xed\x9f\xbf", true},                          // U+D7FF before surrogates
+        {"\xed\xa0\x80", false},                         // U+D800 min surrogate
+        {"\xed\xaf\xbf", false},                         // U+DBFF high surrogate
+        {"\xed\xb0\x80", false},                         // U+DC00 low surrogate
+        {"\xed\xbf\xbf", false},                         // U+DFFF max surrogate
+        {"\xee\x80\x80", true},                          // U+E000 after surrogates
+        {"\xef\xbf\xbf", true},                          // U+FFFF max 3-byte
+        {"\xf0\x80\x80\x80", false},                     // overlong 4-byte
+        {"\xf0\x8f\xbf\xbf", false},                     // overlong 4-byte boundary
+        {"\xf0\x90\x80\x80", true},                      // U+10000 min 4-byte
+        {"\xf4\x8f\xbf\xbf", true},                      // U+10FFFF max Unicode
+        {"\xf4\x90\x80\x80", false},                     // U+110000 out of range
+        {"\xf4\xbf\xbf\xbf", false},                     // 0xF4 high cont out of range
+        {"\xf5\x80\x80\x80", false},                     // 0xF5 invalid lead
+        {"\xff\xbf\xbf\xbf", false},                     // 0xFF invalid lead
+        {"\xc2\xa2\x80", false},                         // 2-byte + extra cont
+        {"\xe2\x82\xac\x80", false},                     // 3-byte + extra cont
+        {"\xf0\x9f\x8c\x8d\x80", false},                 // 4-byte + extra cont
+    };
+
+    for (auto const& tc : kCases)
+    {
+        EXPECT_EQ(IsValidUtf8Scalar(tc.seq.data(), tc.seq.size()), tc.valid);
+        EXPECT_EQ(IsValidUtf8(tc.seq), tc.valid);
+
+        for (size_t offset = 0; offset <= 80; ++offset)
+        {
+            // Surrounded by ASCII (including 64-byte trailing ASCII fast-skip run!).
+            //
+            std::string surrounded(offset, 'a');
+            surrounded.append(tc.seq);
+            surrounded.append(72, 'z');
+            ASSERT_EQ(IsValidUtf8(surrounded), tc.valid);
+
+            // Placed right at EOF across all tail lengths 0..15.
+            //
+            std::string atEof(offset, 'a');
+            atEof.append(tc.seq);
+            ASSERT_EQ(IsValidUtf8(atEof), tc.valid);
+        }
+
+        // Every strict non-empty prefix of a multi-byte sequence is truncated and MUST fail
+        // both at EOF and when followed by a 16-byte or 64-byte pure-ASCII run.
+        //
+        if (tc.valid && tc.seq.size() > 1)
+        {
+            for (size_t prefixLen = 1; prefixLen < tc.seq.size(); ++prefixLen)
+            {
+                std::string_view truncated = tc.seq.substr(0, prefixLen);
+                for (size_t offset = 0; offset <= 70; ++offset)
+                {
+                    std::string eofTrunc(offset, 'a');
+                    eofTrunc.append(truncated);
+                    ASSERT_FALSE(IsValidUtf8(eofTrunc));
+
+                    std::string asciiAfterTrunc(offset, 'a');
+                    asciiAfterTrunc.append(truncated);
+                    asciiAfterTrunc.append(70, 'b');
+                    ASSERT_FALSE(IsValidUtf8(asciiAfterTrunc));
+                }
+            }
+        }
+    }
+
+    // 4. End-to-end Close(code, reason) exercising >= 16-byte SIMD UTF-8 validation.
+    //
+    {
+        Script okScript;
+        Owned<Ws> okWs(okScript);
+        std::string validReason = "graceful shutdown \xe2\x82\xac \xf0\x9f\x8c\x8d complete";
+        EXPECT_TRUE(okWs->Close(1000, validReason));
+        EXPECT_FALSE(okScript.sent.empty());
+
+        Script badScript;
+        Owned<Ws> badWs(badScript);
+        std::string invalidReason(31, 'a');
+        invalidReason.append("\xed\xa0\x80"); // surrogate crossing bytes 31..33
+        EXPECT_FALSE(badWs->Close(1000, invalidReason));
+        EXPECT_TRUE(badScript.sent.empty());
+    }
+}
 } // namespace

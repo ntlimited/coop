@@ -10,6 +10,7 @@
 #include <limits>
 
 #include "coop/io/detail/send_progress.h"
+#include "simd_ws.h"
 
 namespace coop
 {
@@ -23,44 +24,7 @@ namespace detail
 //
 inline bool ValidCloseReason(std::string_view reason)
 {
-    size_t pos = 0;
-    while (pos < reason.size())
-    {
-        uint8_t first = static_cast<uint8_t>(reason[pos++]);
-        if (first < 0x80) continue;
-        uint32_t value;
-        uint32_t minimum;
-        size_t continuation;
-        if (first >= 0xc2 && first <= 0xdf)
-        {
-            value = first & 0x1f;
-            minimum = 0x80;
-            continuation = 1;
-        }
-        else if (first >= 0xe0 && first <= 0xef)
-        {
-            value = first & 0x0f;
-            minimum = 0x800;
-            continuation = 2;
-        }
-        else if (first >= 0xf0 && first <= 0xf4)
-        {
-            value = first & 0x07;
-            minimum = 0x10000;
-            continuation = 3;
-        }
-        else return false;
-        if (continuation > reason.size() - pos) return false;
-        while (continuation--)
-        {
-            uint8_t next = static_cast<uint8_t>(reason[pos++]);
-            if ((next & 0xc0) != 0x80) return false;
-            value = (value << 6) | (next & 0x3f);
-        }
-        if (value < minimum || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
-            return false;
-    }
-    return true;
+    return IsValidUtf8(reason.data(), reason.size());
 }
 } // namespace detail
 
@@ -497,9 +461,7 @@ Frame* ConnectionImpl<Derived>::DeliverPayloadChunk()
 
     // Unmask in-place (client frames are masked; server recv must unmask).
     //
-    for (size_t i = 0; i < toDeliver; i++)
-        data[i] ^= static_cast<char>(m_maskKey[(m_maskOffset + i) & 3]);
-    m_maskOffset = (m_maskOffset + toDeliver) & 3;
+    m_maskOffset = detail::XorMask4(data, toDeliver, m_maskKey, m_maskOffset);
 
     m_frame.data = data;
     m_frame.size = toDeliver;

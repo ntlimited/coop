@@ -324,6 +324,7 @@ add_executable(coop_tests
     tests/test_http_send_policy.cpp
     tests/test_perf.cpp
     tests/test_alloc.cpp
+    tests/test_stack_pool.cpp
     tests/test_topology.cpp
     tests/test_epoch.cpp
     tests/test_coop_var.cpp
@@ -427,6 +428,9 @@ gtest_discover_tests(coop_http_parser_tests)
 
 add_executable(bench_http_parser benchmarks/bench_http_parser.cpp)
 target_link_libraries(bench_http_parser PRIVATE coop benchmark::benchmark)
+
+add_executable(bench_ws benchmarks/bench_ws.cpp)
+target_link_libraries(bench_ws PRIVATE coop benchmark::benchmark)
 
 add_executable(coop_tls_config_tests tests/test_tls_client_config.cpp)
 target_link_libraries(coop_tls_config_tests PRIVATE coop GTest::gtest_main)

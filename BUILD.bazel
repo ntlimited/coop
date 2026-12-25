@@ -168,6 +168,7 @@ cc_library(
         "tests/test_http_send_policy.cpp",
         "tests/test_perf.cpp",
         "tests/test_alloc.cpp",
+        "tests/test_stack_pool.cpp",
         "tests/test_topology.cpp",
         "tests/test_epoch.cpp",
         "tests/test_coop_var.cpp",
@@ -366,6 +367,14 @@ cc_binary(
 cc_binary(
     name = "bench_http_parser",
     srcs = ["benchmarks/bench_http_parser.cpp"],
+    copts = COOP_COPTS,
+    linkopts = ["-rdynamic"],
+    deps = [":coop", "@google_benchmark//:benchmark"],
+)
+
+cc_binary(
+    name = "bench_ws",
+    srcs = ["benchmarks/bench_ws.cpp"],
     copts = COOP_COPTS,
     linkopts = ["-rdynamic"],
     deps = [":coop", "@google_benchmark//:benchmark"],

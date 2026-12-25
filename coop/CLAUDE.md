@@ -5,22 +5,37 @@ fast paths. For API surface and usage patterns, see the top-level `CLAUDE.md`.
 
 ## StackPool (`stack_pool.h`)
 
-Size-class allocator for context stack segments, owned by `Cooperator`. Eliminates
-`mmap`/`munmap` (debug) or `posix_memalign`/`free` (release) syscalls on the spawn/exit hot path.
+Size-class allocator for context stack segments, owned by `Cooperator` and configured through
+`CooperatorConfiguration::stackPool` (`StackPoolConfiguration`). Eliminates `mmap`/`munmap` and
+`posix_memalign`/`free` syscalls on the spawn/exit hot path while keeping hot stack segments
+packed for DTLB locality.
 
-**Buckets**: 9 power-of-2 sizes from 4KB to 1MB, covering both runtime defaults (16KB / 64KB ASan)
-and larger consumer-configured default stacks (such as 256KB or 512KB). Requests round up via
-`RoundUpStackSize()`; allocations larger than 1MB bypass the pool. Retention caps scale so no
-bucket holds more than 32 segments or 4MB of idle stack memory per cooperator (32 for 4KB–128KB,
-16 for 256KB, 8 for 512KB, 4 for 1MB). Each bucket stores segment pointers in an inline circular
-ring rather than touching dead stack memory.
+**Buckets & retention**: 9 power-of-2 sizes from 4KB to 1MB, covering both runtime defaults
+(16KB / 64KB ASan) and larger explicitly configured stack budgets (such as 256KB or 512KB).
+Requests round up via `RoundUpStackSize()`; allocations larger than 1MB bypass the pool. Default
+retention caps scale so no bucket holds more than 32 segments or 4MB of idle stack memory per
+cooperator (32 for 4KB–128KB, 16 for 256KB, 8 for 512KB, 4 for 1MB). `StackPoolConfiguration`
+exposes `retentionShift` and `maxRetainedBytesPerBucket` to scale per-bucket idle retention up or
+down (up to 512 segments per bucket; caps <= 32 use inline rings with zero constructor heap
+allocation). Each bucket stores segment pointers in a circular ring rather than touching dead
+stack memory.
+
+**2 MiB hugepage arena slabs & guard pages**: In uninstrumented debug builds, `guardPages`
+defaults on so every segment is surrounded by `PROT_NONE` guard pages. In release and ASan
+builds, `guardPages` defaults off and unguarded segments up to 256KB are sub-allocated out of
+lazily mapped 2 MiB-aligned `MADV_HUGEPAGE` slabs (`Slab` metadata lives out-of-line so the
+hugepage itself stays clean and aligned). Slab carving per bucket is bounded to twice its
+retention cap so steady-state working sets share contiguous 2 MiB hugepage TLB entries while
+unbounded concurrency bursts spill to `posix_memalign`/`free`; drained slabs unmap automatically
+once their `liveCount` drops to zero. Release callers can opt all stacks (`guardPages = true`)
+or only large stacks (`guardPageMinStackSize`, e.g. `262144`) into `PROT_NONE` guard pages.
 
 **Allocation path**: `Spawn`/`Launch` call `m_stackPool.Allocate(roundedSize)` — pops the newest
 entry from the ring (LIFO, reusing cache- and TLB-warm pages and unpoisoning once under ASan), or
-falls back to `RawAllocate` (mmap+guard pages in debug, posix_memalign in release).
-`HandleCooperatorResumption(EXITED)` calls `m_stackPool.Free(ptr, size)` — appends `ptr` to the
-ring without dereferencing or unpoisoning it, evicting the oldest entry at the ring head via
-`RawFree` when the bucket is at capacity.
+falls back to `RawAllocate` (guard-page `mmap`, 2 MiB hugepage slab sub-allocation, or
+`posix_memalign`). `HandleCooperatorResumption(EXITED)` calls `m_stackPool.Free(ptr, size)` —
+appends `ptr` to the ring without dereferencing or unpoisoning it, evicting the oldest entry at
+the ring head via `RawFree` when the bucket is at capacity.
 
 Stack sizes in `SpawnConfiguration` are transparently rounded up, so contexts may get slightly
 more stack than requested (strictly better).

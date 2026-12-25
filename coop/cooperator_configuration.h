@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "io/uring_configuration.h"
+#include "stack_pool.h"
 
 namespace coop
 {
@@ -189,6 +190,10 @@ struct CooperatorConfiguration
     // cooperators is still the operating system's to decide.
     //
     uint64_t schedulingSeed = 0;
+
+    // Context stack segment pooling, 2 MiB hugepage slab backing, and optional guard pages.
+    //
+    StackPoolConfiguration stackPool = {};
 };
 
 static const CooperatorConfiguration s_defaultCooperatorConfiguration = {
@@ -203,6 +208,7 @@ static const CooperatorConfiguration s_defaultCooperatorConfiguration = {
     .schedulingMode = SchedulingMode::Default,
     .yieldPolicy = YieldPolicy::Fifo,
     .schedulingSeed = 0,
+    .stackPool = {},
 };
 
 } // end namespace coop

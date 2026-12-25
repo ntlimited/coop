@@ -737,7 +737,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // Large owner-thread pools live in the cold tail ahead of m_localStorage so the scheduler's
     // hot control fields stay compact near the base of Cooperator.
     //
-    StackPool                   m_stackPool;
+    StackPool                   m_stackPool{m_config.stackPool};
     ContinuationPool            m_continuationPool;
 
     // Per-cooperator extensible storage for higher layers without

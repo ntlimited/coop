@@ -1,10 +1,5 @@
 # TODO
 
-## High Priority
-
-- Improve stack allocation pooling configurability for variable stack sizes.
-- Add optional guard-page controls for large stack configurations.
-
 ## Medium Priority
 
 - Improve compiler-facing safety around stack-switching assumptions.

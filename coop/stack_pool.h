@@ -3,25 +3,79 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "detail/asan_fiber.h"
+
 namespace coop
 {
 
+// Per-cooperator tuning for context stack allocation, pooling retention, and guard pages.
+//
+// In uninstrumented debug builds, every stack segment is surrounded by PROT_NONE guard pages
+// by default so stack overflow traps at the exact offending instruction. In release and
+// AddressSanitizer builds, guard pages default off so hot stacks up to 256 KiB pack into
+// 2 MiB-aligned MADV_HUGEPAGE slabs for DTLB locality without per-segment VMA fragmentation.
+// Release deployments with variable or deep call chains can opt all stacks (guardPages = true)
+// or only large stacks (guardPageMinStackSize > 0) back into PROT_NONE guard pages, and scale
+// per-bucket idle retention up or down to match workload concurrency.
+//
+struct StackPoolConfiguration
+{
+#if !defined(NDEBUG) && !COOP_HAVE_ASAN
+    static constexpr bool kDefaultGuardPages = true;
+#else
+    static constexpr bool kDefaultGuardPages = false;
+#endif
+
+    // Surround allocated stack segments with PROT_NONE guard pages via mmap/mprotect.
+    // When guardPageMinStackSize is also non-zero, only stacks >= guardPageMinStackSize
+    // receive guard pages while smaller hot stacks remain slab-allocated.
+    //
+    bool guardPages = kDefaultGuardPages;
+
+    // Minimum stack size (bytes) that receives PROT_NONE guard pages, even when guardPages
+    // is false. 0 disables threshold-based guarding; setting e.g. 262144 guards stacks
+    // >= 256 KiB in release builds while keeping smaller hot stacks in 2 MiB hugepage slabs.
+    //
+    size_t guardPageMinStackSize = 0;
+
+    // Power-of-two multiplier shift applied to both the default per-bucket segment cap (32)
+    // and byte ceiling (4 MiB). 0 preserves defaults; 1 doubles (64 / 8 MiB); 2 quadruples
+    // (128 / 16 MiB). Clamped to 4.
+    //
+    uint8_t retentionShift = 0;
+
+    // Explicit per-bucket idle retention byte ceiling (before retentionShift). 0 selects
+    // the default 4 MiB ceiling. Non-zero scales each bucket's retained segment cap to fit
+    // within (maxRetainedBytesPerBucket << retentionShift), bounded by MAX_RING_CAPACITY.
+    //
+    size_t maxRetainedBytesPerBucket = 0;
+};
+
 // A size-class allocator for context stack segments, owned by Cooperator (single-threaded, no
-// locking required). Caches freed segments to eliminate mmap/munmap (debug) or
-// posix_memalign/free (release) syscalls on the spawn/exit hot path.
+// locking required). Caches freed segments to eliminate mmap/munmap or heap syscalls on the
+// spawn/exit hot path, and packs unguarded segments up to 256 KiB into 2 MiB-aligned
+// MADV_HUGEPAGE arena slabs so steady-state hot stacks share contiguous hugepage TLB entries.
 //
-// Size classes are powers of 2 from 4KB to 1MB, covering both the 16KB/64KB runtime defaults
-// and larger consumer-configured default stacks (such as 256KB or 512KB). Requests round up to
-// the next bucket; requests larger than 1MB bypass the pool.
+// Size classes are powers of 2 from 4KB to 1MB. Requests round up to the next bucket; requests
+// larger than 1MB bypass the pool.
 //
-// Each bucket stores cached pointers in an inline circular ring rather than overlaying links
-// onto dead stack memory: Allocate pops the newest entry (LIFO) to reuse cache- and TLB-warm
-// stack pages, while Free evicts the oldest entry (FIFO) when a bucket reaches its capacity cap
-// without touching or unpoisoning the freed segment.
+// Each bucket stores cached pointers in a circular ring rather than overlaying links onto dead
+// stack memory: Allocate pops the newest entry (LIFO) to reuse cache- and TLB-warm stack pages,
+// while Free evicts the oldest entry (FIFO) when a bucket reaches its capacity cap without
+// touching or unpoisoning the freed segment. Burst allocations above a bucket's slab working-set
+// budget spill to posix_memalign/free, and drained slabs unmap once their live count reaches
+// zero so transient concurrency spikes never pin hugepage arenas indefinitely.
 //
 struct StackPool
 {
+    static constexpr size_t SLAB_SIZE = 2 * 1024 * 1024;
+    static constexpr size_t MAX_SLAB_STACK_SIZE = 256 * 1024;
+
+    explicit StackPool(StackPoolConfiguration const& config = {});
     ~StackPool();
+
+    StackPool(StackPool const&) = delete;
+    StackPool& operator=(StackPool const&) = delete;
 
     void* Allocate(size_t stackSize);
     void Free(void* ptr, size_t stackSize);
@@ -34,53 +88,94 @@ struct StackPool
 
     struct Stats
     {
-        size_t cached;
-        size_t totalBytes;
-        size_t hits;
-        size_t misses;
+        size_t cached = 0;
+        size_t totalBytes = 0;
+        size_t hits = 0;
+        size_t misses = 0;
+        size_t activeSlabs = 0;
+        size_t liveSlabSegments = 0;
     };
 
     Stats GetStats() const;
 
+    bool UsesGuardPages(size_t stackSize) const;
+    uint32_t GetBucketCap(size_t stackSize) const;
+    void const* FindSlabBase(void const* ptr) const;
+    bool IsSlabBacked(void const* ptr) const { return FindSlabBase(ptr) != nullptr; }
+
     // Owner-thread fault injection, configured before allocation begins.
+    //
     void FailNextAllocationForTesting() { m_failNextAllocation = true; }
 
   private:
     static constexpr int NUM_BUCKETS = 9;              // 4KB .. 1MB
-    static constexpr uint32_t MAX_PER_BUCKET = 32;
-    static constexpr uint32_t RING_MASK = MAX_PER_BUCKET - 1;
+    static constexpr uint32_t DEFAULT_MAX_PER_BUCKET = 32;
+    static constexpr uint32_t DEFAULT_RING_MASK = DEFAULT_MAX_PER_BUCKET - 1;
+    static constexpr uint32_t MAX_RING_CAPACITY = 512;
+    static constexpr size_t DEFAULT_MAX_BYTES_PER_BUCKET = 4 * 1024 * 1024;
     static constexpr size_t MIN_STACK_SIZE = 4096;
     static constexpr size_t MAX_POOLED_STACK = 1048576;
+    static constexpr uint32_t INLINE_SLAB_CAPACITY = 8;
 
-    static_assert((MAX_PER_BUCKET & RING_MASK) == 0);
+    static_assert((DEFAULT_MAX_PER_BUCKET & DEFAULT_RING_MASK) == 0);
     static_assert((MIN_STACK_SIZE << (NUM_BUCKETS - 1)) == MAX_POOLED_STACK);
 
     // Circular ring of count cached segments starting at head (oldest) and ending at
-    // (head + count - 1) & RING_MASK (newest).
+    // (head + count - 1) & mask (newest). Default retention caps (<= 32) use inlineSlots
+    // without heap allocation; larger configured caps allocate a power-of-two slots array.
     //
     struct Bucket
     {
-        void* slots[MAX_PER_BUCKET]{};
+        void* inlineSlots[DEFAULT_MAX_PER_BUCKET]{};
+        void** slots = nullptr;
+        uint32_t mask = DEFAULT_RING_MASK;
+        uint32_t cap = 0;
         uint32_t head = 0;
         uint32_t count = 0;
+        uint32_t liveSlabSegments = 0;
     };
 
+    // Out-of-line descriptor for a 2 MiB-aligned MADV_HUGEPAGE arena slab so metadata never
+    // pollutes or misaligns the hugepage itself. liveCount tracks segments carved from this
+    // slab that have not yet been evicted or drained; when liveCount drops to zero, the slab
+    // is unmapped back to the OS immediately.
+    //
+    struct Slab
+    {
+        uint8_t* base = nullptr;
+        uint32_t bumpOffset = 0;
+        uint32_t liveCount = 0;
+    };
+
+    StackPoolConfiguration m_config;
     Bucket m_buckets[NUM_BUCKETS];
+
+    Slab m_inlineSlabs[INLINE_SLAB_CAPACITY]{};
+    Slab* m_slabs = nullptr;
+    uint32_t m_slabCount = 0;
+    uint32_t m_slabCapacity = INLINE_SLAB_CAPACITY;
 
     bool m_failNextAllocation = false;
 
     size_t m_hits = 0;
     size_t m_misses = 0;
     size_t m_cachedBytes = 0;
+    size_t m_liveSlabSegments = 0;
 
     static int BucketIndex(size_t stackSize);
     static size_t BucketSize(int index);
-    static uint32_t BucketCap(int index);
+    uint32_t ComputeBucketCap(int index) const;
 
-    // Underlying alloc/free — mmap+guard pages (debug) or posix_memalign (release)
-    //
-    static void* RawAllocate(size_t stackSize);
-    static void RawFree(void* ptr, size_t stackSize);
+    bool EnsureSlabSlot();
+    static uint8_t* MapHugeSlab();
+    void* AllocateFromSlab(int bucketIdx, size_t stackSize);
+    bool FreeToSlab(void* ptr, int bucketIdx);
+
+    static void* AllocateGuarded(size_t stackSize);
+    static void FreeGuarded(void* ptr, size_t stackSize);
+
+    void* RawAllocate(int bucketIdx, size_t stackSize);
+    void RawFree(void* ptr, int bucketIdx, size_t stackSize);
 };
 
 } // end namespace coop

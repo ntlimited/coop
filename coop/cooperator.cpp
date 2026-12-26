@@ -377,7 +377,12 @@ Cooperator::~Cooperator()
         auto* slot = m_epochWatermarkSlot.load(std::memory_order_relaxed);
         m_epochWatermark.store(slot->load(std::memory_order_relaxed), std::memory_order_release);
         m_epochWatermarkSlot.store(&m_epochWatermark, std::memory_order_release);
-        epoch::detail::ReleaseWatermarkSlot(m_epochWatermarkSlotIdx);
+
+        auto* pinSlot = m_publishedPinSlot.load(std::memory_order_relaxed);
+        epoch::detail::CopyPublishedPinSlotLocal(m_localPublishedPins, *pinSlot);
+        m_publishedPinSlot.store(&m_localPublishedPins, std::memory_order_release);
+
+        epoch::detail::ReleaseEpochSlots(m_epochWatermarkSlotIdx);
         m_epochWatermarkSlotIdx = UINT32_MAX;
     }
 
@@ -1137,10 +1142,16 @@ void Cooperator::Launch()
         }
         else
         {
-            auto* slot = epoch::detail::AcquireWatermarkSlot(
+            std::atomic<epoch::Epoch>* watermarkSlot = nullptr;
+            epoch::detail::PublishedPinSlot* pinSlot = nullptr;
+            epoch::detail::AcquireEpochSlots(
                 m_epochWatermark.load(std::memory_order_relaxed),
-                &m_epochWatermarkSlotIdx);
-            m_epochWatermarkSlot.store(slot, std::memory_order_release);
+                m_localPublishedPins,
+                &m_epochWatermarkSlotIdx,
+                &watermarkSlot,
+                &pinSlot);
+            m_epochWatermarkSlot.store(watermarkSlot, std::memory_order_release);
+            m_publishedPinSlot.store(pinSlot, std::memory_order_release);
             s_registry.Push(this);
         }
     }
@@ -1562,7 +1573,12 @@ void Cooperator::Launch()
         auto* slot = m_epochWatermarkSlot.load(std::memory_order_relaxed);
         m_epochWatermark.store(slot->load(std::memory_order_relaxed), std::memory_order_release);
         m_epochWatermarkSlot.store(&m_epochWatermark, std::memory_order_release);
-        epoch::detail::ReleaseWatermarkSlot(m_epochWatermarkSlotIdx);
+
+        auto* pinSlot = m_publishedPinSlot.load(std::memory_order_relaxed);
+        epoch::detail::CopyPublishedPinSlotLocal(m_localPublishedPins, *pinSlot);
+        m_publishedPinSlot.store(&m_localPublishedPins, std::memory_order_release);
+
+        epoch::detail::ReleaseEpochSlots(m_epochWatermarkSlotIdx);
         m_epochWatermarkSlotIdx = UINT32_MAX;
     }
 

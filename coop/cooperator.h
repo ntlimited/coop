@@ -878,17 +878,22 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     size_t                              m_activeTraversalPins{0};
     epoch::ApplicationPinHeap           m_applicationPins{};
 
-    // Dedicated cache-line-isolated slot in epoch::detail::WatermarkTable held for the duration
-    // of Launch(). Updated alongside m_epochWatermark so SafeEpoch() scans a contiguous lock-free
-    // table rather than acquiring s_registryMutex and chasing Cooperator addresses. Fits within
-    // the remaining bytes of the m_epochWatermark cache line.
+    // Dedicated cache-line-isolated slots in epoch::detail::{WatermarkTable,PublishedPinTable}
+    // held for the duration of Launch(). Updated alongside m_epochWatermark and m_localPublishedPins
+    // so SafeEpoch() and SnapshotAllApplicationPins() scan contiguous lock-free tables rather than
+    // acquiring s_registryMutex and chasing Cooperator addresses.
     //
-    std::atomic<std::atomic<epoch::Epoch>*> m_epochWatermarkSlot{&m_epochWatermark};
-    uint32_t                                m_epochWatermarkSlotIdx{UINT32_MAX};
+    std::atomic<std::atomic<epoch::Epoch>*>          m_epochWatermarkSlot{&m_epochWatermark};
+    uint32_t                                         m_epochWatermarkSlotIdx{UINT32_MAX};
+    bool                                             m_publishedPinsStale{false};
+    epoch::Manager*                                  m_epochManagersHead{nullptr};
+    epoch::DistinctPinCache                          m_distinctApplicationPins{};
+    epoch::detail::PublishedPinSlot                  m_localPublishedPins{};
+    std::atomic<epoch::detail::PublishedPinSlot*>    m_publishedPinSlot{&m_localPublishedPins};
 
     // Per-cooperator epoch manager. Constructed with this* so it can be a member even before
-    // thread_cooperator is set. Declared after m_epochWatermark so its destructor (which resets
-    // the watermark) runs while m_epochWatermark is still valid.
+    // thread_cooperator is set. Declared after the watermark and pin-set fields so its constructor
+    // and destructor run while all cooperator-owned epoch tracking structures are valid.
     //
     epoch::Manager                      m_epochMgr;
 

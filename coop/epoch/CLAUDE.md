@@ -29,26 +29,34 @@ each holding an epoch value or zero (`Epoch::Unpinned()`):
   manager-local current counters are not a shared numeric epoch domain.
 
 - `application` — long-lived, managed explicitly by the application. Held for the duration
-  of a transaction or snapshot. Set to an epoch supplied by the caller (`Pin`), monotonically
-  raised in place when refreshing a session's snapshot (`AdvancePin`), and cleared by `Unpin`.
-  Coop internals never touch this slot. Applications that need snapshot ownership decoupled
-  from any single `Context` lifetime use an intrusive `ManagedPin` registered on `Manager`
-  (`Pin`, `AdvancePin` / `ManagedPin::Advance`, `Unpin`).
+  of a transaction or snapshot. Set to an epoch supplied by the caller (`Pin`, or `PinDerived`
+  when re-pinning an already-held snapshot epoch on another cooperator), monotonically raised in
+  place when refreshing a session's snapshot (`AdvancePin`), and cleared by `Unpin`. Application
+  pins share a **single caller-defined numeric domain across all cooperators**: their values are
+  compared directly across cooperators by `SafeEpoch()` and `SnapshotAllApplicationPins()`,
+  independent of each `Manager`'s local `Current()` retirement counter. Coop internals never touch
+  this slot. Applications that need snapshot ownership decoupled from any single `Context`
+  lifetime use an intrusive `ManagedPin` registered on `Manager` (`Pin`, `PinDerived`,
+  `AdvancePin` / `ManagedPin::Advance`, `Unpin`).
 
 A cooperator may host hundreds or thousands of parked contexts whose stack segments are cold in
-cache, while only active pins constrain reclamation. Active context pins are therefore tracked
-intrusively on `Cooperator` rather than discovered by walking `m_contexts`:
+cache, while only active pins constrain reclamation. Active pins are therefore tracked intrusively
+in pairing heaps rather than discovered by walking `m_contexts` or linked lists:
 
 - `Cooperator::m_activeTraversalPins` counts live context traversals. Because every traversal pins
   `Epoch{1}`, a non-zero count immediately fixes the cooperator's minimum at `Epoch{1}`.
-- `Cooperator::m_applicationPins` (`ApplicationPinHeap`) is an intrusive pairing heap threaded
-  through `State` and keyed by `State::application`. `Insert` (`Pin`), `IncreaseKey`
-  (`AdvancePin` on a sole pin or leaf), `MinEpoch` (`PublishWatermark`, `SnapshotPins`), and
-  `Count` (`SnapshotPins`) are $O(1)$; `Remove` (`Unpin`, or `~Context` of a context dying while
-  pinned) and non-leaf `IncreaseKey` are amortized $O(\log K)$ in the number of actively pinned
-  contexts $K$, never touching unpinned contexts and never allocating.
-- `Manager::m_managedPinHead` links only actively pinned `ManagedPin` instances owned by that
-  `Manager`.
+- `Cooperator::m_applicationPins` (`ApplicationPinHeap`) and `Manager::m_managedPins`
+  (`ApplicationPinHeap`) are intrusive pairing heaps threaded through `ApplicationPinNode`
+  (`State` and `ManagedPin`). `Insert` (`Pin`), `IncreaseKey` (`AdvancePin` on a sole pin or
+  leaf), `MinEpoch` (`PublishWatermark`, `SnapshotPins`), and `Count` (`SnapshotPins`) are $O(1)$;
+  `Remove` (`Unpin`, or `~Context` of a context dying while pinned) and non-leaf `IncreaseKey` are
+  amortized $O(\log K)$ in the number of active pins $K$, never touching unpinned contexts and
+  never allocating.
+- `Cooperator::m_distinctApplicationPins` (`DistinctPinCache`) deduplicates active application-pin
+  epochs on the cooperator into an inline sorted `(Epoch, refcount)` table (up to 64 distinct
+  epochs inline, refilled from the intrusive pairing heaps without heap allocation if $>64$
+  distinct epochs shrink back below the 29-entry publication capacity). Duplicate pins at an
+  already-active snapshot epoch increment `refcount` without dirtying the cross-core seqlock slot.
 
 ### Retire queue (`RetireEntry`, `Manager`)
 
@@ -232,6 +240,49 @@ misses its pin.
 `State::traversal` and `State::application` remain plain (non-atomic) `Epoch` values.
 They are read and written only on the owning cooperator's thread. The watermark atom is
 the only cross-thread visibility boundary.
+
+### Cross-cooperator application-pin set for interval GC
+
+Classic `SafeEpoch()` collapses each cooperator's pins to a single minimum, so one long-lived
+snapshot holds back reclamation of every version that dies after it. Interval GC instead asks
+whether any active application pin lies inside a dead version's lifetime `[birth, death)`.
+
+Four mechanisms cooperate to make cross-cooperator interval GC wait-free and race-free:
+
+1. **Per-cooperator `PublishedPinSlot` (`detail::EpochSlotTable`)**: Each launched cooperator owns
+   a 256-byte (4-cache-line) seqlock-guarded slot parallel to its 64-byte `WatermarkSlot`,
+   publishing up to `Manager::kPublishedPinCapacity` (29) sorted distinct application-pin epochs.
+   Cache line 0 holds the seqlock sequence, count, truncation boundary, and first 5 epochs so
+   cooperators with 0–5 distinct snapshots touch a single 64-byte cache line. On overflow past 29
+   distinct epochs on one cooperator, `m_truncatedFrom` is set to the 29th smallest epoch,
+   conservatively covering `[m_truncatedFrom, inf)` while leaving intervals between the 29 smallest
+   pins open for reclamation. Traversal pins stay out of `PublishedPinSlot`; unlinked objects still
+   wait for classic `SafeEpoch()` before physical memory reclamation.
+2. **`SnapshotAllApplicationPins(PinSet&)` and `PinSet::AnyIn(birth, death)`**: Issues a leading
+   `seq_cst` fence, reads all occupied `PublishedPinSlot`s under their seqlocks (falling back
+   conservatively to `Epoch{1}` if an OS thread remains descheduled mid-write across the spin
+   budget), and deduplicates into a sorted `PinSet` (`64`-entry inline buffer, zero steady-state
+   allocation when reused). `PinSet::AnyIn(birth, death)` short-circuits in $O(1)$ when
+   `death <= MinPin()` or `birth > maxPin` and binary-searches interior intervals in $O(\log n)$.
+3. **Fresh-or-derived late-pin contract (`PinFloor`, `PinToken`, `PinDerived`, `TryPin`, `TryAdvancePin`)**:
+   A snapshot is stale as soon as it returns, so an interval-GC reclaimer publishes a monotonic
+   `PinFloor` `F` before calling `SnapshotAllApplicationPins()` and only unlinks versions with
+   `death < F` and `!pinSet.AnyIn(birth, death)`. Every pin (or `AdvancePin` target) published
+   afterward on a `Manager` bound via `SetPinFloor(&floor)` must be either **Fresh** (validated
+   `epoch >= floor->Load()` *after* publishing the candidate pin and executing a `seq_cst`
+   store-load fence: `TryPin` / `TryAdvancePin` roll back cleanly and return `false` when a
+   concurrent floor advance wins, while `Pin` / `AdvancePin` assert admission in debug builds for
+   floor-owner callers) or **Derived** (`PinDerived(parentToken, epoch)` from a still-held parent
+   `PinToken`). `PinDerived` increments `s_derivedHandoff` after publishing to the receiving slot so
+   `SafeEpoch()` and `SnapshotAllApplicationPins()` validate every pass and conservatively return
+   `Epoch{1}` if all bounded passes encounter active handoff churn, without adding atomic traffic to
+   fresh OLTP pins.
+4. **Shared numeric domain for application pins**: Unlike per-manager `Current()` counters and
+   `Epoch{1}` traversal markers, application pin values come from a single caller-supplied numeric
+   domain and are compared directly as plain numbers across all cooperators. When `Retire()` is
+   also gated by application pins via `SafeEpoch()`, the retiring `Manager`'s `Current()` counter
+   must advance in that same numeric domain; otherwise physical references must be protected by
+   `Guard` traversal pins.
 
 ### Cross-cooperator Coordinator limitation
 

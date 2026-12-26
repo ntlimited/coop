@@ -100,7 +100,23 @@ Context::~Context()
     }
     if (!m_epochState.application.IsUnpinned())
     {
+        epoch::Epoch const dyingEpoch = m_epochState.application;
         m_cooperator->m_applicationPins.Remove(&m_epochState);
+        bool needsRefill = false;
+        bool changed = m_cooperator->m_distinctApplicationPins.Remove(dyingEpoch, &needsRefill);
+        if (needsRefill)
+        {
+            epoch::Manager::RefillCooperatorDistinctPins(m_cooperator);
+            changed = true;
+        }
+        // Immediately refresh PublishedPinSlot so an idle cooperator never strands a dead pin or
+        // obsolete truncation boundary in SnapshotAllApplicationPins(), while leaving WatermarkSlot
+        // conservatively low until the next watermark evaluation repairs it.
+        //
+        if (changed || m_cooperator->m_publishedPinsStale)
+        {
+            epoch::Manager::PublishCooperatorPinSet(m_cooperator);
+        }
         m_cooperator->m_epochExact = epoch::Epoch::Unpinned();
     }
     m_cooperator->m_contexts.Remove(this);

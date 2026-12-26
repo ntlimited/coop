@@ -2763,3 +2763,766 @@ TEST(EpochWatermarkTest, WatermarkTableOverflowAndDynamicSlotReuse)
     });
     finalChecked.acquire();
 }
+
+// ---------------------------------------------------------------------------
+// Cross-cooperator application-pin set & interval-GC contract tests
+// ---------------------------------------------------------------------------
+
+// Basic half-open [birth, death) query semantics, duplicate deduplication across Context and
+// ManagedPin, traversal-pin exclusion, and caller-defined numeric domain > Manager::Current().
+//
+TEST(EpochIntervalPinSetTest, HalfOpenQueriesDeduplicationAndTraversalExclusion)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        coop::epoch::PinSet snap;
+        mgr.SnapshotAllApplicationPins(snap);
+        EXPECT_TRUE(snap.Empty());
+        EXPECT_FALSE(snap.Truncated());
+        EXPECT_EQ(snap.MinPin(), Epoch::Alive());
+        EXPECT_FALSE(snap.AnyIn(Epoch{1}, Epoch{100}));
+
+        // Traversal pins must not appear in PinSet, while still holding SafeEpoch() at Epoch{1}.
+        //
+        ParkedContext trav(driver), p1(driver), p2(driver);
+        mgr.Enter(trav.ctx);
+        EXPECT_EQ(mgr.SafeEpoch(), Epoch{1});
+        mgr.SnapshotAllApplicationPins(snap);
+        EXPECT_TRUE(snap.Empty());
+        EXPECT_FALSE(snap.AnyIn(Epoch{1}, Epoch{10}));
+
+        // Pin epochs far above local mgr.Current() (shared caller-defined numeric domain), with
+        // duplicate epochs across Context and ManagedPin.
+        //
+        coop::epoch::ManagedPin m1, m2;
+        mgr.Pin(p1.ctx, Epoch{100});
+        mgr.Pin(p2.ctx, Epoch{100});  // duplicate context pin
+        mgr.Pin(m1, Epoch{100});      // triplicate managed pin
+        mgr.Pin(m2, Epoch{500});
+
+        mgr.SnapshotAllApplicationPins(snap);
+        EXPECT_FALSE(snap.Truncated());
+        ASSERT_EQ(snap.Size(), 2u);
+        EXPECT_EQ(snap.Data()[0], Epoch{100});
+        EXPECT_EQ(snap.Data()[1], Epoch{500});
+        EXPECT_EQ(snap.MinPin(), Epoch{100});
+
+        // Half-open [birth, death) boundary tests around 100 and 500:
+        //
+        EXPECT_FALSE(snap.AnyIn(Epoch{50}, Epoch{50}));    // empty
+        EXPECT_FALSE(snap.AnyIn(Epoch{80}, Epoch{60}));    // degenerate
+        EXPECT_FALSE(snap.AnyIn(Epoch{10}, Epoch{100}));   // death == pin (half-open excludes 100)
+        EXPECT_TRUE(snap.AnyIn(Epoch{100}, Epoch{101}));   // birth == pin (includes 100)
+        EXPECT_FALSE(snap.AnyIn(Epoch{101}, Epoch{500}));  // gap (100, 500) is reclaimable!
+        EXPECT_TRUE(snap.AnyIn(Epoch{499}, Epoch{501}));   // straddles 500
+        EXPECT_FALSE(snap.AnyIn(Epoch{501}, Epoch{900}));  // above max pin
+
+        // Unpinning two of the three Epoch{100} holders keeps 100 published until the last unpins.
+        //
+        mgr.Unpin(p1.ctx);
+        mgr.Unpin(m1);
+        mgr.SnapshotAllApplicationPins(snap);
+        ASSERT_EQ(snap.Size(), 2u);
+        EXPECT_EQ(snap.Data()[0], Epoch{100});
+
+        mgr.Unpin(p2.ctx);
+        mgr.SnapshotAllApplicationPins(snap);
+        ASSERT_EQ(snap.Size(), 1u);
+        EXPECT_EQ(snap.Data()[0], Epoch{500});
+        EXPECT_FALSE(snap.AnyIn(Epoch{100}, Epoch{200}));
+
+        mgr.Unpin(m2);
+        mgr.Exit(trav.ctx);
+        mgr.SnapshotAllApplicationPins(snap);
+        EXPECT_TRUE(snap.Empty());
+
+        trav.Release(driver);
+        p1.Release(driver);
+        p2.Release(driver);
+    });
+}
+
+// Exercises >29 and >64 distinct active application pins on a single cooperator (spilling into
+// DistinctPinCache's uncached ceiling tail), verifying that:
+//   1. Truncation conservatively covers [29th_smallest, inf) and never drops any pin silently,
+//   2. Intervals between the 29 smallest pins (e.g. between an ancient snapshot at Epoch{10} and
+//      recent OLTP snapshots at Epoch{1000+}) remain open for interval reclamation, and
+//   3. Unpinning in arbitrary order triggers zero-alloc heap refill and restores exact non-truncated
+//      publication once distinct count drops back to <= 29.
+//
+TEST(EpochIntervalPinSetTest, SmartTruncationAndZeroAllocRefillBeyond64DistinctPins)
+{
+    RunWithEpoch([](coop::Context*, coop::epoch::Manager& mgr)
+    {
+        constexpr size_t kTotalPins = 96;  // > 64 inline cache capacity > 29 publish capacity
+        std::vector<coop::epoch::ManagedPin> pins(kTotalPins);
+
+        // Pin 0 holds an ancient snapshot at Epoch{10}; pins 1..95 hold Epoch{1000, 1010, ...}
+        // inserted in shuffled order so interior insertion, eviction, and m_ceiling lowering all run.
+        //
+        std::vector<size_t> order(kTotalPins);
+        for (size_t i = 0; i < kTotalPins; ++i)
+        {
+            order[i] = i;
+        }
+        std::mt19937 rng(0xC0091234u);
+        std::shuffle(order.begin(), order.end(), rng);
+
+        auto epochForIdx = [](size_t idx) -> Epoch
+        {
+            return idx == 0 ? Epoch{10} : Epoch{1000 + idx * 10};
+        };
+
+        for (size_t idx : order)
+        {
+            mgr.Pin(pins[idx], epochForIdx(idx));
+        }
+
+        coop::epoch::PinSet snap = mgr.SnapshotAllApplicationPins();
+        EXPECT_TRUE(snap.Truncated());
+        // 29th smallest pin: idx 0 is 10, idx 1..28 are 1010..1280, so the 29th smallest is 1280.
+        //
+        EXPECT_EQ(snap.TruncatedFrom(), Epoch{1280});
+        EXPECT_EQ(snap.MinPin(), Epoch{10});
+
+        // Every single active pin must report AnyIn([e, e + 1)) == true (never dropped silently).
+        //
+        for (size_t i = 0; i < kTotalPins; ++i)
+        {
+            Epoch const e = epochForIdx(i);
+            EXPECT_TRUE(snap.AnyIn(e, e.Next())) << "missed active pin at index " << i;
+        }
+
+        // Versions dying in (10, 1010) between the ancient snapshot and recent snapshots remain
+        // 100% reclaimable despite overflow truncation at >= 1280!
+        //
+        EXPECT_FALSE(snap.AnyIn(Epoch{11}, Epoch{1010}));
+        EXPECT_FALSE(snap.AnyIn(Epoch{1011}, Epoch{1020}));
+        // Versions dying above TruncatedFrom (1280) are conservatively protected.
+        //
+        EXPECT_TRUE(snap.AnyIn(Epoch{1285}, Epoch{1289}));
+
+        // Unpin the lower 76 pins (0..75), forcing m_distinctApplicationPins to drop below 29 and
+        // refill from m_managedPins pairing heap without heap allocation. Remaining: 20 pins (76..95).
+        //
+        std::vector<size_t> removeOrder;
+        for (size_t i = 0; i < 76; ++i)
+        {
+            removeOrder.push_back(i);
+        }
+        std::shuffle(removeOrder.begin(), removeOrder.end(), rng);
+        for (size_t idx : removeOrder)
+        {
+            mgr.Unpin(pins[idx]);
+        }
+
+        snap = mgr.SnapshotAllApplicationPins();
+        EXPECT_FALSE(snap.Truncated());
+        ASSERT_EQ(snap.Size(), 20u);
+        for (size_t i = 0; i < 20; ++i)
+        {
+            EXPECT_EQ(snap.Data()[i], epochForIdx(76 + i));
+        }
+
+        for (size_t i = 76; i < kTotalPins; ++i)
+        {
+            mgr.Unpin(pins[i]);
+        }
+        snap = mgr.SnapshotAllApplicationPins();
+        EXPECT_TRUE(snap.Empty());
+    });
+}
+
+// Regression test for AdvancePin across the >64-distinct-pin refill threshold (both Context and
+// ManagedPin overloads, with and without a bound PinFloor) + TryPin/TryAdvancePin rollback +
+// immediate PublishedPinSlot cleanup when a pinned Context exits.
+//
+TEST(EpochIntervalPinSetTest, AdvancePinRefillTryAdmissionAndDyingContextCleanup)
+{
+    RunWithEpoch([](coop::Context* driver, coop::epoch::Manager& mgr)
+    {
+        // 1. AdvancePin triggering a >64-distinct-pin refill must not double-count `newer`:
+        //    pin 70 distinct epochs (10..700), unpin the 36 lowest (10..360) leaving 28 cached
+        //    (370..640) + 6 uncached (650..700), then AdvancePin(370 -> 5000) so Remove(370)
+        //    drops cached count to 27 < 29 and triggers refill!
+        //
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            coop::epoch::PinFloor floor(Epoch{1});
+            if (mode == 1)
+            {
+                mgr.SetPinFloor(&floor);
+            }
+
+            ParkedContext advCtx(driver);
+            std::vector<coop::epoch::ManagedPin> pins(69);
+            mgr.Pin(advCtx.ctx, Epoch{370});
+            for (size_t i = 0; i < 36; ++i)
+            {
+                mgr.Pin(pins[i], Epoch{(i + 1) * 10});  // 10..360
+            }
+            for (size_t i = 36; i < 69; ++i)
+            {
+                mgr.Pin(pins[i], Epoch{(i + 2) * 10});  // 380..700
+            }
+            for (size_t i = 0; i < 36; ++i)
+            {
+                mgr.Unpin(pins[i]);
+            }
+
+            mgr.AdvancePin(advCtx.ctx, Epoch{5000});
+            // Also exercise ManagedPin AdvancePin across a refill boundary.
+            //
+            mgr.Pin(pins[0], Epoch{5});
+            mgr.AdvancePin(pins[0], Epoch{6000});
+            mgr.Unpin(pins[0]);
+
+            mgr.Unpin(advCtx.ctx);
+            for (size_t i = 36; i < 69; ++i)
+            {
+                mgr.Unpin(pins[i]);
+            }
+
+            coop::epoch::PinSet snap = mgr.SnapshotAllApplicationPins();
+            EXPECT_TRUE(snap.Empty()) << "phantom pin leaked in mode " << mode;
+            EXPECT_FALSE(snap.Truncated()) << "stale truncation leaked in mode " << mode;
+            advCtx.Release(driver);
+            mgr.SetPinFloor(nullptr);
+        }
+
+        // 2. TryPin and TryAdvancePin reject below-floor epochs cleanly without disturbing an
+        //    existing pin on failed TryAdvancePin.
+        //
+        coop::epoch::PinFloor floor(Epoch{100});
+        mgr.SetPinFloor(&floor);
+        ParkedContext reader(driver);
+        coop::epoch::ManagedPin mpin;
+
+        EXPECT_FALSE(mgr.TryPin(reader.ctx, Epoch{99}));
+        EXPECT_TRUE(reader.ctx->m_epochState.application.IsUnpinned());
+        EXPECT_FALSE(mgr.TryPin(mpin, Epoch{99}));
+        EXPECT_FALSE(mpin.IsPinned());
+
+        EXPECT_TRUE(mgr.TryPin(reader.ctx, Epoch{120}));
+        EXPECT_TRUE(mgr.TryPin(mpin, Epoch{130}));
+        floor.Publish(Epoch{200});
+
+        // Failed TryAdvancePin must keep the original 120 / 130 pins continuously intact!
+        //
+        EXPECT_FALSE(mgr.TryAdvancePin(reader.ctx, Epoch{150}));
+        EXPECT_EQ(reader.ctx->m_epochState.application, Epoch{120});
+        EXPECT_FALSE(mpin.TryAdvance(Epoch{160}));
+        EXPECT_EQ(mpin.PinnedEpoch(), Epoch{130});
+
+        coop::epoch::PinSet snap = mgr.SnapshotAllApplicationPins();
+        ASSERT_EQ(snap.Size(), 2u);
+        EXPECT_EQ(snap.Data()[0], Epoch{120});
+        EXPECT_EQ(snap.Data()[1], Epoch{130});
+
+        EXPECT_TRUE(mgr.TryAdvancePin(reader.ctx, Epoch{250}));
+        EXPECT_TRUE(mpin.TryAdvance(Epoch{260}));
+        mgr.Unpin(reader.ctx);
+        mgr.Unpin(mpin);
+        reader.Release(driver);
+        mgr.SetPinFloor(nullptr);
+
+        // 3. A Context dying while holding an application pin must immediately remove that epoch
+        //    from PublishedPinSlot even if the cooperator goes idle afterward.
+        //
+        ParkedContext doomed(driver);
+        mgr.Pin(doomed.ctx, Epoch{77});
+        EXPECT_TRUE(mgr.SnapshotAllApplicationPins().AnyIn(Epoch{77}, Epoch{78}));
+        doomed.Release(driver);
+        snap = mgr.SnapshotAllApplicationPins();
+        EXPECT_TRUE(snap.Empty());
+    });
+}
+
+// Multi-cooperator aggregation + PinFloor / PinDerived contract.
+//
+TEST(EpochIntervalPinSetTest, MultiCooperatorAggregationAndPinDerivedBelowFloor)
+{
+    // Declare shared synchronization state BEFORE Cooperator/Thread objects so thread destructors
+    // join before any captured semaphore or token goes out of scope.
+    //
+    coop::epoch::PinFloor floor(Epoch{100});
+    std::binary_semaphore coordPinned{0};
+    std::binary_semaphore workerPinned{0};
+    std::binary_semaphore snapTaken{0};
+    coop::epoch::PinToken sharedToken;
+
+    coop::Cooperator coopCoord, coopWorker;
+    coop::Thread threadCoord(&coopCoord), threadWorker(&coopWorker);
+
+    coopCoord.Submit([&](coop::Context* ctx)
+    {
+        auto& mgr = *coop::epoch::GetManager();
+        mgr.SetPinFloor(&floor);
+
+        // Pin fresh snapshot at 150 (>= floor 100), then floor advances to 300.
+        //
+        coop::epoch::ManagedPin sessionPin;
+        mgr.Pin(sessionPin, Epoch{150});
+        floor.Publish(Epoch{300});
+        sharedToken = sessionPin.Token();
+
+        // Also pin a fresh context pin at 350 (>= floor 300).
+        //
+        mgr.Pin(ctx, Epoch{350});
+        coordPinned.release();
+
+        workerPinned.acquire();
+
+        // Coordinator unpins sessionPin AFTER worker derived its own pin at 150.
+        //
+        mgr.Unpin(sessionPin);
+
+        coop::epoch::PinSet const snap = mgr.SnapshotAllApplicationPins();
+        EXPECT_FALSE(snap.Truncated());
+        EXPECT_EQ(snap.Size(), 2u);
+        if (snap.Size() == 2u)
+        {
+            EXPECT_EQ(snap.Data()[0], Epoch{150});
+            EXPECT_EQ(snap.Data()[1], Epoch{350});
+        }
+        EXPECT_TRUE(snap.AnyIn(Epoch{140}, Epoch{160}));
+        EXPECT_FALSE(snap.AnyIn(Epoch{151}, Epoch{350}));
+        EXPECT_TRUE(snap.AnyIn(Epoch{349}, Epoch{351}));
+
+        snapTaken.release();
+        mgr.Unpin(ctx);
+        mgr.SetPinFloor(nullptr);
+        ctx->GetCooperator()->Shutdown();
+    });
+
+    coopWorker.Submit([&](coop::Context* ctx)
+    {
+        auto& mgr = *coop::epoch::GetManager();
+        mgr.SetPinFloor(&floor);
+
+        coordPinned.acquire();
+        // Epoch{150} is below floor (300), but legal via PinDerived while sessionPin is live.
+        //
+        mgr.PinDerived(ctx, sharedToken, Epoch{150});
+        workerPinned.release();
+
+        snapTaken.acquire();
+        mgr.Unpin(ctx);
+        mgr.SetPinFloor(nullptr);
+        ctx->GetCooperator()->Shutdown();
+    });
+}
+
+#ifndef NDEBUG
+TEST(EpochIntervalPinSetDeathTest, FreshPinBelowFloorAssertsInDebug)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+    {
+        RunWithEpoch([](coop::Context* ctx, coop::epoch::Manager& mgr)
+        {
+            coop::epoch::PinFloor floor(Epoch{50});
+            mgr.SetPinFloor(&floor);
+            mgr.Pin(ctx, Epoch{49});
+        });
+    }, "below active PinFloor");
+}
+
+TEST(EpochIntervalPinSetDeathTest, AdvancePinBelowFloorAssertsInDebug)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+    {
+        RunWithEpoch([](coop::Context* ctx, coop::epoch::Manager& mgr)
+        {
+            coop::epoch::PinFloor floor(Epoch{10});
+            mgr.SetPinFloor(&floor);
+            mgr.Pin(ctx, Epoch{20});
+            floor.Publish(Epoch{100});
+            mgr.AdvancePin(ctx, Epoch{60});
+        });
+    }, "below active PinFloor");
+}
+
+TEST(EpochIntervalPinSetDeathTest, PinDerivedAfterParentUnpinnedAssertsInDebug)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_DEATH(
+    {
+        RunWithEpoch([](coop::Context* ctx, coop::epoch::Manager& mgr)
+        {
+            coop::epoch::PinFloor floor(Epoch{10});
+            mgr.SetPinFloor(&floor);
+            coop::epoch::ManagedPin parent;
+            mgr.Pin(parent, Epoch{20});
+            coop::epoch::PinToken const tok = parent.Token();
+            floor.Publish(Epoch{100});
+            mgr.Unpin(parent);
+            mgr.PinDerived(ctx, tok, Epoch{20});
+        });
+    }, "PinDerived requires a live parent PinToken");
+}
+#endif
+
+// Litmus test for cross-slot overlapping handoffs (slot[high] -> slot[low] and vice versa):
+// Epoch{42} is continuously held across 4 cooperators by passing ownership round-robin in reverse
+// slot order (3 -> 2 -> 1 -> 0 -> 3) via overlapping PinDerived() + Unpin() while a scanner
+// cooperator continuously runs both SafeEpoch() and SnapshotAllApplicationPins() and background
+// OLTP cooperators churn fresh pins. Neither SafeEpoch() nor SnapshotAllApplicationPins() may ever
+// miss Epoch{42}.
+//
+TEST(EpochIntervalPinSetTest, CrossSlotOverlappingPinDerivedHandoffNeverTears)
+{
+    constexpr size_t kRingCoops = 4;
+    constexpr int kHandoffs = 4000;
+    constexpr Epoch kHeldEpoch{42};
+
+    // Shared state declared ahead of Cooperator/Thread owners.
+    //
+    coop::epoch::ManagedPin ringPins[kRingCoops];
+    std::binary_semaphore acquireTurn[kRingCoops]{
+        std::binary_semaphore{0},
+        std::binary_semaphore{0},
+        std::binary_semaphore{0},
+        std::binary_semaphore{0},
+    };
+    std::binary_semaphore releasePrev[kRingCoops]{
+        std::binary_semaphore{0},
+        std::binary_semaphore{0},
+        std::binary_semaphore{0},
+        std::binary_semaphore{0},
+    };
+
+    std::atomic<bool> ringSeeded{false};
+    std::atomic<bool> stopAll{false};
+    std::atomic<bool> scannerDone{false};
+    std::atomic<int> completedHandoffs{0};
+    std::atomic<size_t> safeEpochMisses{0};
+    std::atomic<size_t> pinSetMisses{0};
+    coop::epoch::PinToken currentToken;
+
+    {
+        coop::Cooperator scannerCoop, churnCoop;
+        coop::Thread scannerThread(&scannerCoop), churnThread(&churnCoop);
+
+        std::vector<std::unique_ptr<coop::Cooperator>> ringCoops;
+        std::vector<std::unique_ptr<coop::Thread>> ringThreads;
+        for (size_t i = 0; i < kRingCoops; ++i)
+        {
+            ringCoops.push_back(std::make_unique<coop::Cooperator>());
+            ringThreads.push_back(std::make_unique<coop::Thread>(ringCoops.back().get()));
+        }
+
+        for (size_t idx = 0; idx < kRingCoops; ++idx)
+        {
+            ringCoops[idx]->Submit([&, idx](coop::Context* ctx)
+            {
+                auto& mgr = *coop::epoch::GetManager();
+                if (idx == kRingCoops - 1)
+                {
+                    mgr.Pin(ringPins[idx], kHeldEpoch);
+                    currentToken = ringPins[idx].Token();
+                    ringSeeded.store(true, std::memory_order_release);
+
+                    size_t const next = (idx + kRingCoops - 1) % kRingCoops;
+                    acquireTurn[next].release();
+                    releasePrev[idx].acquire();
+                    mgr.Unpin(ringPins[idx]);
+                }
+
+                while (true)
+                {
+                    acquireTurn[idx].acquire();
+                    if (stopAll.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+
+                    size_t const prev = (idx + 1) % kRingCoops;
+                    mgr.PinDerived(ringPins[idx], currentToken, kHeldEpoch);
+                    currentToken = ringPins[idx].Token();
+                    releasePrev[prev].release();
+
+                    int const done = completedHandoffs.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    if (done >= kHandoffs)
+                    {
+                        stopAll.store(true, std::memory_order_release);
+                        while (!scannerDone.load(std::memory_order_acquire))
+                        {
+                            std::this_thread::yield();
+                        }
+                        mgr.Unpin(ringPins[idx]);
+                        for (size_t k = 0; k < kRingCoops; ++k)
+                        {
+                            if (k != idx)
+                            {
+                                acquireTurn[k].release();
+                            }
+                        }
+                        break;
+                    }
+
+                    size_t const next = (idx + kRingCoops - 1) % kRingCoops;
+                    acquireTurn[next].release();
+                    releasePrev[idx].acquire();
+                    mgr.Unpin(ringPins[idx]);
+                }
+
+                ctx->GetCooperator()->Shutdown();
+            });
+        }
+
+        churnCoop.Submit([&](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            uint64_t fresh = 1000;
+            while (!stopAll.load(std::memory_order_acquire))
+            {
+                mgr.Pin(ctx, Epoch{fresh});
+                ++fresh;
+                mgr.Unpin(ctx);
+            }
+            ctx->GetCooperator()->Shutdown();
+        });
+
+        scannerCoop.Submit([&](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            while (!ringSeeded.load(std::memory_order_acquire))
+            {
+                std::this_thread::yield();
+            }
+
+            coop::epoch::PinSet snap;
+            while (!stopAll.load(std::memory_order_acquire))
+            {
+                if (mgr.SafeEpoch() > kHeldEpoch)
+                {
+                    safeEpochMisses.fetch_add(1, std::memory_order_relaxed);
+                }
+                mgr.SnapshotAllApplicationPins(snap);
+                if (!snap.AnyIn(kHeldEpoch, kHeldEpoch.Next()))
+                {
+                    pinSetMisses.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            scannerDone.store(true, std::memory_order_release);
+            ctx->GetCooperator()->Shutdown();
+        });
+    }
+
+    EXPECT_EQ(safeEpochMisses.load(), 0u);
+    EXPECT_EQ(pinSetMisses.load(), 0u);
+}
+
+// Store-buffering interval-GC litmus test across 4 cooperators:
+//   - Writer cooperator publishes versions [birth, death) along a shared chain, keeping an ancient
+//     anchor reader pinned at Epoch{1} for the entire test so classic SafeEpoch() stays stuck at 1
+//     and ONLY interval GC (!pinSet.AnyIn(birth, death) with death < floor) can unlink intermediate
+//     dead versions!
+//   - Two concurrent reader cooperators continuously execute both TryPin() and TryAdvancePin() to
+//     the latest published snapshot epoch (retrying when a racing floor advance wins post-fence
+//     admission) and verify that a visible version always exists and remains live throughout their
+//     read.
+//
+TEST(EpochIntervalPinSetTest, IntervalGcReclaimsBetweenSnapshotsWithoutStoreBufferRace)
+{
+    struct MvccVersion
+    {
+        uint64_t birth{0};
+        std::atomic<uint64_t> death{UINT64_MAX};
+        std::atomic<uint64_t> payloadMagic{0xA11CE555A11CE555ULL};
+        MvccVersion* older{nullptr};
+    };
+
+    constexpr int kUpdates = 3000;
+    constexpr int kReaders = 2;
+    static constexpr uint64_t kLiveMagic = 0xA11CE555A11CE555ULL;
+    static constexpr uint64_t kUnlinkedMagic = 0xDEAD0000DEAD0000ULL;
+
+    coop::epoch::PinFloor floor(Epoch{1});
+    std::atomic<uint64_t> latestCommittedEpoch{2};
+    auto* genesis = new MvccVersion{1, UINT64_MAX, kLiveMagic, nullptr};
+    std::atomic<MvccVersion*> headVersion{genesis};
+
+    std::atomic<int> readersReady{0};
+    std::atomic<bool> writerDone{false};
+    std::atomic<size_t> poisonedReads{0};
+    std::atomic<size_t> missingVisibleReads{0};
+    std::atomic<size_t> intervalReclaimedCount{0};
+    std::binary_semaphore anchorPinned{0}, releaseAnchor{0};
+    std::vector<MvccVersion*> retiredForFinalDelete;
+
+    {
+        coop::Cooperator anchorCoop, writerCoop;
+        coop::Thread anchorThread(&anchorCoop), writerThread(&writerCoop);
+
+        anchorCoop.Submit([&](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            mgr.SetPinFloor(&floor);
+            mgr.Pin(ctx, Epoch{1});
+            anchorPinned.release();
+            releaseAnchor.acquire();
+            mgr.Unpin(ctx);
+            mgr.SetPinFloor(nullptr);
+            ctx->GetCooperator()->Shutdown();
+        });
+        anchorPinned.acquire();
+
+        std::vector<std::unique_ptr<coop::Cooperator>> readerCoops;
+        std::vector<std::unique_ptr<coop::Thread>> readerThreads;
+        for (int r = 0; r < kReaders; ++r)
+        {
+            readerCoops.push_back(std::make_unique<coop::Cooperator>());
+            readerThreads.push_back(std::make_unique<coop::Thread>(readerCoops.back().get()));
+            readerCoops.back()->Submit([&, r](coop::Context* ctx)
+            {
+                auto& mgr = *coop::epoch::GetManager();
+                mgr.SetPinFloor(&floor);
+                readersReady.fetch_add(1, std::memory_order_release);
+
+                uint64_t iter = 0;
+                bool holdingPin = false;
+                Epoch pinnedSnap{0};
+                while (!writerDone.load(std::memory_order_acquire))
+                {
+                    bool const freshAcquire =
+                        !holdingPin || ((iter + static_cast<uint64_t>(r)) & 3u) == 0u;
+                    if (freshAcquire && holdingPin)
+                    {
+                        mgr.Unpin(ctx);
+                        holdingPin = false;
+                    }
+
+                    while (true)
+                    {
+                        Epoch const candidate{latestCommittedEpoch.load(std::memory_order_acquire)};
+                        bool const ok = holdingPin
+                            ? mgr.TryAdvancePin(ctx, candidate)
+                            : mgr.TryPin(ctx, candidate);
+                        if (ok)
+                        {
+                            holdingPin = true;
+                            pinnedSnap = candidate;
+                            break;
+                        }
+                    }
+
+                    MvccVersion* visible = nullptr;
+                    {
+                        coop::epoch::Guard guard(mgr, ctx);
+                        for (MvccVersion* cur = headVersion.load(std::memory_order_acquire);
+                             cur != nullptr;
+                             cur = cur->older)
+                        {
+                            uint64_t const d = cur->death.load(std::memory_order_acquire);
+                            if (cur->birth <= pinnedSnap.Value() && pinnedSnap.Value() < d)
+                            {
+                                visible = cur;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (visible == nullptr)
+                    {
+                        missingVisibleReads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        for (int spin = 0; spin < 64; ++spin)
+                        {
+                            if (visible->payloadMagic.load(std::memory_order_relaxed) != kLiveMagic)
+                            {
+                                poisonedReads.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+                    ++iter;
+                }
+
+                if (holdingPin)
+                {
+                    mgr.Unpin(ctx);
+                }
+                mgr.SetPinFloor(nullptr);
+                ctx->GetCooperator()->Shutdown();
+            });
+        }
+
+        writerCoop.Submit([&](coop::Context* ctx)
+        {
+            auto& mgr = *coop::epoch::GetManager();
+            while (readersReady.load(std::memory_order_acquire) < kReaders)
+            {
+                std::this_thread::yield();
+            }
+
+            std::vector<MvccVersion*> deadCandidates;
+            coop::epoch::PinSet pinSet;
+
+            for (int i = 0; i < kUpdates; ++i)
+            {
+                uint64_t const nextEpoch = latestCommittedEpoch.load(std::memory_order_relaxed) + 1;
+                MvccVersion* prev = headVersion.load(std::memory_order_relaxed);
+                auto* fresh = new MvccVersion{nextEpoch, UINT64_MAX, kLiveMagic, prev};
+                prev->death.store(nextEpoch, std::memory_order_release);
+                headVersion.store(fresh, std::memory_order_release);
+                latestCommittedEpoch.store(nextEpoch, std::memory_order_release);
+                deadCandidates.push_back(prev);
+
+                if ((i & 15) == 15)
+                {
+                    EXPECT_EQ(mgr.SafeEpoch(), Epoch{1});
+
+                    Epoch const turnFloor{nextEpoch};
+                    floor.Publish(turnFloor);
+                    mgr.SnapshotAllApplicationPins(pinSet);
+
+                    size_t writeOut = 0;
+                    for (MvccVersion* cand : deadCandidates)
+                    {
+                        Epoch const b{cand->birth};
+                        Epoch const d{cand->death.load(std::memory_order_acquire)};
+                        if (d < turnFloor && !pinSet.AnyIn(b, d))
+                        {
+                            cand->payloadMagic.store(kUnlinkedMagic, std::memory_order_relaxed);
+                            retiredForFinalDelete.push_back(cand);
+                            intervalReclaimedCount.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        else
+                        {
+                            deadCandidates[writeOut++] = cand;
+                        }
+                    }
+                    deadCandidates.resize(writeOut);
+                }
+            }
+
+            for (MvccVersion* rem : deadCandidates)
+            {
+                retiredForFinalDelete.push_back(rem);
+            }
+            writerDone.store(true, std::memory_order_release);
+            ctx->GetCooperator()->Shutdown();
+        });
+
+        readerThreads.clear();
+        readerCoops.clear();
+        releaseAnchor.release();
+        // Scope exit joins writerThread and anchorThread before reading retiredForFinalDelete.
+    }
+
+    delete headVersion.load(std::memory_order_relaxed);
+    for (MvccVersion* v : retiredForFinalDelete)
+    {
+        delete v;
+    }
+
+    EXPECT_EQ(missingVisibleReads.load(), 0u);
+    EXPECT_EQ(poisonedReads.load(), 0u);
+    EXPECT_GT(intervalReclaimedCount.load(), static_cast<size_t>(kUpdates * 9 / 10));
+}
+

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #include <spdlog/spdlog.h>
@@ -15,6 +16,7 @@
 
 #include "coop/context.h"
 #include "coop/cooperator.h"
+#include "coop/detail/asan_fiber.h"
 #include "coop/perf/flight_recorder.h"
 #include "coop/perf/probe.h"
 
@@ -209,7 +211,58 @@ void Uring::Teardown()
         (void)io_uring_unregister_files(&m_ring);
         m_filesRegistered = false;
     }
-    io_uring_queue_exit(&m_ring);
+    QueueExit(&m_ring);
+}
+
+void Uring::QueueExit(struct io_uring* ring)
+{
+#if COOP_HAVE_TSAN
+    // liburing's nolibc build issues raw __sys_munmap / __sys_close syscalls in
+    // io_uring_queue_exit(), bypassing ThreadSanitizer's libc munmap/close interceptors and
+    // leaving stale shadow history on virtual pages that the kernel recycles onto later
+    // cooperator rings. Perform the equivalent teardown through libc under TSan so shadow memory
+    // and fd state are reset.
+    //
+    constexpr unsigned kIntFlagAppMem = 2u; // INT_FLAG_APP_MEM in liburing int_flags.h
+    if ((ring->int_flags & kIntFlagAppMem) == 0)
+    {
+        void* const sqes = ring->sq.sqes;
+        size_t const sqesSz = ring->sq.sqes_sz;
+        void* const sqPtr = ring->sq.ring_ptr;
+        size_t const sqSz = ring->sq.ring_sz;
+        void* const cqPtr = ring->cq.ring_ptr;
+        size_t const cqSz = ring->cq.ring_sz;
+        if (sqes && sqesSz)
+        {
+            (void)::munmap(sqes, sqesSz);
+        }
+        if (sqPtr && sqSz)
+        {
+            (void)::munmap(sqPtr, sqSz);
+        }
+        if (cqPtr && cqSz && cqPtr != sqPtr)
+        {
+            (void)::munmap(cqPtr, cqSz);
+        }
+        ring->sq.sqes = nullptr;
+        ring->sq.sqes_sz = 0;
+        ring->sq.ring_ptr = nullptr;
+        ring->sq.ring_sz = 0;
+        ring->cq.ring_ptr = nullptr;
+        ring->cq.ring_sz = 0;
+    }
+    if ((ring->int_flags & IORING_ENTER_REGISTERED_RING) != 0)
+    {
+        (void)io_uring_unregister_ring_fd(ring);
+    }
+    if (ring->ring_fd != -1)
+    {
+        (void)::close(ring->ring_fd);
+        ring->ring_fd = -1;
+    }
+#else
+    io_uring_queue_exit(ring);
+#endif
 }
 
 void Uring::Init()

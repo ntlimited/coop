@@ -40,7 +40,7 @@ bool WakeRing::Prepare()
     ret = io_uring_register_probe(&m_sender, probe, 256);
     if (ret < 0 || !io_uring_opcode_supported(probe, IORING_OP_MSG_RING))
     {
-        io_uring_queue_exit(&m_sender);
+        Uring::QueueExit(&m_sender);
         return false;
     }
     m_initialized = true;
@@ -61,7 +61,7 @@ void WakeRing::Close()
         return;
     m_target.store(-1, std::memory_order_release);
     m_initialized = false;
-    io_uring_queue_exit(&m_sender);
+    Uring::QueueExit(&m_sender);
 }
 
 uint64_t WakeRing::AuxiliarySendCount() const noexcept

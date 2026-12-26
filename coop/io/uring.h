@@ -121,6 +121,7 @@ struct Uring
 
     void Init();
     void Teardown();
+    static void QueueExit(struct io_uring* ring);
 
     // Submit any pending SQEs to the kernel. Returns the number of SQEs submitted (from
     // io_uring_submit), or 0 if nothing was pending.

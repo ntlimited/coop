@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "coop/detail/asan_fiber.h"
 #include "coop/io/buf_lease.h"
 #include "coop/io/buffer_ring.h"
 #include "coop/self.h"
@@ -293,7 +294,16 @@ extern "C" int __wrap_io_uring_free_buf_ring(io_uring* ring, io_uring_buf_ring* 
                                              unsigned entries, int group)
 {
     if (!kernel)
+    {
+#if COOP_HAVE_TSAN
+        int const unreg = __real_io_uring_unregister_buf_ring(ring, group);
+        if (unreg != 0)
+            return unreg;
+        return __real_munmap(mapping, size_t(entries) * sizeof(io_uring_buf)) == 0 ? 0 : -errno;
+#else
         return __real_io_uring_free_buf_ring(ring, mapping, entries, group);
+#endif
+    }
     int result = __wrap_io_uring_unregister_buf_ring(ring, group);
     if (result != 0)
         return result;

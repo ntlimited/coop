@@ -1,6 +1,12 @@
 # Standalone defaults match CMake Debug. Dependencies and the C++ toolchain are fetched.
 build --compilation_mode=dbg
 build --platforms=//bazel:linux
+# Keep the host first for build tools. Bazel 9's default test toolchain
+# needs the target's gnu.2.31 constraint, which the host platform lacks.
+build --extra_execution_platforms=@platforms//host:host,//bazel:linux
+# Keep dependency includes on -isystem so their headers retain their search
+# order and stay outside a consumer's -Werror policy.
+build --features=system_include_paths
 build --cxxopt=-std=c++20
 build --jobs=8
 build --@curl//:ssl_lib=openssl
@@ -42,6 +48,7 @@ build:ubuntu_pbuf_workaround --//bazel:workaround_ubuntu_pbuf_reserved_check=tru
 
 # Compile checks from an x86_64 client; native ARM CI uses the default platform.
 build:aarch64 --platforms=@llvm//platforms:linux_aarch64_gnu.2.31
+build:aarch64 --extra_execution_platforms=@platforms//host:host,@llvm//platforms:linux_aarch64_gnu.2.31
 
 # Remote execution, credentials, and machine-specific settings belong to the user.
 try-import %workspace%/user.bazelrc

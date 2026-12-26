@@ -5,9 +5,10 @@ load(":settings.bzl", "coop_configuration")
 package(default_visibility = ["//visibility:public"])
 
 # Keep native CPU selection while supplying io_uring-era Linux UAPI headers.
+# Bazel 9 removed the builtin @local_config_platform repository.
 platform(
     name = "linux",
-    parents = ["@local_config_platform//:host"],
+    parents = ["@platforms//host:host"],
     constraint_values = ["@llvm//constraints/libc:gnu.2.31"],
 )
 

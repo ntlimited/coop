@@ -14,11 +14,28 @@ single_version_override(
 )
 
 bazel_dep(name = "liburing", version = "2.14.bcr.2")
-bazel_dep(name = "spdlog", version = "1.16.0")
+bazel_dep(name = "spdlog", version = "1.16.0.bcr.1")
 bazel_dep(name = "openssl", version = "3.5.5.bcr.4")
 bazel_dep(name = "curl", version = "8.12.0.bcr.2")
 bazel_dep(name = "googletest", version = "1.15.2")
 bazel_dep(name = "google_benchmark", version = "1.9.1")
+
+# Keep the C++ sources pinned while loading the rules removed from Bazel 9.
+# Bazel's own dependency graph would otherwise select a newer GoogleTest.
+single_version_override(
+    module_name = "googletest",
+    version = "1.15.2",
+    patches = ["//bazel/patches:googletest_bazel9.patch"],
+    patch_strip = 1,
+)
+single_version_override(
+    module_name = "google_benchmark",
+    patches = ["//bazel/patches:google_benchmark_bazel9.patch"],
+    patch_strip = 1,
+)
+
+# google_benchmark and libpfm request releases using removed rule() arguments.
+bazel_dep(name = "rules_foreign_cc", version = "0.15.1", repo_name = None)
 
 # Fetched LLVM, libc++, Linux headers, and glibc ABI stubs: no client /usr sysroot.
 # Register both native CI architectures; execution settings stay in the user's rc.

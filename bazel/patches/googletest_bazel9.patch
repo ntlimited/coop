@@ -1,0 +1,14 @@
+--- a/MODULE.bazel
++++ b/MODULE.bazel
+@@ -49,3 +49,5 @@
++bazel_dep(name = "rules_cc", version = "0.2.17")
++
+ bazel_dep(name = "re2",
+           repo_name = "com_googlesource_code_re2",
+           version = "2024-07-02")
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -33,1 +33,3 @@
++load("@rules_cc//cc:defs.bzl", "cc_library", "cc_test")
++
+ package(default_visibility = ["//visibility:public"])

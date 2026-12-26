@@ -77,7 +77,11 @@ int main(int argc, char** argv)
     cfg.directYield = g_direct;
     cfg.directYieldBudget = (int)g_budget;
     cfg.ioPresentLimit = g_iopresent;
-    if (g_noTaskrun) cfg.uring.coopTaskrun = false;
+    if (g_noTaskrun)
+    {
+        cfg.uring.coopTaskrun = false;
+        cfg.uring.deferTaskrun = false;
+    }
 
     coop::Cooperator co(cfg);
     coop::Thread th(&co);

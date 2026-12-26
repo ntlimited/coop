@@ -107,7 +107,7 @@ void InstallHandler()
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_sigaction = StallSignalHandler;
-        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
         sigemptyset(&sa.sa_mask);
         sigaction(SIGURG, &sa, &g_prevAction);
     }

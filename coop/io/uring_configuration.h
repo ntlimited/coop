@@ -41,11 +41,14 @@ struct UringConfiguration
 
     // IORING_SETUP_DEFER_TASKRUN: stronger variant of coopTaskrun. Task_work is only processed
     // when the application explicitly requests it (io_uring_get_events), giving full control
-    // over when completions are processed. Requires SINGLE_ISSUER (always forced) and kernel
-    // 6.1+. Supersedes coopTaskrun — when both are set, deferTaskrun takes priority and
-    // coopTaskrun is used as the fallback if the kernel rejects DEFER_TASKRUN.
+    // over when completions are processed. Paired with IORING_SETUP_TASKRUN_FLAG, Poll() fuses
+    // SQE submission and deferred task_work harvesting into a single io_uring_submit_and_get_events()
+    // call gated on pending work, eliminating async TWA_SIGNAL transitions at zero extra syscall
+    // cost. Requires SINGLE_ISSUER (always forced) and kernel 6.1+. Supersedes coopTaskrun —
+    // when both are set, deferTaskrun takes priority and coopTaskrun is used as the fallback if
+    // the kernel rejects DEFER_TASKRUN.
     //
-    bool deferTaskrun = false;
+    bool deferTaskrun = true;
 
     // IORING_SETUP_SINGLE_ISSUER is always forced and is not configurable — the cooperative
     // model guarantees only the cooperator's thread submits to the ring.
@@ -102,7 +105,7 @@ static const UringConfiguration s_defaultUringConfiguration = {
     .sqpollIdleMs = 0,
     .iopoll = false,
     .coopTaskrun = true,
-    .deferTaskrun = false,
+    .deferTaskrun = true,
 };
 
 } // end namespace io

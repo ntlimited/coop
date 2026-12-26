@@ -341,3 +341,48 @@ TEST(StallDetectorTest, DelayedSignalCannotSupplyAnotherCooperatorsReport)
     EXPECT_EQ(secondReport.context, nullptr);
     EXPECT_STREQ(secondReport.name, "");
 }
+
+// A stalled 4 KiB microstack with ~2.5 KiB of active stack locals must survive SIGURG capture
+// cleanly because StallSignalHandler runs on SignalStack's SA_ONSTACK alternate stack.
+//
+TEST(StallDetectorTest, CapturesStalledMicrostackOnAlternateSignalStack)
+{
+    coop::Cooperator co;
+    coop::Thread thread(&co);
+
+    std::atomic<int> reports{0};
+    std::atomic<int> capturedDepth{0};
+
+    coop::StallDetector det(&co, std::chrono::milliseconds(20),
+        [&](const coop::StallDetector::Report& r)
+        {
+            capturedDepth.store(r.depth, std::memory_order_relaxed);
+            reports.fetch_add(1, std::memory_order_release);
+        });
+
+    co.SubmitSync([&](coop::Context* ctx)
+    {
+        ASSERT_TRUE(ctx->GetCooperator()->Spawn(coop::s_microConfiguration,
+            [&](coop::Context* micro)
+            {
+                micro->SetName("micro-staller");
+                alignas(16) volatile uint8_t localFrame[2304];
+                for (size_t i = 0; i < sizeof(localFrame); i += 64)
+                {
+                    localFrame[i] = static_cast<uint8_t>(i);
+                }
+
+                int64_t const start = coop::time::MonotonicMicros();
+                while (reports.load(std::memory_order_acquire) == 0 &&
+                       coop::time::MonotonicMicros() - start < 500000)
+                {
+                    localFrame[0] = static_cast<uint8_t>(localFrame[0] + 1);
+                }
+            }));
+        ctx->JoinChildren();
+        ctx->GetCooperator()->Shutdown();
+    });
+
+    EXPECT_GE(reports.load(std::memory_order_acquire), 1);
+    EXPECT_GE(capturedDepth.load(std::memory_order_relaxed), 1);
+}

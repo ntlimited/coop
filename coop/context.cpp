@@ -135,6 +135,61 @@ bool Context::Yield(const bool force /* = false */)
     return true;
 }
 
+bool Context::YieldFastFallback(const bool force /* = false */)
+{
+    detail::AssertYieldAllowed(m_cooperator, "YieldFast");
+
+    if (!force && !--m_currentPriority)
+    {
+        return false;
+    }
+
+    assert(m_epochState.traversal.IsUnpinned()
+           && "cannot YieldFast while traversal epoch is pinned");
+    detail::AssertNotInThunk();
+    debug::AssertNoOutstandingBorrows(this);
+
+    m_currentPriority = m_priority;
+
+    return m_cooperator->YieldFastFallbackFrom(this);
+}
+
+#if COOP_HAVE_PRESERVE_NONE
+extern "C" COOP_PRESERVE_NONE int _coop_yield_fast_body(coop::Context* ctx, int force)
+{
+    coop::detail::AssertYieldAllowed(ctx->GetCooperator(), "YieldFast");
+
+    if (!force && !--ctx->m_currentPriority)
+    {
+        return 0;
+    }
+
+    assert(ctx->m_epochState.traversal.IsUnpinned()
+           && "cannot YieldFast while traversal epoch is pinned");
+    coop::detail::AssertNotInThunk();
+    coop::debug::AssertNoOutstandingBorrows(ctx);
+
+    ctx->m_currentPriority = ctx->m_priority;
+
+    return ctx->GetCooperator()->YieldFastFrom(ctx) ? 1 : 0;
+}
+#endif
+
+bool Context::Checkpoint()
+{
+    return m_cooperator->Checkpoint(this);
+}
+
+void Cooperator::CheckpointAssertValid(Context* ctx)
+{
+    assert(ctx != nullptr && m_scheduled == ctx);
+    detail::AssertYieldAllowed(this, "Checkpoint");
+    assert(ctx->m_epochState.traversal.IsUnpinned()
+           && "cannot Checkpoint while traversal epoch is pinned");
+    detail::AssertNotInThunk();
+    debug::AssertNoOutstandingBorrows(ctx);
+}
+
 bool Context::SchedulingCheckpoint()
 {
     if (!m_cooperator->m_schedAdversarial || m_cooperator->m_yielded.IsEmpty())

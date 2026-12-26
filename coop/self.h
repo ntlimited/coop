@@ -20,6 +20,10 @@ inline bool CanYield() noexcept;
 
 inline bool Yield();
 
+inline bool YieldFast(bool force = false);
+
+inline bool Checkpoint();
+
 inline bool IsKilled();
 
 inline bool IsShuttingDown();

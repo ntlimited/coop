@@ -2,12 +2,29 @@
 
 #include <cstddef>
 
+#include "detail/asan_fiber.h"
+
 // CMake and Bazel propagate one build-level value to the library and its consumers.
 // An unmanaged build defaults to 16 KiB; define this macro consistently in every
 // translation unit (65536 is the sanitizer default supplied by both build systems).
 //
 #ifndef COOP_DEFAULT_STACK_SIZE
 #define COOP_DEFAULT_STACK_SIZE 16384
+#endif
+
+// Compact 4 KiB microstack budget for leaf tasks and dense fan-out that perform bounded local
+// work without deep third-party call chains. Expands automatically to at least 64 KiB under
+// AddressSanitizer or ThreadSanitizer (whether configured by the build system or detected directly
+// by the compiler) or whenever COOP_DEFAULT_STACK_SIZE exceeds 16 KiB.
+//
+#ifndef COOP_MICRO_STACK_SIZE
+#if COOP_HAVE_ASAN || COOP_HAVE_TSAN || defined(COOP_ASAN_CONFIGURED) || \
+    defined(COOP_TSAN_CONFIGURED) || (COOP_DEFAULT_STACK_SIZE > 16384)
+#define COOP_MICRO_STACK_SIZE \
+    ((COOP_DEFAULT_STACK_SIZE) >= 65536 ? (COOP_DEFAULT_STACK_SIZE) : 65536)
+#else
+#define COOP_MICRO_STACK_SIZE 4096
+#endif
 #endif
 
 namespace coop
@@ -42,6 +59,14 @@ struct SpawnConfiguration
 static const SpawnConfiguration s_defaultConfiguration = {
     .priority = 0,
     .stackSize = COOP_DEFAULT_STACK_SIZE,
+    .daemon = false,
+    .defer = false,
+    .detached = false,
+};
+
+static const SpawnConfiguration s_microConfiguration = {
+    .priority = 0,
+    .stackSize = COOP_MICRO_STACK_SIZE,
     .daemon = false,
     .defer = false,
     .detached = false,

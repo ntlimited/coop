@@ -83,7 +83,7 @@ static constexpr int COOPERATOR_LIST_REGISTRY = 0;
 struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTRY>
 {
     using RegistryList = EmbeddedList<Cooperator, int, COOPERATOR_LIST_REGISTRY>;
-    thread_local static Cooperator* thread_cooperator;
+    constinit thread_local static Cooperator* thread_cooperator;
 
     static constexpr size_t LOCAL_STORAGE_SIZE = 4096;
 
@@ -270,6 +270,32 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     // The other half of `Yield()` which resumes into the cooperator's code
     //
     void YieldFrom(Context* ctx);
+
+    // Caller-saved preserve_none fast yield path and standard-ABI fallback backing YieldFast().
+    //
+#if COOP_HAVE_PRESERVE_NONE
+    COOP_PRESERVE_NONE bool YieldFastFrom(Context* ctx);
+#endif
+    bool YieldFastFallbackFrom(Context* ctx);
+
+    // Inline hot-loop cooperative safepoint backing Context::Checkpoint() and coop::Checkpoint().
+    // Checks runnable peers and locally queued SQEs immediately on every call while amortizing
+    // kernel-mapped ring/submission/timer inspection across directYieldBudget steps.
+    //
+    bool Checkpoint(Context* ctx)
+    {
+#if !defined(NDEBUG) || defined(COOP_ENABLE_BURST_CHECKS)
+        CheckpointAssertValid(ctx);
+#endif
+        if (m_yielded.IsEmpty() &&
+            !m_uring.HasPendingSubmissions() &&
+            m_directYieldsRemaining > 1) [[likely]]
+        {
+            --m_directYieldsRemaining;
+            return false;
+        }
+        return CheckpointSlow(ctx);
+    }
 
     void Block(Context* ctx);
 
@@ -508,6 +534,7 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
             std::memory_order_acquire);
     }
 
+    bool IsSeededScheduling() const noexcept { return m_schedControlled; }
     bool IsAdversarial() const noexcept { return m_schedAdversarial; }
 
     // Non-yielding burst depth and outermost lexical site (active in debug or when
@@ -628,6 +655,8 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     void EnterContext(Context* ctx);
     void DeferContext(Context* ctx);
+    void CheckpointAssertValid(Context* ctx);
+    [[gnu::noinline, gnu::cold]] bool CheckpointSlow(Context* ctx);
 
     void HandleCooperatorResumption(const SchedulerJumpResult res);
 
@@ -993,6 +1022,29 @@ inline bool Yield()
     }
 #endif
     return Self()->Yield();
+}
+
+__attribute__((always_inline)) inline bool YieldFast(bool force)
+{
+#if !defined(NDEBUG) || defined(COOP_ENABLE_BURST_CHECKS)
+    if (Cooperator::thread_cooperator->NoYieldDepth() != 0) [[unlikely]]
+    {
+        detail::FailNoYieldViolation(Cooperator::thread_cooperator, "YieldFast");
+    }
+#endif
+    return Self()->YieldFast(force);
+}
+
+__attribute__((always_inline)) inline bool Checkpoint()
+{
+    Cooperator* const co = Cooperator::thread_cooperator;
+#if !defined(NDEBUG) || defined(COOP_ENABLE_BURST_CHECKS)
+    if (co->NoYieldDepth() != 0) [[unlikely]]
+    {
+        detail::FailNoYieldViolation(co, "Checkpoint");
+    }
+#endif
+    return co->Checkpoint(co->Scheduled());
 }
 
 inline bool IsKilled()

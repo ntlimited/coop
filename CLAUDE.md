@@ -91,6 +91,8 @@ Contexts are the unit of execution. Each has its own stack segment allocated by 
 ```cpp
 ctx->SetName("name");
 ctx->Yield();           // cooperate — return control to scheduler
+ctx->YieldFast();       // caller-saved preserve_none yield + quiet lone-context elision
+ctx->Checkpoint();      // inline zero-spill hot-loop safepoint
 ctx->IsKilled();        // check kill signal
 ctx->GetCooperator();   // owning cooperator
 ctx->Parent();          // parent context (tree structure)
@@ -106,6 +108,8 @@ Thread-local convenience functions that avoid explicit cooperator/context refere
 ```cpp
 Context* Self();              // current context
 bool Yield();                 // cooperate
+bool YieldFast(bool force = false); // caller-saved preserve_none yield
+bool Checkpoint();            // inline zero-spill hot-loop safepoint
 bool IsKilled();              // check kill signal
 bool IsShuttingDown();        // check cooperator shutdown
 Cooperator* GetCooperator();  // thread-local cooperator
@@ -123,11 +127,13 @@ Launch<MyHandler>(args...);
 ### StackPool (`coop/stack_pool.h`)
 Size-class allocator for context stack segments, owned by `Cooperator`. 9 power-of-2 buckets
 (4KB–1MB) with tiered retention caps and per-bucket circular rings (LIFO hot reuse, FIFO oldest
-eviction), eliminating mmap/malloc syscalls on the spawn/exit hot path across both runtime default
-and larger consumer stack budgets. Stack sizes in `SpawnConfiguration` are transparently rounded
-up. The default is 16KB, or 64KB when compiled with AddressSanitizer to allow for instrumented
-frames and intercepted library calls. Explicit stack sizes and the `COOP_DEFAULT_STACK_SIZE` build
-override take precedence. See `coop/CLAUDE.md` for internals.
+eviction) whose cache-hit pop/push and `constexpr RoundUpStackSize` inline directly on the
+spawn/exit hot path. Stack sizes in `SpawnConfiguration` are transparently rounded up.
+`s_defaultConfiguration` uses 16KB (or 64KB under AddressSanitizer/ThreadSanitizer);
+`s_microConfiguration` (`COOP_MICRO_STACK_SIZE`) provides a 4KB microstack preset for leaf tasks
+and dense fan-out (expanding automatically to `COOP_DEFAULT_STACK_SIZE` under sanitizers).
+Explicit stack sizes and the `COOP_DEFAULT_STACK_SIZE` build override take precedence. See
+`coop/CLAUDE.md` for internals.
 
 ### Spawn vs Launch (`coop/cooperator.h`)
 Two ways to create contexts:

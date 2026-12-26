@@ -91,6 +91,7 @@ int main(int argc, char* argv[])
     {
         config.uring.sqpoll = true;
         config.uring.coopTaskrun = false;
+        config.uring.deferTaskrun = false;
         config.uring.entries = 1024;
     }
 

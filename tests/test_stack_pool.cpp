@@ -455,3 +455,83 @@ TEST(StackPoolArenaTest, HugepageSlabsAreOptInByDefaultAndViaCooperatorConfig)
     cfg.useHugepageSlabs = true;
     EXPECT_TRUE(coop::detail::EffectiveStackPoolConfig(cfg).useHugepageSlabs);
 }
+
+TEST(StackPoolArenaTest, MicroConfigurationSpawnsAndPools4KiBMicrostacks)
+{
+    EXPECT_EQ(coop::s_microConfiguration.stackSize, static_cast<size_t>(COOP_MICRO_STACK_SIZE));
+    size_t const expectedSegmentSize =
+        coop::StackPool::RoundUpStackSize(coop::s_microConfiguration.stackSize);
+    EXPECT_EQ(coop::StackPool::RoundUpStackSize(0), 4096u);
+    EXPECT_EQ(coop::StackPool::RoundUpStackSize(1), 4096u);
+    EXPECT_EQ(coop::StackPool::RoundUpStackSize(4096), 4096u);
+    EXPECT_EQ(coop::StackPool::RoundUpStackSize(4097), 8192u);
+    EXPECT_EQ(coop::StackPool::RoundUpStackSize(16384), 16384u);
+    EXPECT_EQ(coop::StackPool::RoundUpStackSize(1048576), 1048576u);
+    EXPECT_EQ(coop::StackPool::RoundUpStackSize(1048577), 1048704u);
+
+    // Defensive normalization on raw pool calls (0, non-power-of-two, and unaligned oversize).
+    //
+    {
+        coop::StackPool pool({.guardPages = false});
+        void* pZero = pool.Allocate(0);
+        ASSERT_NE(pZero, nullptr);
+        pool.Free(pZero, 0);
+        EXPECT_EQ(pool.Allocate(4096), pZero);
+        pool.Free(pZero, 4096);
+
+        void* pOdd = pool.Allocate(8193);
+        ASSERT_NE(pOdd, nullptr);
+        pool.Free(pOdd, 8193);
+        EXPECT_EQ(pool.Allocate(16384), pOdd);
+        pool.Free(pOdd, 16384);
+
+        void* pOver = pool.Allocate(1048577);
+        ASSERT_NE(pOver, nullptr);
+        pool.Free(pOver, 1048577);
+    }
+
+    coop::Cooperator cooperator;
+    coop::Thread thread(&cooperator);
+
+    bool ok = cooperator.SubmitSync([expectedSegmentSize](coop::Context* ctx)
+    {
+        auto* co = ctx->GetCooperator();
+        coop::Context* first = nullptr;
+        coop::Context* second = nullptr;
+        uint64_t sum = 0;
+
+        // Oversized capture that would encroach on ContextInit's top-of-segment bootstrap area
+        // must be cleanly refused before construction.
+        //
+        struct TooLargeFor4KiB
+        {
+            uint8_t payload[4000]{};
+            void operator()(coop::Context*) const {}
+        };
+        EXPECT_FALSE(co->Spawn({.priority = 0, .stackSize = 4096}, TooLargeFor4KiB{}));
+
+        ASSERT_TRUE(co->Spawn(coop::s_microConfiguration, [&](coop::Context* child)
+        {
+            first = child;
+            EXPECT_EQ(child->m_segment.Size(), expectedSegmentSize);
+            child->Yield(true);
+            sum += 17;
+        }));
+        ctx->JoinChildren();
+
+        ASSERT_TRUE(co->Spawn(coop::s_microConfiguration, [&](coop::Context* child)
+        {
+            second = child;
+            EXPECT_EQ(child->m_segment.Size(), expectedSegmentSize);
+            child->Yield(true);
+            sum += 25;
+        }));
+        ctx->JoinChildren();
+
+        EXPECT_NE(first, nullptr);
+        EXPECT_EQ(first, second);
+        EXPECT_EQ(sum, 42u);
+    });
+    EXPECT_TRUE(ok);
+    cooperator.Shutdown();
+}

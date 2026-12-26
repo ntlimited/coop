@@ -234,8 +234,9 @@ cc_test(
         "coop/detail/context_switch.S",
         "coop/detail/context_switch.h",
         "coop/detail/asan_fiber.h",
+        "coop/detail/stack_walk.h",
     ],
-    copts = COOP_COPTS,
+    copts = COOP_COPTS + ["-fno-optimize-sibling-calls"],
     deps = ["@googletest//:gtest_main"],
 )
 

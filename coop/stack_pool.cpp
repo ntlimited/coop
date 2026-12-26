@@ -97,26 +97,9 @@ StackPool::~StackPool()
     }
 }
 
-size_t StackPool::RoundUpStackSize(size_t stackSize)
+void* StackPool::AllocateSlow(size_t stackSize)
 {
-    if (stackSize <= MIN_STACK_SIZE) return MIN_STACK_SIZE;
-    if (stackSize > MAX_POOLED_STACK) return stackSize;
-
-    // Round up to next power of 2
-    //
-    stackSize--;
-    stackSize |= stackSize >> 1;
-    stackSize |= stackSize >> 2;
-    stackSize |= stackSize >> 4;
-    stackSize |= stackSize >> 8;
-    stackSize |= stackSize >> 16;
-    stackSize |= stackSize >> 32;
-    stackSize++;
-    return stackSize;
-}
-
-void* StackPool::Allocate(size_t stackSize)
-{
+    stackSize = RoundUpStackSize(stackSize);
     if (m_failNextAllocation)
     {
         m_failNextAllocation = false;
@@ -141,7 +124,6 @@ void* StackPool::Allocate(size_t stackSize)
         bucket.count--;
         uint32_t const top = (bucket.head + bucket.count) & bucket.mask;
         void* ptr = bucket.slots[top];
-        m_cachedBytes -= sizeof(Context) + stackSize;
         m_hits++;
 
         // A recycled segment carries whatever shadow state its last tenant left. Freshly mapped or
@@ -156,8 +138,9 @@ void* StackPool::Allocate(size_t stackSize)
     return RawAllocate(idx, stackSize);
 }
 
-void StackPool::Free(void* ptr, size_t stackSize)
+void StackPool::FreeSlow(void* ptr, size_t stackSize)
 {
+    stackSize = RoundUpStackSize(stackSize);
     if (stackSize > MAX_POOLED_STACK)
     {
         RawFree(ptr, -1, stackSize);
@@ -181,14 +164,12 @@ void StackPool::Free(void* ptr, size_t stackSize)
         void* evict = bucket.slots[bucket.head];
         bucket.head = (bucket.head + 1) & bucket.mask;
         bucket.count--;
-        m_cachedBytes -= sizeof(Context) + stackSize;
         RawFree(evict, idx, stackSize);
     }
 
     uint32_t const tail = (bucket.head + bucket.count) & bucket.mask;
     bucket.slots[tail] = ptr;
     bucket.count++;
-    m_cachedBytes += sizeof(Context) + stackSize;
 }
 
 void StackPool::Drain()
@@ -205,17 +186,19 @@ void StackPool::Drain()
         bucket.head = 0;
         bucket.count = 0;
     }
-    m_cachedBytes = 0;
 }
 
 StackPool::Stats StackPool::GetStats() const
 {
     size_t cached = 0;
+    size_t totalBytes = 0;
     for (int i = 0; i < NUM_BUCKETS; i++)
     {
-        cached += m_buckets[i].count;
+        size_t const count = m_buckets[i].count;
+        cached += count;
+        totalBytes += count * (sizeof(Context) + BucketSize(i));
     }
-    return Stats{cached, m_cachedBytes, m_hits, m_misses, m_slabCount, m_liveSlabSegments};
+    return Stats{cached, totalBytes, m_hits, m_misses, m_slabCount, m_liveSlabSegments};
 }
 
 bool StackPool::UsesGuardPages(size_t stackSize) const
@@ -249,23 +232,6 @@ void const* StackPool::FindSlabBase(void const* ptr) const
         }
     }
     return nullptr;
-}
-
-int StackPool::BucketIndex(size_t stackSize)
-{
-    // stackSize must be a power of 2 in [MIN_STACK_SIZE, MAX_POOLED_STACK]
-    //
-    assert(stackSize >= MIN_STACK_SIZE && stackSize <= MAX_POOLED_STACK);
-    assert((stackSize & (stackSize - 1)) == 0);
-    int bits = __builtin_ctzl(stackSize);
-    int idx = bits - 12;  // 12 = log2(4096)
-    assert(idx >= 0 && idx < NUM_BUCKETS);
-    return idx;
-}
-
-size_t StackPool::BucketSize(int index)
-{
-    return MIN_STACK_SIZE << index;
 }
 
 uint32_t StackPool::ComputeBucketCap(int index) const

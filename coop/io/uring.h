@@ -80,7 +80,12 @@ struct Uring
     // continuation drain uses it to yield back to the scheduler the instant real IO is ready,
     // rather than running a fixed thunk budget.
     //
-    bool HasPendingCompletions() const;
+    bool HasPendingCompletions() const
+    {
+        return io_uring_cq_ready(&m_ring) > 0 ||
+               (IO_URING_READ_ONCE(*m_ring.sq.kflags) &
+                (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW));
+    }
 
     // True when SQEs have been queued (Handle::Submit et al.) but not yet flushed to the kernel with
     // io_uring_submit. Deferred submission batches these to the batch-boundary Poll for throughput,
@@ -89,20 +94,29 @@ struct Uring
     //
     bool HasPendingSubmissions() const { return m_pendingSqes > 0; }
 
+    // True when kernel task_work or CQ overflow requires an io_uring_enter(GETEVENTS) to
+    // materialize completions into the mapped CQ ring (or when a fallback DEFER_TASKRUN ring
+    // lacks IORING_SETUP_TASKRUN_FLAG while operations are in flight). Distinct from
+    // io_uring_cq_ready(), which ReapIfReady() can drain in userspace without submitting SQEs.
+    //
+    bool NeedsKernelEnter() const
+    {
+        return (IO_URING_READ_ONCE(*m_ring.sq.kflags) &
+                (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) != 0 ||
+               ((m_ring.flags & (IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG)) ==
+                    IORING_SETUP_DEFER_TASKRUN &&
+                m_pendingOps > 0);
+    }
+
     // True when Poll() has work to do — deferred SQEs awaiting io_uring_submit, CQEs already
-    // materialized in the completion ring, kernel task_work or CQ overflow requiring an enter, or
-    // in-flight operations under a DEFER_TASKRUN ring that lacks IORING_SETUP_TASKRUN_FLAG. Pure
-    // userspace reads of ring state; zero syscalls when idle.
+    // materialized in the completion ring, or kernel task_work / CQ overflow requiring an enter.
+    // Pure userspace reads of ring state; zero syscalls when idle.
     //
     bool NeedsPoll() const
     {
         return m_pendingSqes > 0 ||
                io_uring_cq_ready(&m_ring) > 0 ||
-               (IO_URING_READ_ONCE(*m_ring.sq.kflags) &
-                (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) ||
-               ((m_ring.flags & (IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG)) ==
-                    IORING_SETUP_DEFER_TASKRUN &&
-                m_pendingOps > 0);
+               NeedsKernelEnter();
     }
 
     void Init();

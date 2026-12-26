@@ -25,6 +25,34 @@ struct Context;
 //
 extern "C" int _coop_switch_context(void** from_sp, void* to_sp, int result);
 
+// Compiler-visible caller-saved switch convention (Clang 19+ preserve_none on x86-64 and
+// aarch64). Unlike inline-asm clobber delegation (which hides the call from red-zone and whole-
+// program analysis; see docs/context_switch_core_01.md), preserve_none is a real compiler-modeled
+// calling convention in which GPRs (except frame/stack/base pointers) and SIMD registers
+// (including aarch64 d8-d15) are caller-saved across the call boundary. Callers spill only values
+// actually live across YieldFast(), while _coop_switch_context_fast saves and restores only the
+// frame link and base pointer (rbp, rbx + ret on x86-64; x29, x30, x19 on aarch64) at the exact
+// same 56-byte / 160-byte stack offsets decoded by detail/stack_walk.h and tools/coop_gdb.py.
+// Non-Clang toolchains dispatch to a distinct standard-ABI fallback symbol so mixed-toolchain
+// builds remain link- and ABI-safe.
+//
+#if defined(__clang__) && (__clang_major__ >= 19) && \
+    (defined(__x86_64__) || defined(__aarch64__)) && \
+    __has_cpp_attribute(clang::preserve_none)
+#  define COOP_HAVE_PRESERVE_NONE 1
+#  define COOP_PRESERVE_NONE [[clang::preserve_none]]
+#else
+#  define COOP_HAVE_PRESERVE_NONE 0
+#  define COOP_PRESERVE_NONE
+#endif
+
+#if COOP_HAVE_PRESERVE_NONE
+extern "C" int _coop_switch_context_to_fast(void** from_sp, void* to_sp, int result);
+extern "C" COOP_PRESERVE_NONE int _coop_switch_context_fast(
+    void** from_sp, void* to_sp, int result, int target_fast);
+extern "C" COOP_PRESERVE_NONE int _coop_yield_fast_entry(coop::Context* ctx, int force);
+#endif
+
 // ContextSwitch — the call-site wrapper around _coop_switch_context.
 //
 // This is a plain, compiler-visible function call on every architecture, and that is a
@@ -54,6 +82,31 @@ extern "C" int _coop_switch_context(void** from_sp, void* to_sp, int result);
 static inline COOP_SWITCH_WRAPPER_ATTR int ContextSwitch(void** from_sp, void* to_sp, int result)
 {
     return _coop_switch_context(from_sp, to_sp, result);
+}
+
+static inline COOP_SWITCH_WRAPPER_ATTR int ContextSwitchTo(
+    void** from_sp, void* to_sp, int result, bool targetFast)
+{
+#if COOP_HAVE_PRESERVE_NONE
+    if (targetFast)
+    {
+        return _coop_switch_context_to_fast(from_sp, to_sp, result);
+    }
+#else
+    (void)targetFast;
+#endif
+    return _coop_switch_context(from_sp, to_sp, result);
+}
+
+COOP_PRESERVE_NONE static inline COOP_SWITCH_WRAPPER_ATTR int ContextSwitchFast(
+    void** from_sp, void* to_sp, int result, int targetFast)
+{
+#if COOP_HAVE_PRESERVE_NONE
+    return _coop_switch_context_fast(from_sp, to_sp, result, targetFast);
+#else
+    (void)targetFast;
+    return _coop_switch_context(from_sp, to_sp, result);
+#endif
 }
 
 // Assembly trampoline — first code a new context executes after the core restores its initial

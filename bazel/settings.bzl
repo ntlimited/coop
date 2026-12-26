@@ -25,6 +25,10 @@ def _configuration_impl(ctx):
         "COOP_PERF_MODE=%d" % mode,
         "SPDLOG_ACTIVE_LEVEL=%d" % level,
     ]
+    if ctx.attr.asan[BuildSettingInfo].value:
+        defines.append("COOP_ASAN_CONFIGURED=1")
+    if ctx.attr.tsan[BuildSettingInfo].value:
+        defines.append("COOP_TSAN_CONFIGURED=1")
     if ctx.attr.pbuf_workaround[BuildSettingInfo].value:
         defines.append("COOP_WORKAROUND_UBUNTU_PBUF_RESERVED_CHECK=1")
     for attr, macro in [(ctx.attr.counters, "COOP_PERF_USER_COUNTERS"),

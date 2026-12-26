@@ -15,6 +15,12 @@ namespace coop
 
 namespace detail
 {
+    // Minimum headroom reserved above the placed callable/Launchable and its 16-byte-aligned bump
+    // heap base so ContextInit's initial register frame (64 B on x86-64, 160 B on AArch64) and
+    // CoopContextEntry bootstrap frames can never overlap the constructed object on small stacks.
+    //
+    static constexpr size_t kMinStackBootstrapBytes = 256;
+
     // The ContextVar region ends on a 16-byte boundary; the next object may require more.
     // Use the same absolute-address calculation for construction, invocation and destruction.
     //
@@ -101,13 +107,21 @@ bool Cooperator::Spawn(SpawnConfiguration const& config, Fn&& fn, Context::Handl
 
     void* launchBase = detail::StackObjectBase<Decayed>(spawnCtx);
 
-    // Padding for extended alignment can consume the remaining stack. Refuse before
-    // constructing ContextVars or moving the caller's object, including release builds.
-    // The Context has no children/waiters yet, so destruction rolls back registration.
+    // Padding for extended alignment or large captures can consume the remaining stack. Refuse
+    // before constructing ContextVars or moving the caller's object (including reserving room for
+    // ContextInit's initial save area at the top of the segment), in all build modes.
     //
     uintptr_t objectStart = reinterpret_cast<uintptr_t>(launchBase);
     uintptr_t stackEnd = reinterpret_cast<uintptr_t>(spawnCtx->m_segment.Top());
     if (objectStart > stackEnd || sizeof(Decayed) > stackEnd - objectStart)
+    {
+        spawnCtx->~Context();
+        m_stackPool.Free(alloc, actual.stackSize);
+        return false;
+    }
+    uintptr_t heapStart = (objectStart + sizeof(Decayed) + 15) & ~uintptr_t(15);
+    if (heapStart < objectStart || heapStart > stackEnd ||
+        stackEnd - heapStart < detail::kMinStackBootstrapBytes)
     {
         spawnCtx->~Context();
         m_stackPool.Free(alloc, actual.stackSize);
@@ -129,8 +143,6 @@ bool Cooperator::Spawn(SpawnConfiguration const& config, Fn&& fn, Context::Handl
         throw;
     }
 
-    uintptr_t heapStart = reinterpret_cast<uintptr_t>(launchBase) + sizeof(Decayed);
-    heapStart = (heapStart + 15) & ~uintptr_t(15);
     spawnCtx->m_heapTop = reinterpret_cast<void*>(heapStart);
 
     spawnCtx->m_entry = &SpawnTrampoline<Decayed>;
@@ -204,13 +216,21 @@ LaunchResult<T> Cooperator::Launch(SpawnConfiguration const& config, Context::Ha
 
     void* launchBase = detail::StackObjectBase<T>(spawnCtx);
 
-    // Padding for extended alignment can consume the remaining stack. Refuse before
-    // constructing ContextVars or moving the caller's object, including release builds.
-    // The Context has no children/waiters yet, so destruction rolls back registration.
+    // Padding for extended alignment or large Launchables can consume the remaining stack. Refuse
+    // before constructing ContextVars or the Launchable (including reserving room for ContextInit
+    // at the top of the segment), in all build modes.
     //
     uintptr_t objectStart = reinterpret_cast<uintptr_t>(launchBase);
     uintptr_t stackEnd = reinterpret_cast<uintptr_t>(spawnCtx->m_segment.Top());
     if (objectStart > stackEnd || sizeof(T) > stackEnd - objectStart)
+    {
+        spawnCtx->~Context();
+        m_stackPool.Free(alloc, actual.stackSize);
+        return {};
+    }
+    uintptr_t heapStart = (objectStart + sizeof(T) + 15) & ~uintptr_t(15);
+    if (heapStart < objectStart || heapStart > stackEnd ||
+        stackEnd - heapStart < detail::kMinStackBootstrapBytes)
     {
         spawnCtx->~Context();
         m_stackPool.Free(alloc, actual.stackSize);
@@ -233,8 +253,6 @@ LaunchResult<T> Cooperator::Launch(SpawnConfiguration const& config, Context::Ha
         throw;
     }
 
-    uintptr_t heapStart = reinterpret_cast<uintptr_t>(launchBase) + sizeof(T);
-    heapStart = (heapStart + 15) & ~uintptr_t(15);
     spawnCtx->m_heapTop = reinterpret_cast<void*>(heapStart);
 
     spawnCtx->m_entry = &LaunchTrampoline<T>;

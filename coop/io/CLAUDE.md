@@ -67,35 +67,31 @@ eventually fire and release it via `Finalize`.
 ## Uring Configuration (`uring_configuration.h`, `uring.cpp`)
 
 `UringConfiguration` controls io_uring setup flags. Key fields:
-- `coopTaskrun` (default **true**): `IORING_SETUP_COOP_TASKRUN` — defers kernel task_work to
-  the next `io_uring_enter()`. Natural fit: task_work runs during submission, so completions
-  are in the CQ by the time we peek. ~5% faster than bare at scale, lower variance.
-- `deferTaskrun`: `IORING_SETUP_DEFER_TASKRUN` — stronger variant, completions only appear
-  after explicit `io_uring_get_events()`. Gives full control but **adds ~20-30% overhead** in
-  coop's submit-then-wait pattern (extra kernel transition per Poll). Lower latency variance.
-  Use only when predictable completion timing matters more than throughput.
-- `SINGLE_ISSUER` is always forced (not configurable).
-
-**Benchmark finding**: `DEFER_TASKRUN` is consistently slower because coop's hot path is
-submit -> block -> wake-on-completion. With `COOP_TASKRUN`, task_work piggybacks on the submit
-`io_uring_enter()` for free. With `DEFER_TASKRUN`, `Poll()` must make a separate
-`io_uring_get_events()` syscall. See `bench_uring_config.cpp` for numbers.
+- `deferTaskrun` (default **true**): `IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG` —
+  stronger variant of `coopTaskrun` on kernel 6.1+. Kernel `task_work` runs only when explicitly
+  requested via `IORING_ENTER_GETEVENTS`, eliminating asynchronous `TWA_SIGNAL` interruptions while
+  `TASKRUN_FLAG` publishes `IORING_SQ_TASKRUN` in `sq.kflags` so `Poll()` fuses SQE submission and
+  deferred completion harvesting into a single `io_uring_submit_and_get_events()` call gated on
+  pending work (and `WaitAndPoll()` reaps completions directly without a second kernel entry).
+  Supersedes `coopTaskrun`, falling back automatically on older kernels.
+- `coopTaskrun` (default **true**, fallback when `deferTaskrun` is disabled or unsupported):
+  `IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG` — defers kernel `task_work` to the next
+  `io_uring_enter()` on kernel 5.19+.
+- `SINGLE_ISSUER` is always forced (not configurable), and `IORING_SETUP_NO_SQARRAY` is enabled
+  automatically on kernel 6.6+ with graceful fallback.
 
 **Deferred submission**: SQEs are not submitted to the kernel at `Handle::Submit()` time.
-Instead, `Uring::Poll()` calls `io_uring_submit()` unconditionally before processing CQEs.
-This batches multiple SQEs from a single context resume (or across resumes if poll frequency
-is reduced) into one `io_uring_enter()` syscall. For `COOP_TASKRUN`, this also flushes pending
-task_work. For `DEFER_TASKRUN`, `io_uring_get_events()` is additionally called since
-`io_uring_submit()` alone cannot flush deferred completions. `Uring::GetSqe()` provides
+Instead, `Uring::Poll()` gates kernel entry on pending SQEs or `IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW`
+in `sq.kflags`, batching multiple SQEs from a context resume (or across a 16-resume scheduler
+batch when peers are runnable) into one `io_uring_enter()` syscall while making zero syscalls when
+the ring is quiet. Under `DEFER_TASKRUN | TASKRUN_FLAG` (the default on kernel 6.1+), `Poll()`
+uses `io_uring_submit_and_get_events()` so SQE submission and deferred `task_work` harvesting fuse
+into a single syscall (+12–16% higher pipe/socket ping-pong throughput than `COOP_TASKRUN` with
+lower jitter); a separate `io_uring_get_events()` call runs only on fallback rings lacking
+`TASKRUN_FLAG`. Between resumes in a multi-context batch, materialized CQEs drain in userspace via
+`ReapIfReady()` without submitting queued SQEs, while `NeedsKernelEnter()` triggers `Poll()`
+immediately whenever kernel `task_work` or CQ overflow is waiting. `Uring::GetSqe()` provides
 self-correcting SQE acquisition: if the SQ ring is full, it flushes pending SQEs and retries.
-
-`Poll()` checks pending SQEs and `IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW` before calling
-`io_uring_submit()`. TASKRUN signals pending kernel task_work; CQ_OVERFLOW signals completed
-operations parked outside the mapped CQ. liburing enters with GETEVENTS for either flag,
-even with no SQEs and with SQPOLL. Both bits share one volatile read and one mask test;
-when neither flag nor SQEs are present, no submit or additional syscall is requested.
-DEFER_TASKRUN retains its separate get_events call. `HasPendingCompletions()` recognizes
-the same flags, so the direct-yield IO governor and continuation pacing see overflow too.
 
 **CQ reaping**: after submitting, `Poll()` reaps the whole ready batch with `io_uring_for_each_cqe`
 and then advances the kernel-visible CQ head exactly once via `io_uring_cq_advance(n)`. The

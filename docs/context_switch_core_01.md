@@ -81,11 +81,20 @@ debugging before it was withdrawn.
 
 ## The shape that remains
 
-- `context_switch.S` — both cores save the callee-saved data registers and swap the stack pointer.
-  x86-64: rbp, rbx, r12–r15. aarch64: x19–x28, fp, lr, d8–d15.
-- `context_switch.h` — `ContextSwitch` is `return _coop_switch_context(...)` on every
-  architecture. No inline asm at the call site.
-- `ContextInit` seeds a fresh stack with the core's exact save-area layout, so the first switch
+- `context_switch.S` — `_coop_switch_context` saves all ABI callee-saved data registers and swaps
+  the stack pointer (x86-64: rbp, rbx, r12–r15; aarch64: x19–x28, fp, lr, d8–d15). Alongside it,
+  `_coop_switch_context_fast` implements the explicit caller-saved path (`YieldFast`) under Clang's
+  first-class `preserve_none` calling convention — the compiler-visible end-state noted in §3.3 of
+  the CACS paper. Under `preserve_none`, the compiler models the call directly (preserving red-zone
+  safety, LTO visibility, and sanitizer annotations) while treating GPRs (except frame/stack
+  pointers) and SIMD registers (including aarch64 d8–d15) as caller-saved across the boundary, so
+  `_coop_switch_context_fast` saves only the frame pointer and return address inside the exact same
+  56-byte (x86-64) / 160-byte (aarch64) record geometry, and `_coop_switch_context_to_fast` bridges
+  full-save callers resuming a `Context::m_fastSaved` target.
+- `context_switch.h` — `ContextSwitch`, `ContextSwitchTo`, and `ContextSwitchFast` are plain,
+  compiler-visible calls on every architecture. No inline asm at any call site; non-Clang
+  toolchains fall back transparently to `_coop_switch_context`.
+- `ContextInit` seeds a fresh stack with the full core's exact save-area layout, so the first switch
   into a context is indistinguishable from a resume.
 - No translation unit carries `-mno-red-zone` or any other correctness-bearing codegen flag.
 
@@ -110,10 +119,14 @@ provide the independent FP environments of OS threads.
 Assembly and JIT callers must honor the ordinary data-register call ABI too; keeping a raw
 caller-saved vector register across a yield without spilling it is invalid.
 
-The saved record is 56 bytes on x86-64 (six GPRs and return address) and
-160 bytes on aarch64 (96 bytes of GPRs and 64 bytes of SIMD values).
-`detail/stack_walk.h` and `tools/coop_gdb.py` decode this record and must agree with both the
-core and `ContextInit`. `coop_context_switch_tests` exercises the actual core without io_uring,
+The saved record is 56 bytes on x86-64 (six GPR slots and return address) and
+160 bytes on aarch64 (96 bytes of GPR slots and 64 bytes of SIMD slots). Under `_coop_switch_context`
+every slot is written; under `_coop_switch_context_fast` (`YieldFast`), only the frame link, return
+address, and dynamic-realignment base pointer (`rbp`, `rbx`, and `ret` on x86-64; `x29`, `x30`, and
+`x19` on aarch64) are populated while the caller-saved slots remain reserved padding so `fp` and
+`pc` stay at invariant offsets.
+`detail/stack_walk.h` and `tools/coop_gdb.py` decode this record and must agree with both switch
+entries and `ContextInit`. `coop_context_switch_tests` exercises the actual cores without io_uring,
 including ARM register preservation and live AVX/AVX-512 values across switches.
 
 Re-verification, should the model ever be touched: build and run the full suite at `-O2`
@@ -123,14 +136,15 @@ of a live local (`this`) across `Resume`, reloaded as garbage after the switch.
 
 ## Covenants
 
-- The switch core is reached **only** through a plain, compiler-visible call. No inline-asm
-  block may contain a `call`/`bl` to the core or otherwise hide a control transfer from the
+- Every switch entry is reached **only** through a plain, compiler-visible call. No inline-asm
+  block may contain a `call`/`bl` to a switch core or otherwise hide a control transfer from the
   compiler.
 - No TU may require a codegen-restricting compile flag (`-mno-red-zone` or kin) for
   correctness. A change that reintroduces such a requirement is wrong, whatever it buys.
-- The core preserves every ABI callee-saved data register on every architecture, and `ContextInit`'s
-  seeded layout matches the core's save area slot for slot. A mismatch is UB that a green suite
-  at one optimization level does not rule out.
+- Each switch entry preserves every register required by its declared compiler-visible calling
+  convention (full SysV/AAPCS64 callee-saved set for `_coop_switch_context`, frame/base pointers for
+  `preserve_none` `_coop_switch_context_fast`), and fresh stacks initialized by `ContextInit` always
+  enter through a full restore matching `ContextInit` slot for slot.
 - Both architectures share one model. An arch-specific register-saving "optimization" that forks
   the model requires revising this document first — and must bring (a) a workload-level measured
   win, not a bare-switch delta, and (b) a toolchain story covering the red zone **and** LTO

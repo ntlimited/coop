@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 
@@ -78,6 +79,8 @@ struct StackPool
 {
     static constexpr size_t SLAB_SIZE = 2 * 1024 * 1024;
     static constexpr size_t MAX_SLAB_STACK_SIZE = 256 * 1024;
+    static constexpr size_t MIN_STACK_SIZE = 4096;
+    static constexpr size_t MAX_POOLED_STACK = 1048576;
 
     explicit StackPool(StackPoolConfiguration const& config = {});
     ~StackPool();
@@ -85,14 +88,76 @@ struct StackPool
     StackPool(StackPool const&) = delete;
     StackPool& operator=(StackPool const&) = delete;
 
-    void* Allocate(size_t stackSize);
-    void Free(void* ptr, size_t stackSize);
-    void Drain();
-
     // Round a requested stack size up to the nearest pool bucket boundary (power of 2,
-    // minimum 4KB). Sizes above MAX_POOLED_STACK are returned unchanged.
+    // minimum 4KB). Sizes above MAX_POOLED_STACK round up to a 128-byte boundary so segment
+    // alignment and initial stack-pointer alignment invariants hold for unpooled allocations.
     //
-    static size_t RoundUpStackSize(size_t stackSize);
+    static constexpr size_t RoundUpStackSize(size_t stackSize) noexcept
+    {
+        static_assert(sizeof(unsigned long long) == 8);
+        if (stackSize <= MIN_STACK_SIZE) return MIN_STACK_SIZE;
+        if (stackSize > MAX_POOLED_STACK)
+        {
+            return stackSize <= (static_cast<size_t>(-1) - 127)
+                ? ((stackSize + 127) & ~size_t{127})
+                : stackSize;
+        }
+        return size_t{1} << (64 - __builtin_clzll(stackSize - 1));
+    }
+
+    // Allocate or recycle a stack segment. Callers should pass a size normalized through
+    // RoundUpStackSize() so the matching size is handed back to Free(); arbitrary unrounded
+    // inputs are normalized defensively.
+    //
+    void* Allocate(size_t stackSize)
+    {
+        stackSize = RoundUpStackSize(stackSize);
+#if !COOP_HAVE_ASAN && !defined(COOP_ASAN_CONFIGURED)
+        if (!m_failNextAllocation && stackSize <= MAX_POOLED_STACK) [[likely]]
+        {
+            int const idx = BucketIndex(stackSize);
+            auto& bucket = m_buckets[idx];
+            if (bucket.count > 0) [[likely]]
+            {
+                uint32_t const count = --bucket.count;
+                uint32_t const top = (bucket.head + count) & bucket.mask;
+                void* const ptr = (bucket.mask == DEFAULT_RING_MASK)
+                    ? bucket.inlineSlots[top]
+                    : bucket.slots[top];
+                m_hits++;
+                return ptr;
+            }
+        }
+#endif
+        return AllocateSlow(stackSize);
+    }
+
+    void Free(void* ptr, size_t stackSize)
+    {
+        stackSize = RoundUpStackSize(stackSize);
+        if (stackSize <= MAX_POOLED_STACK) [[likely]]
+        {
+            int const idx = BucketIndex(stackSize);
+            auto& bucket = m_buckets[idx];
+            if (bucket.count < bucket.cap) [[likely]]
+            {
+                uint32_t const tail = (bucket.head + bucket.count) & bucket.mask;
+                if (bucket.mask == DEFAULT_RING_MASK) [[likely]]
+                {
+                    bucket.inlineSlots[tail] = ptr;
+                }
+                else
+                {
+                    bucket.slots[tail] = ptr;
+                }
+                bucket.count++;
+                return;
+            }
+        }
+        FreeSlow(ptr, stackSize);
+    }
+
+    void Drain();
 
     struct Stats
     {
@@ -121,8 +186,6 @@ struct StackPool
     static constexpr uint32_t DEFAULT_RING_MASK = DEFAULT_MAX_PER_BUCKET - 1;
     static constexpr uint32_t MAX_RING_CAPACITY = 512;
     static constexpr size_t DEFAULT_MAX_BYTES_PER_BUCKET = 4 * 1024 * 1024;
-    static constexpr size_t MIN_STACK_SIZE = 4096;
-    static constexpr size_t MAX_POOLED_STACK = 1048576;
     static constexpr uint32_t INLINE_SLAB_CAPACITY = 8;
 
     static_assert((DEFAULT_MAX_PER_BUCKET & DEFAULT_RING_MASK) == 0);
@@ -167,11 +230,24 @@ struct StackPool
 
     size_t m_hits = 0;
     size_t m_misses = 0;
-    size_t m_cachedBytes = 0;
     size_t m_liveSlabSegments = 0;
 
-    static int BucketIndex(size_t stackSize);
-    static size_t BucketSize(int index);
+    static constexpr int BucketIndex(size_t stackSize) noexcept
+    {
+        assert(stackSize >= MIN_STACK_SIZE && stackSize <= MAX_POOLED_STACK);
+        assert((stackSize & (stackSize - 1)) == 0);
+        int const idx = __builtin_ctzll(stackSize) - 12;
+        assert(idx >= 0 && idx < NUM_BUCKETS);
+        return idx;
+    }
+
+    static constexpr size_t BucketSize(int index) noexcept
+    {
+        return MIN_STACK_SIZE << index;
+    }
+
+    void* AllocateSlow(size_t stackSize);
+    void FreeSlow(void* ptr, size_t stackSize);
     uint32_t ComputeBucketCap(int index) const;
 
     bool EnsureSlabSlot();

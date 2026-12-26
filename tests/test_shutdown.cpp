@@ -400,6 +400,7 @@ TEST(ShutdownInvariantDeathTest, PendingIoFinishesBeforeStuckWaiterIsReported)
         {
             alarm(3);
             static bool completed;
+            static std::thread* peerPtr;
             completed = false;
             int pipeFds[2];
             ASSERT_EQ(pipe(pipeFds), 0);
@@ -410,12 +411,18 @@ TEST(ShutdownInvariantDeathTest, PendingIoFinishesBeforeStuckWaiterIsReported)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 EXPECT_EQ(write(pipeFds[1], "x", 1), 1);
             });
+            peerPtr = &peer;
             coop::CooperatorConfiguration config;
             config.tieredWake = tiered;
             coop::Cooperator owner(config);
             owner.SetShutdownInvariantHandler([](coop::Cooperator& owner, char const*) noexcept
             {
-                _exit(completed && owner.NonDaemonContexts() == 1 ? 85 : 86);
+                bool const ok = completed && owner.NonDaemonContexts() == 1;
+                if (peerPtr && peerPtr->joinable())
+                {
+                    peerPtr->join();
+                }
+                _exit(ok ? 85 : 86);
             });
             ASSERT_TRUE(owner.Submit([&](coop::Context* ctx)
             {

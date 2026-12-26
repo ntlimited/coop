@@ -703,14 +703,14 @@ TEST(HandleCompletionCallbacksTest, ArmedAcceptOverflowClosesExcessDuringDrive)
 
 TEST(HandleCompletionCallbacksTest, UserspaceTimerWakeStaysDeferredThroughDrive)
 {
-    coop::CooperatorConfiguration config;
-    config.timerMode = coop::TimerMode::UserspaceQueue;
-    coop::Cooperator cooperator(config);
-    coop::Thread thread(&cooperator);
     std::atomic<int> started{0};
     std::atomic<int> finished{0};
     std::mutex mutex;
     std::condition_variable changed;
+    coop::CooperatorConfiguration config;
+    config.timerMode = coop::TimerMode::UserspaceQueue;
+    coop::Cooperator cooperator(config);
+    coop::Thread thread(&cooperator);
 
     auto sleep = [&](std::chrono::milliseconds duration)
     {

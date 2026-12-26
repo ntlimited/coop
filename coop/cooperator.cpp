@@ -1471,6 +1471,7 @@ void Cooperator::Launch()
             remainingIterations--;
 
             auto* ctx = NextRunnable();
+            bool const wasLoneRunnable = m_yielded.IsEmpty();
             Resume(ctx);
 
             // Was anything already runnable going into this reap? If not, and the reap then wakes a
@@ -1482,21 +1483,22 @@ void Cooperator::Launch()
             //
             bool hadRunnable = !m_yielded.IsEmpty();
 
-            // Reap completions without entering the kernel. SQEs armed by this resume but not
-            // yet submitted stay deferred and accumulate; the single Poll() at the batch
-            // boundary flushes them in one io_uring_enter rather than one per resume.
+            // Service deferred kernel task_work / CQ overflow immediately via Poll() so
+            // DEFER_TASKRUN completions and readiness watchers wake on the very next scheduler
+            // step, and flush deferred SQEs right away when no peer was waiting behind ctx
+            // (wasLoneRunnable). Otherwise drain any already-materialized CQEs in userspace via
+            // ReapIfReady() without calling io_uring_submit(), preserving 16-resume SQE batching
+            // across runnable peers.
             //
-            // This only batches SQEs that genuinely reach the loop unsubmitted — for example a
-            // context that arms several async ops via the Handle API and then yields. The
-            // blocking IO path does not benefit here: io::Recv/Send arm an SQE and then call
-            // Handle::Wait(), which submits eagerly to catch an inline completion before
-            // blocking, so those ops are already in flight by the time control returns. Folding
-            // that eager submit into this batch boundary would batch the blocking path too, but
-            // it trades away single-flow latency (the lone op that has no batch to amortize
-            // into is submitted a scheduler traversal later), so it is intentionally left as a
-            // per-op submit in Wait().
-            //
-            m_uring.ReapIfReady(m_perf);
+            if (m_uring.NeedsKernelEnter() ||
+                (wasLoneRunnable && m_uring.HasPendingSubmissions()))
+            {
+                m_uring.Poll();
+            }
+            else
+            {
+                m_uring.ReapIfReady(m_perf);
+            }
 
             if (HasSubmissions(std::memory_order_acquire))
             {
@@ -1594,10 +1596,10 @@ void Cooperator::YieldFrom(Context* ctx)
     //
     if (m_config.directYield && m_directYieldsRemaining > 0 && !m_yielded.IsEmpty())
     {
-        // IO governor. The loop's hot path (ReapOnly) never enters the kernel, so a fastpath that
-        // keeps deferring the loop leaves queued SQEs unsubmitted (a timer never arms) and task_work
-        // completions undelivered -- IO latency balloons toward the batch-boundary poll, 16*budget
-        // switches away. The fix is to enter inline when work is pending: a real Poll submits queued
+        // IO governor. Keeping execution on the direct-switch fastpath without visiting the
+        // scheduler loop would otherwise leave queued SQEs unsubmitted (a timer never arms) and
+        // task_work completions undelivered until the budget expires. Enter inline when work is
+        // pending: a real Poll submits queued
         // SQEs AND reaps completions in one io_uring_enter (the enter runs task_work, materializing
         // the completions the same call reaps -- the harvest rides the submit for free).
         //
@@ -1627,6 +1629,7 @@ void Cooperator::YieldFrom(Context* ctx)
 
         if (m_directYieldsRemaining == 0)
         {
+            ctx->m_fastSaved = false;
             void* targetSp = m_sp;
             COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
             COOP_TSAN_SWITCH(m_tsanThreadFiber);
@@ -1662,21 +1665,190 @@ void Cooperator::YieldFrom(Context* ctx)
                                      perf::kFlightFlagDirectSwitch);
 
         void* nextSp = next->m_sp;
+        bool const targetFast = next->m_fastSaved;
+        next->m_fastSaved = false;
+        ctx->m_fastSaved = false;
         COOP_ASAN_SWITCH_BEGIN(detail::StackOf(next));
         COOP_TSAN_SWITCH(next->m_tsanFiber);
-        auto ret = ContextSwitch(&ctx->m_sp, nextSp,
-                                 static_cast<int>(SchedulerJumpResult::RESUMED));
+        auto ret = ContextSwitchTo(&ctx->m_sp, nextSp,
+                                   static_cast<int>(SchedulerJumpResult::RESUMED),
+                                   targetFast);
         COOP_ASAN_SWITCH_END();
         assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
         return;
     }
 
+    ctx->m_fastSaved = false;
     void* targetSp = m_sp;
     COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
     COOP_TSAN_SWITCH(m_tsanThreadFiber);
     auto ret = ContextSwitch(&ctx->m_sp, targetSp, static_cast<int>(SchedulerJumpResult::YIELDED));
     COOP_ASAN_SWITCH_END();
     assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
+}
+
+bool Cooperator::YieldFastFallbackFrom(Context* ctx)
+{
+    detail::AssertYieldAllowed(this, "YieldFast");
+    assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+
+    if (m_config.directYield && m_directYieldsRemaining > 0 && m_yielded.IsEmpty() &&
+        !m_schedControlled && !m_uring.NeedsPoll() &&
+        !HasSubmissions(std::memory_order_acquire) &&
+        m_pendingContinuations.IsEmpty() && m_timers.Empty() &&
+        !m_shutdown.load(detail::kLoadFlag))
+    {
+        --m_directYieldsRemaining;
+        RcuQuiesce();
+        StallEnter();
+        return false;
+    }
+
+    ++ctx->m_statistics.yields;
+    YieldFrom(ctx);
+    return true;
+}
+
+#if COOP_HAVE_PRESERVE_NONE
+COOP_PRESERVE_NONE bool Cooperator::YieldFastFrom(Context* ctx)
+{
+    detail::AssertYieldAllowed(this, "YieldFast");
+    assert(m_burstScratchOffset == 0 && "context switch with live BurstScratchLease");
+
+    if (m_config.directYield && m_directYieldsRemaining > 0)
+    {
+        if (m_yielded.IsEmpty())
+        {
+            if (!m_schedControlled &&
+                !m_uring.NeedsPoll() &&
+                !HasSubmissions(std::memory_order_acquire) &&
+                m_pendingContinuations.IsEmpty() &&
+                m_timers.Empty() &&
+                !m_shutdown.load(detail::kLoadFlag))
+            {
+                --m_directYieldsRemaining;
+                RcuQuiesce();
+                StallEnter();
+                return false;
+            }
+        }
+        else
+        {
+            ++ctx->m_statistics.yields;
+            COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextYield,
+                                   reinterpret_cast<uintptr_t>(ctx),
+                                   static_cast<uint32_t>(m_directYieldsRemaining));
+
+            constexpr int kStride = 4;
+            if (m_config.ioPresentLimit > 0)
+            {
+                const bool sample = (m_directYieldsRemaining & (kStride - 1)) == 0;
+                if (m_uring.HasPendingSubmissions() ||
+                    (sample && (m_uring.HasPendingCompletions() ||
+                                HasSubmissions(std::memory_order_acquire))))
+                {
+                    m_uring.Poll();
+
+                    if (m_directYieldsRemaining > m_config.ioPresentLimit)
+                        m_directYieldsRemaining = m_config.ioPresentLimit;
+                }
+            }
+
+            if (m_directYieldsRemaining > 0)
+            {
+                --m_directYieldsRemaining;
+
+                Context* next = NextRunnable();
+
+                if (m_config.trackContextCycles)
+                {
+                    auto now = rdtsc();
+                    ctx->m_statistics.ticks += now - ctx->m_lastRdtsc;
+                    next->m_lastRdtsc = now;
+                }
+
+                ctx->m_state = SchedulerState::YIELDED;
+                m_yielded.Push(ctx);
+
+                RcuQuiesce();
+
+                next->m_state = SchedulerState::RUNNING;
+                m_scheduled = next;
+                StallEnter();
+                COOP_FLIGHT_RECORD_CTX_FLAGS(next, perf::FlightEventKind::ContextResume,
+                                             reinterpret_cast<uintptr_t>(ctx),
+                                             static_cast<uint32_t>(m_directYieldsRemaining),
+                                             perf::kFlightFlagDirectSwitch);
+
+                void* nextSp = next->m_sp;
+                int const targetFast = next->m_fastSaved ? 1 : 0;
+                next->m_fastSaved = false;
+                ctx->m_fastSaved = true;
+                COOP_ASAN_SWITCH_BEGIN(detail::StackOf(next));
+                COOP_TSAN_SWITCH(next->m_tsanFiber);
+                auto ret = ContextSwitchFast(&ctx->m_sp, nextSp,
+                                             static_cast<int>(SchedulerJumpResult::RESUMED),
+                                             targetFast);
+                COOP_ASAN_SWITCH_END();
+                assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
+                return true;
+            }
+
+            void* targetSp = m_sp;
+            ctx->m_fastSaved = true;
+            COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
+            COOP_TSAN_SWITCH(m_tsanThreadFiber);
+            auto ret = ContextSwitchFast(&ctx->m_sp, targetSp,
+                                         static_cast<int>(SchedulerJumpResult::YIELDED),
+                                         0 /* targetFast */);
+            COOP_ASAN_SWITCH_END();
+            assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
+            return true;
+        }
+    }
+
+    ++ctx->m_statistics.yields;
+    COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextYield,
+                           reinterpret_cast<uintptr_t>(ctx),
+                           static_cast<uint32_t>(m_directYieldsRemaining));
+
+    void* targetSp = m_sp;
+    ctx->m_fastSaved = true;
+    COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
+    COOP_TSAN_SWITCH(m_tsanThreadFiber);
+    auto ret = ContextSwitchFast(&ctx->m_sp, targetSp,
+                                 static_cast<int>(SchedulerJumpResult::YIELDED),
+                                 0 /* targetFast */);
+    COOP_ASAN_SWITCH_END();
+    assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
+    return true;
+}
+#endif
+
+bool Cooperator::CheckpointSlow(Context* ctx)
+{
+#if !defined(NDEBUG) || defined(COOP_ENABLE_BURST_CHECKS)
+    CheckpointAssertValid(ctx);
+#endif
+    if (m_config.directYield && !m_schedControlled && m_yielded.IsEmpty() &&
+        !m_uring.NeedsPoll() && !HasSubmissions(std::memory_order_acquire) &&
+        m_pendingContinuations.IsEmpty() && m_timers.Empty() &&
+        !m_shutdown.load(detail::kLoadFlag))
+    {
+        if (m_config.directYieldBudget > 0)
+        {
+            m_directYieldsRemaining = m_config.directYieldBudget;
+            ++m_loops;
+            RcuQuiesce();
+            StallEnter();
+            return false;
+        }
+    }
+
+    ++ctx->m_statistics.yields;
+    ctx->m_currentPriority = ctx->m_priority;
+    YieldFrom(ctx);
+    return true;
 }
 
 Context* Cooperator::PickRunnable()
@@ -1746,16 +1918,20 @@ void Cooperator::Resume(Context* ctx)
     // boundary and before idling), so the direct-yield budget refills here. The chain of direct
     // yields the resumed context may start is then bounded until control returns to the loop.
     //
-    m_directYieldsRemaining = m_config.directYieldBudget;
+    m_directYieldsRemaining = m_config.directYield ? m_config.directYieldBudget : 0;
 
     COOP_PERF_INC(m_perf, perf::Counter::ContextResume);
     COOP_FLIGHT_RECORD_CTX(ctx, perf::FlightEventKind::ContextResume,
                            reinterpret_cast<uintptr_t>(ctx),
                            static_cast<uint32_t>(!m_yielded.IsEmpty()));
     void* targetSp = ctx->m_sp;
+    bool const targetFast = ctx->m_fastSaved;
+    ctx->m_fastSaved = false;
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
     COOP_TSAN_SWITCH(ctx->m_tsanFiber);
-    auto ret = ContextSwitch(&m_sp, targetSp, static_cast<int>(SchedulerJumpResult::RESUMED));
+    auto ret = ContextSwitchTo(&m_sp, targetSp,
+                               static_cast<int>(SchedulerJumpResult::RESUMED),
+                               targetFast);
     COOP_ASAN_SWITCH_END();
     HandleCooperatorResumption(static_cast<SchedulerJumpResult>(ret));
 }
@@ -1824,15 +2000,20 @@ void Cooperator::Block(Context* ctx)
                                      perf::kFlightFlagDirectSwitch);
 
         void* nextSp = next->m_sp;
+        bool const targetFast = next->m_fastSaved;
+        next->m_fastSaved = false;
+        ctx->m_fastSaved = false;
         COOP_ASAN_SWITCH_BEGIN(detail::StackOf(next));
         COOP_TSAN_SWITCH(next->m_tsanFiber);
-        auto ret = ContextSwitch(&ctx->m_sp, nextSp,
-                                 static_cast<int>(SchedulerJumpResult::RESUMED));
+        auto ret = ContextSwitchTo(&ctx->m_sp, nextSp,
+                                   static_cast<int>(SchedulerJumpResult::RESUMED),
+                                   targetFast);
         COOP_ASAN_SWITCH_END();
         assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
         return;
     }
 
+    ctx->m_fastSaved = false;
     void* targetSp = m_sp;
     COOP_ASAN_SWITCH_BEGIN(m_asanThreadStack);
     COOP_TSAN_SWITCH(m_tsanThreadFiber);
@@ -1911,9 +2092,14 @@ void Cooperator::Unblock(Context* ctx, const bool schedule)
                                  perf::kFlightFlagDirectSwitch);
 
     void* targetSp = ctx->m_sp;
+    bool const targetFast = ctx->m_fastSaved;
+    ctx->m_fastSaved = false;
+    prev->m_fastSaved = false;
     COOP_ASAN_SWITCH_BEGIN(detail::StackOf(ctx));
     COOP_TSAN_SWITCH(ctx->m_tsanFiber);
-    auto ret = ContextSwitch(&prev->m_sp, targetSp, static_cast<int>(SchedulerJumpResult::RESUMED));
+    auto ret = ContextSwitchTo(&prev->m_sp, targetSp,
+                               static_cast<int>(SchedulerJumpResult::RESUMED),
+                               targetFast);
     COOP_ASAN_SWITCH_END();
     assert(static_cast<SchedulerJumpResult>(ret) == SchedulerJumpResult::RESUMED);
 }
@@ -2197,6 +2383,7 @@ void Cooperator::EnterContext(Context* ctx)
         {
             lastCtx->m_statistics.ticks += now - lastCtx->m_lastRdtsc;
         }
+        lastCtx->m_fastSaved = false;
         lastCtx->m_state = SchedulerState::YIELDED;
         m_yielded.Push(lastCtx);
         m_scheduled = nullptr;
@@ -2252,6 +2439,7 @@ void Cooperator::EnterContext(Context* ctx)
 void Cooperator::DeferContext(Context* ctx)
 {
     COOP_PERF_INC(m_perf, perf::Counter::ContextSpawn);
+    ctx->m_fastSaved = false;
     ctx->m_sp = ContextInit(ctx->m_segment.Top(), ctx);
     ctx->m_state = SchedulerState::YIELDED;
     m_yielded.Push(ctx);
@@ -2407,6 +2595,6 @@ int64_t Cooperator::rdtsc() const
 #endif
 }
 
-thread_local Cooperator* Cooperator::thread_cooperator;
+constinit thread_local Cooperator* Cooperator::thread_cooperator = nullptr;
 
 } // end namespace coop

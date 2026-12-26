@@ -32,14 +32,9 @@
 // clause:
 //   using StepFn = uint64_t (*)(coop::BurstToken, State*, uint64_t) COOP_PRESERVE_NONE;
 //
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && \
-    __has_cpp_attribute(clang::preserve_none)
-#  define COOP_PRESERVE_NONE [[clang::preserve_none]]
-#  define COOP_HAVE_PRESERVE_NONE 1
-#else
-#  define COOP_PRESERVE_NONE
-#  define COOP_HAVE_PRESERVE_NONE 0
-#endif
+// COOP_PRESERVE_NONE and COOP_HAVE_PRESERVE_NONE are canonically defined by
+// coop/detail/context_switch.h (included via coop/cooperator.h above).
+//
 
 // COOP_PRESERVE_ALL — callee-saves-almost-everything calling convention for cold slow-path hooks
 // invoked from register-dense vector or interpreter loops. Keeps spill/fill sequences inside the

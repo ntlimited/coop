@@ -156,6 +156,7 @@ if(COOP_ASAN)
     # Consumers must use the same sanitizer-dependent public layout and link its runtime,
     # including when coop is embedded with add_subdirectory.
     #
+    target_compile_definitions(coop PUBLIC COOP_ASAN_CONFIGURED=1)
     target_compile_options(coop PUBLIC -fsanitize=address -fno-omit-frame-pointer)
     target_link_options(coop PUBLIC -fsanitize=address)
 endif()
@@ -411,6 +412,9 @@ add_executable(coop_context_switch_tests
     tests/context_switch_registers.S
     coop/detail/context_switch.cpp
     coop/detail/context_switch.S)
+target_compile_options(coop_context_switch_tests PRIVATE
+    -fno-omit-frame-pointer
+    -fno-optimize-sibling-calls)
 target_include_directories(coop_context_switch_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(coop_context_switch_tests PRIVATE GTest::gtest_main)
 gtest_discover_tests(coop_context_switch_tests DISCOVERY_MODE PRE_TEST)

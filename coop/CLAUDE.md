@@ -132,26 +132,40 @@ indefinitely.
 destructors drain in-flight operations). Passive timer registrations alone do not retain shutdown;
 contexts waiting on those timers do.
 
-**Context switch** (`detail/context_switch.{S,h,cpp}`): the asm core `_coop_switch_context`
-saves all callee-saved registers and swaps the stack; `ContextSwitch` is a plain compiler-visible
-call on both architectures. That is load-bearing: hiding the call inside inline asm (to delegate
-register saves to a clobber list) breaks the compiler's red-zone analysis, blinds whole-program
-codegen to the control transfer, and measures perf-neutral anyway — see
-`docs/context_switch_core_01.md` before changing the model. `ContextInit` seeds a fresh stack with the core's save-area layout
-(x86-64: abort, trampoline, `%rbp = Context*`, rbx/r12-r15 zeroed); the trampoline reads
-`Context*` from `%rbp` (x86-64) / `x19` (aarch64). aarch64 also preserves d8-d15 (the low 64 bits
-of v8-v15), which user code may use for scalar floating point as well as SIMD. Caller-saved
-vector values, including AVX/AVX-512 on x86-64, are spilled by the compiler when live across
-the call. FP controls/status are shared by contexts on the OS thread; temporary changes must
-be restored before any operation that can switch contexts, including Spawn and blocking IO.
-The saved-stack readers in `detail/stack_walk.h` and `tools/coop_gdb.py` must match the layout.
+**Context switch** (`detail/context_switch.{S,h,cpp}`, `detail/yield_fast.S`):
+`_coop_switch_context` saves all ABI callee-saved registers and swaps the stack, while
+`_coop_switch_context_fast` (`YieldFast`) uses Clang's compiler-visible `preserve_none` calling
+convention so callers spill only live registers and the switch saves only the frame link and
+dynamic-realignment base pointer at the identical 56-byte (x86-64) / 160-byte (aarch64) offsets
+(`Context::m_fastSaved` dispatches mixed-mode restores via `_coop_switch_context_to_fast`).
+Every switch entry is a plain compiler-visible call — never an inline-asm block hiding control
+flow (see `docs/context_switch_core_01.md`). `ContextInit` seeds a fresh stack with the full
+core's save-area layout (x86-64: abort, trampoline, `%rbp = Context*`, rbx/r12-r15 zeroed); the
+trampoline reads `Context*` from `%rbp` (x86-64) / `x19` (aarch64). aarch64 `_coop_switch_context`
+also preserves d8-d15 (the low 64 bits of v8-v15); under `preserve_none` (`YieldFast`), d8-d15 are
+caller-saved and spilled by the compiler only when live. Caller-saved vector values, including
+AVX/AVX-512 on x86-64, are spilled by the compiler when live across the call. FP controls/status
+are shared by contexts on the OS thread; temporary changes must be restored before any operation
+that can switch contexts, including Spawn and blocking IO. The saved-stack readers in
+`detail/stack_walk.h` and `tools/coop_gdb.py` must match the layout.
 
-**Direct-yield fastpath** (opt-in, `CooperatorConfiguration::directYield`): a plain `Yield`
-normally trampolines through the loop (two switches). With the fastpath, a yield that finds another
-runnable context switches straight into it (`Cooperator::YieldFrom`). To keep the interleaved poll
-above from starving, the chain is bounded by `directYieldBudget`: the budget refills in `Resume`
-(just after the loop polls) and decrements per direct yield; at zero, a yield falls back through the
-loop. Off by default; default path unchanged.
+**Direct-yield fastpath** (`CooperatorConfiguration::directYield`, default **true**): without
+direct switching, a `Yield` trampolines through the scheduler loop (two switches). With
+`directYield` enabled, a yield that finds another
+runnable context switches straight into it (`Cooperator::YieldFrom` / `Cooperator::YieldFastFrom`).
+To keep interleaved `io_uring` polling responsive, the chain is bounded by `directYieldBudget`:
+the budget refills in `Resume` (just after the loop polls) and decrements per direct switch; at
+zero, control falls back through the loop.
+
+`YieldFast()` additionally elides the loop round-trip when no peer is runnable and no IO,
+submission, continuation, timer, or shutdown work is pending within `directYieldBudget`
+(refreshing QSBR and stall state in userspace and returning `false`), falling back through the
+scheduler loop once per budget to advance the loop heartbeat. `Checkpoint()` provides the inline
+hot-loop safepoint companion: when `m_yielded.IsEmpty()` and budget remains, it decrements the
+budget inline in a few instructions without a function call or SIMD/GPR spill pollution; at the
+budget boundary (or immediately when a peer is runnable), `CheckpointSlow()` inspects ring,
+submission, continuation, timer, and shutdown readiness out-of-line, refilling the budget with
+zero switches when quiet and yielding only when service is needed.
 
 The same direct-switch also applies to the **self-block** path (`Cooperator::Block`) — a contended
 `Coordinator`'s block/wake is the bulk of a cooperative lock/sleep's cost (sleep round-trip 81→35ns,

@@ -4,6 +4,7 @@
 
 #include "coordinator.h"
 #include "detail/asan_fiber.h"
+#include "detail/context_switch.h"
 #include "epoch/state.h"
 #include "signal.h"
 #include "time/interval.h"
@@ -102,6 +103,37 @@ struct Context : EmbeddedListHookups<Context, int, CONTEXT_LIST_ALL>
     // have no pinned traversal epoch, outstanding debug borrow, or active thunk.
     //
     bool Yield(bool force = false);
+
+    // Caller-saved cooperative yield. Under Clang's compiler-visible preserve_none calling
+    // convention, callers spill only registers actually live across the call while the switch
+    // core saves only the frame link and base pointer (note: Clang's x86-64 backend forbids
+    // calling preserve_none functions from a frame that simultaneously combines over-aligned
+    // locals with dynamic alloca/VLAs; use Yield() in such frames). Non-Clang translation units
+    // dispatch to a distinct standard-ABI fallback symbol so mixed-toolchain builds stay ABI-safe.
+    // When no peer is runnable and no IO, submission, continuation, timer, or shutdown work is
+    // pending within directYieldBudget, returns false without switching stacks or incrementing
+    // yield counters; returns true when a switch occurred. Same safety preconditions as Yield.
+    //
+    bool YieldFast(bool force = false)
+    {
+#if COOP_HAVE_PRESERVE_NONE
+        return _coop_yield_fast_entry(this, force ? 1 : 0) != 0;
+#else
+        return YieldFastFallback(force);
+#endif
+    }
+
+    bool YieldFastFallback(bool force = false);
+
+    // Cooperative hot-loop safepoint for fine-grained compute loops (sub-microsecond to low-
+    // microsecond bodies). The free function coop::Checkpoint() inlines a zero-call readiness and
+    // budget check directly at the call site; every directYieldBudget checkpoints (or immediately
+    // when a peer is runnable or local SQEs await submission), CheckpointSlow() inspects ring,
+    // submission, continuation, timer, and shutdown state out-of-line, refilling the budget with
+    // zero switches when quiet and yielding (returning true) only when service is required.
+    // Same safety preconditions as Yield.
+    //
+    bool Checkpoint();
 
     // Mark an explicit yield-safe boundary where adversarial scheduling may let another already
     // runnable context observe state. Returns false without yielding unless adversarial scheduling
@@ -292,6 +324,7 @@ struct Context : EmbeddedListHookups<Context, int, CONTEXT_LIST_ALL>
     KillCause m_killCause{KillCause::None};
     bool m_killHooksFired{false};
     bool m_daemon{false};
+    bool m_fastSaved{false};
     Cooperator* m_cooperator;
     Signal m_killedSignal;
     int64_t m_deadlineUs{0};

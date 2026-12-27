@@ -582,7 +582,231 @@ static void BM_Grid_ParallelFor(benchmark::State& state)
     coops.clear();
     state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(count));
 }
-BENCHMARK(BM_Grid_ParallelFor)->Arg(1024)->Arg(16384)->UseRealTime();
+BENCHMARK(BM_Grid_ParallelFor)->Arg(256)->Arg(1024)->Arg(16384)->Arg(262144)->UseRealTime();
+
+// Bounded-turn zero-allocation AssistGroup across a 4-cooperator Grid (owner on slot 0 + up to 3
+// helper slots on shards 1..3), directly comparable to BM_Grid_ParallelFor at identical sizes.
+//
+static void BM_Grid_AssistGroup_FixedWidth(benchmark::State& state)
+{
+    constexpr int kWorkers = 4;
+    const size_t count = static_cast<size_t>(state.range(0));
+
+    coop::work::Grid grid;
+    grid.Init(kWorkers);
+    std::vector<std::unique_ptr<coop::Cooperator>> coops(kWorkers);
+    std::vector<std::unique_ptr<coop::Thread>> threads(kWorkers);
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m] = std::make_unique<coop::Cooperator>();
+        threads[m] = std::make_unique<coop::Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->SubmitSync([](coop::Context*) {});
+    }
+
+    std::vector<uint64_t> data(count, 1);
+
+    struct BenchAssistCtx
+    {
+        std::atomic<size_t> cursor{0};
+        size_t count = 0;
+        size_t claimGrain = 64;
+        uint64_t* data = nullptr;
+    };
+
+    auto step = +[](void* raw, coop::work::Turn& turn) noexcept -> coop::work::AssistNext
+    {
+        auto* c = static_cast<BenchAssistCtx*>(raw);
+        while (!turn.ShouldReturn())
+        {
+            size_t const b = c->cursor.fetch_add(c->claimGrain, std::memory_order_relaxed);
+            if (b >= c->count)
+            {
+                return coop::work::AssistNext::Retire;
+            }
+            size_t const e = std::min(c->count, b + c->claimGrain);
+            for (size_t i = b; i < e; ++i)
+            {
+                c->data[i] = c->data[i] * 1664525ULL + 1013904223ULL;
+            }
+        }
+        return coop::work::AssistNext::Again;
+    };
+
+    coops[0]->SubmitSync([&](coop::Context* ctx)
+    {
+        std::array<coop::work::AssistSlot, 4> slots{};
+        size_t const grain = std::max<size_t>(64, count / (kWorkers * 8));
+        for (auto _ : state)
+        {
+            BenchAssistCtx ac{{0}, count, grain, data.data()};
+            coop::work::AssistGroup group(
+                grid,
+                coop::work::Participants::Mask(0b1110),
+                slots,
+                step,
+                &ac);
+            for (unsigned s = 1; s < 4; ++s)
+            {
+                group.TryOffer(s, std::chrono::microseconds(25), coop::work::AssistWake::WakeIdle);
+            }
+            while (ac.cursor.load(std::memory_order_relaxed) < count)
+            {
+                coop::work::AssistReturnReason reason{};
+                if (group.RunOwnerTurn(std::chrono::microseconds(25), &reason) ==
+                    coop::work::AssistNext::Retire)
+                {
+                    break;
+                }
+                if (reason == coop::work::AssistReturnReason::ServicePressure)
+                {
+                    ctx->Yield(true);
+                }
+            }
+            group.Join(ctx);
+            benchmark::DoNotOptimize(data.data());
+        }
+    });
+
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->Shutdown();
+    }
+    threads.clear();
+    coops.clear();
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(count));
+}
+BENCHMARK(BM_Grid_AssistGroup_FixedWidth)->Arg(256)->Arg(1024)->Arg(16384)->Arg(262144)->UseRealTime();
+
+// Adaptive owner-prefix + conditional AssistGroup recruitment across a 4-cooperator Grid:
+// runs a 256-element local prefix on the owner first using AssistTicksNow(), skipping scoreboard
+// registration, cross-thread wakeups, and Join fences altogether when remaining predicted finish
+// time falls below helper wake+join overhead.
+//
+static void BM_Grid_AssistGroup_AdaptivePrefix(benchmark::State& state)
+{
+    constexpr int kWorkers = 4;
+    const size_t count = static_cast<size_t>(state.range(0));
+
+    coop::work::Grid grid;
+    grid.Init(kWorkers);
+    std::vector<std::unique_ptr<coop::Cooperator>> coops(kWorkers);
+    std::vector<std::unique_ptr<coop::Thread>> threads(kWorkers);
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m] = std::make_unique<coop::Cooperator>();
+        threads[m] = std::make_unique<coop::Thread>(coops[m].get());
+        grid.Join(coops[m].get());
+    }
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->SubmitSync([](coop::Context*) {});
+    }
+
+    std::vector<uint64_t> data(count, 1);
+
+    struct AdaptiveAssistCtx
+    {
+        std::atomic<size_t> cursor{0};
+        size_t count = 0;
+        size_t claimGrain = 256;
+        uint64_t* data = nullptr;
+    };
+
+    auto step = +[](void* raw, coop::work::Turn& turn) noexcept -> coop::work::AssistNext
+    {
+        auto* c = static_cast<AdaptiveAssistCtx*>(raw);
+        while (!turn.ShouldReturn())
+        {
+            size_t const b = c->cursor.fetch_add(c->claimGrain, std::memory_order_relaxed);
+            if (b >= c->count)
+            {
+                return coop::work::AssistNext::Retire;
+            }
+            size_t const e = std::min(c->count, b + c->claimGrain);
+            for (size_t i = b; i < e; ++i)
+            {
+                c->data[i] = c->data[i] * 1664525ULL + 1013904223ULL;
+            }
+        }
+        return coop::work::AssistNext::Again;
+    };
+
+    uint64_t const recruitThresholdTicks =
+        coop::work::AssistTicksFor(std::chrono::microseconds(18));
+
+    coops[0]->SubmitSync([&](coop::Context* ctx)
+    {
+        std::array<coop::work::AssistSlot, 4> slots{};
+        for (auto _ : state)
+        {
+            size_t const prefixEnd = std::min<size_t>(count, 256);
+            uint64_t const t0 = coop::work::AssistTicksNow();
+            for (size_t i = 0; i < prefixEnd; ++i)
+            {
+                data[i] = data[i] * 1664525ULL + 1013904223ULL;
+            }
+            uint64_t const prefixTicks = coop::work::AssistTicksNow() - t0;
+
+            if (prefixEnd < count)
+            {
+                size_t const rem = count - prefixEnd;
+                uint64_t const predictedRemTicks =
+                    (prefixTicks * rem) / std::max<size_t>(1, prefixEnd);
+                if (predictedRemTicks <= recruitThresholdTicks)
+                {
+                    for (size_t i = prefixEnd; i < count; ++i)
+                    {
+                        data[i] = data[i] * 1664525ULL + 1013904223ULL;
+                    }
+                }
+                else
+                {
+                    size_t const grain = std::max<size_t>(256, rem / (kWorkers * 8));
+                    AdaptiveAssistCtx ac{{prefixEnd}, count, grain, data.data()};
+                    coop::work::AssistGroup group(
+                        grid,
+                        coop::work::Participants::Mask(0b1110),
+                        slots,
+                        step,
+                        &ac);
+                    for (unsigned s = 1; s < 4; ++s)
+                    {
+                        group.TryOffer(
+                            s, std::chrono::microseconds(25), coop::work::AssistWake::WakeIdle);
+                    }
+                    while (ac.cursor.load(std::memory_order_relaxed) < count)
+                    {
+                        coop::work::AssistReturnReason reason{};
+                        if (group.RunOwnerTurn(std::chrono::microseconds(25), &reason) ==
+                            coop::work::AssistNext::Retire)
+                        {
+                            break;
+                        }
+                        if (reason == coop::work::AssistReturnReason::ServicePressure)
+                        {
+                            ctx->Yield(true);
+                        }
+                    }
+                    group.Join(ctx);
+                }
+            }
+            benchmark::DoNotOptimize(data.data());
+        }
+    });
+
+    for (int m = 0; m < kWorkers; ++m)
+    {
+        coops[m]->Shutdown();
+    }
+    threads.clear();
+    coops.clear();
+    state.SetItemsProcessed(state.iterations() * static_cast<int64_t>(count));
+}
+BENCHMARK(BM_Grid_AssistGroup_AdaptivePrefix)->Arg(256)->Arg(1024)->Arg(16384)->Arg(262144)->UseRealTime();
 
 // Balanced placement + join of full stackful Context workers via work::ShedContext across a
 // 4-cooperator Grid.

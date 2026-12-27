@@ -1,4 +1,5 @@
 #include "grid.h"
+#include "assist.h"
 
 #include <algorithm>
 #include <cassert>
@@ -159,6 +160,14 @@ void Grid::Init(int n, time::Interval recheckMin, time::Interval recheckMax, int
     m_ready.store(0, std::memory_order_relaxed);
     m_externalCursor.store(0, std::memory_order_relaxed);
     m_parkedMask.store(0, std::memory_order_relaxed);
+    m_activeAssistMask.store(0, std::memory_order_relaxed);
+    m_assistAllocCursor.store(0, std::memory_order_relaxed);
+    for (uint32_t g = 0; g < kMaxAssistGroups; ++g)
+    {
+        m_assistBoard[g].state.store(0, std::memory_order_relaxed);
+        m_assistBoard[g].group.store(nullptr, std::memory_order_relaxed);
+        m_assistBoard[g].eligibleMask.store(0, std::memory_order_relaxed);
+    }
     m_shards.Init(n);
     m_parts.reset(new Participation[n]);
     m_stats.reset(new StealerStats[n]);
@@ -492,41 +501,91 @@ bool Grid::InjectExternalErg(Erg* e, ExternalInjectSlot* slot) noexcept
 
 void Grid::WakeIdlePeers(int localShard, size_t maxWakes)
 {
-    if (m_n <= 1 || maxWakes == 0)
+    (void)WakeEligiblePeers(localShard, ~uint64_t{0}, maxWakes);
+}
+
+size_t Grid::WakeEligiblePeers(int localShard, uint64_t eligibleMask, size_t maxWakes) noexcept
+{
+    if (m_n <= 0 || maxWakes == 0 || eligibleMask == 0)
     {
-        return;
+        return 0;
+    }
+    if (localShard >= 0 && m_n <= 1)
+    {
+        return 0;
     }
 
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const uint64_t selfBit = localShard < 64 ? (uint64_t{1} << localShard) : 0;
-    uint64_t parked = m_parkedMask.load(std::memory_order_acquire) & ~selfBit;
+    const uint64_t selfBit =
+        (localShard >= 0 && localShard < 64) ? (uint64_t{1} << localShard) : 0ULL;
+    uint64_t parked = m_parkedMask.load(std::memory_order_acquire) & eligibleMask & ~selfBit;
     if (parked == 0)
     {
-        return;
-    }
-
-    Participation& selfPart = m_parts[localShard];
-    int tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
-    if (tierCount == 0) [[unlikely]]
-    {
-        PopulatePeerTierMasks(localShard);
-        tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
+        return 0;
     }
 
     uint64_t masks[3];
     int numMasks = 0;
-    if (tierCount > 0)
+    if (localShard >= 0 && localShard < m_n)
     {
-        numMasks = tierCount;
-        for (int t = 0; t < tierCount; ++t)
+        Participation& selfPart = m_parts[localShard];
+        int tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
+        if (tierCount == 0) [[unlikely]]
         {
-            masks[t] = selfPart.peerTierMasks[t].load(std::memory_order_relaxed);
+            PopulatePeerTierMasks(localShard);
+            tierCount = selfPart.peerTierCount.load(std::memory_order_acquire);
+        }
+        if (tierCount > 0)
+        {
+            numMasks = tierCount;
+            for (int t = 0; t < tierCount; ++t)
+            {
+                masks[t] = selfPart.peerTierMasks[t].load(std::memory_order_relaxed) & eligibleMask;
+            }
         }
     }
-    else
+    else if (Cooperator* const caller = Cooperator::thread_cooperator)
+    {
+        int const myNode = caller->NumaNode();
+        int const myLlc  = GetTopology().LlcForCpu(caller->CpuId());
+        if (myNode >= 0)
+        {
+            uint64_t sameLlc = 0;
+            uint64_t sameNode = 0;
+            uint64_t remote = 0;
+            int const limit = m_n < 64 ? m_n : 64;
+            for (int i = 0; i < limit; ++i)
+            {
+                uint64_t const bit = uint64_t{1} << i;
+                if ((eligibleMask & bit) == 0)
+                {
+                    continue;
+                }
+                int const pNode = m_parts[i].numaNode.load(std::memory_order_relaxed);
+                int const pLlc  = m_parts[i].llcId.load(std::memory_order_relaxed);
+                if (pNode == myNode && myLlc >= 0 && pLlc == myLlc)
+                {
+                    sameLlc |= bit;
+                }
+                else if (pNode == myNode)
+                {
+                    sameNode |= bit;
+                }
+                else
+                {
+                    remote |= bit;
+                }
+            }
+            if (sameLlc != 0) masks[numMasks++] = sameLlc;
+            if (sameNode != 0) masks[numMasks++] = sameNode;
+            if (remote != 0) masks[numMasks++] = remote;
+        }
+    }
+
+    if (numMasks == 0)
     {
         numMasks = 1;
-        masks[0] = ~selfBit;
+        masks[0] = eligibleMask & ~selfBit;
     }
 
     size_t woken = 0;
@@ -548,13 +607,244 @@ void Grid::WakeIdlePeers(int localShard, size_t maxWakes)
         const int peerShard = __builtin_ctzll(candidates);
         const uint64_t peerBit = uint64_t{1} << peerShard;
         const uint64_t prev = m_parkedMask.fetch_and(~peerBit, std::memory_order_acq_rel);
-        parked = prev & ~peerBit & ~selfBit;
+        parked = prev & eligibleMask & ~peerBit & ~selfBit;
         if ((prev & peerBit) != 0)
         {
             WakePeerShard(peerShard);
             ++woken;
         }
     }
+    return woken;
+}
+
+int Grid::RegisterAssistGroup(AssistGroup* grp, uint64_t eligibleMask) noexcept
+{
+    if (m_n <= 0 || eligibleMask == 0 || grp == nullptr)
+    {
+        return -1;
+    }
+
+    uint32_t const start = m_assistAllocCursor.fetch_add(1, std::memory_order_relaxed);
+    for (uint32_t step = 0; step < kMaxAssistGroups; ++step)
+    {
+        uint32_t const idx = (start + step) % kMaxAssistGroups;
+        AssistBoardSlot& slot = m_assistBoard[idx];
+        uint64_t expected = 0;
+        if (!slot.state.compare_exchange_strong(
+                expected,
+                AssistBoardSlot::kAllocatingBit,
+                std::memory_order_acq_rel,
+                std::memory_order_relaxed))
+        {
+            continue;
+        }
+
+        grp->m_joinLatch.Reset(1);
+        slot.group.store(grp, std::memory_order_relaxed);
+        slot.eligibleMask.store(eligibleMask, std::memory_order_relaxed);
+        slot.state.store(AssistBoardSlot::kActiveBit, std::memory_order_release);
+        m_activeAssistMask.fetch_or(uint64_t{1} << idx, std::memory_order_release);
+        return static_cast<int>(idx);
+    }
+    return -1;
+}
+
+bool Grid::BeginUnregisterAssistGroup(int boardSlot, AssistGroup* grp) noexcept
+{
+    assert(boardSlot >= 0 && static_cast<uint32_t>(boardSlot) < kMaxAssistGroups);
+    uint64_t const bit = uint64_t{1} << static_cast<unsigned>(boardSlot);
+    m_activeAssistMask.fetch_and(~bit, std::memory_order_acq_rel);
+
+    AssistBoardSlot& slot = m_assistBoard[boardSlot];
+    uint64_t s = slot.state.load(std::memory_order_acquire);
+    for (;;)
+    {
+        assert((s & AssistBoardSlot::kActiveBit) != 0 &&
+               (s & AssistBoardSlot::kClosingBit) == 0);
+        uint64_t const refs = (s & AssistBoardSlot::kRefMask);
+        uint64_t const next = AssistBoardSlot::kClosingBit | refs;
+        if (slot.state.compare_exchange_weak(
+                s, next, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            if (refs == 0)
+            {
+                slot.group.store(nullptr, std::memory_order_relaxed);
+                slot.eligibleMask.store(0, std::memory_order_relaxed);
+                slot.state.store(0, std::memory_order_release);
+                grp->m_joinLatch.Reset(0);
+                return true;
+            }
+            return false;
+        }
+    }
+}
+
+bool Grid::HasEligibleAssistWork(int shard) noexcept
+{
+    if (shard < 0 || shard >= 64)
+    {
+        return false;
+    }
+    uint64_t active = m_activeAssistMask.load(std::memory_order_acquire);
+    if (active == 0) [[likely]]
+    {
+        return false;
+    }
+
+    uint64_t const myBit = uint64_t{1} << static_cast<unsigned>(shard);
+    while (active != 0)
+    {
+        unsigned const idx = static_cast<unsigned>(__builtin_ctzll(active));
+        active &= (active - 1);
+
+        AssistBoardSlot& slot = m_assistBoard[idx];
+        if ((slot.eligibleMask.load(std::memory_order_relaxed) & myBit) == 0)
+        {
+            continue;
+        }
+
+        uint64_t s = slot.state.load(std::memory_order_acquire);
+        AssistGroup* pinned = nullptr;
+        while ((s & AssistBoardSlot::kActiveBit) != 0 &&
+               (s & AssistBoardSlot::kClosingBit) == 0)
+        {
+            if (slot.state.compare_exchange_weak(
+                    s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+            {
+                pinned = slot.group.load(std::memory_order_relaxed);
+                break;
+            }
+        }
+        if (!pinned)
+        {
+            continue;
+        }
+
+        bool const hasOffers = pinned->HasOfferedSlots();
+        CountdownLatch* const joinLatch = &pinned->m_joinLatch;
+        uint64_t const prev = slot.state.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == (AssistBoardSlot::kClosingBit | 1ULL))
+        {
+            slot.group.store(nullptr, std::memory_order_relaxed);
+            slot.eligibleMask.store(0, std::memory_order_relaxed);
+            slot.state.store(0, std::memory_order_release);
+            joinLatch->Arrive();
+        }
+        if (hasOffers)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Grid::TryRunAssist(
+    Context* ctx,
+    int shard,
+    uint32_t& cursor,
+    uint64_t quantumDeadlineTicks,
+    AssistReturnReason* outReason,
+    bool* outRenewed,
+    uint64_t* outEligibleMask) noexcept
+{
+    if (outRenewed)
+    {
+        *outRenewed = false;
+    }
+    if (outEligibleMask)
+    {
+        *outEligibleMask = 0;
+    }
+    if (shard < 0 || shard >= 64 || (ctx != nullptr && ctx->IsKilled()))
+    {
+        return false;
+    }
+
+    uint64_t const active = m_activeAssistMask.load(std::memory_order_acquire);
+    if (active == 0) [[likely]]
+    {
+        return false;
+    }
+
+    uint64_t const myBit = uint64_t{1} << static_cast<unsigned>(shard);
+    uint32_t const rot = cursor++ & 63u;
+    uint64_t rem = active;
+    while (rem != 0)
+    {
+        uint64_t const shifted = (rot == 0) ? rem : ((rem >> rot) | (rem << (64u - rot)));
+        unsigned const bitOffset = static_cast<unsigned>(__builtin_ctzll(shifted));
+        unsigned const idx = (bitOffset + rot) & 63u;
+        rem &= ~(uint64_t{1} << idx);
+
+        AssistBoardSlot& boardSlot = m_assistBoard[idx];
+        uint64_t const eligible = boardSlot.eligibleMask.load(std::memory_order_relaxed);
+        if ((eligible & myBit) == 0)
+        {
+            continue;
+        }
+
+        uint64_t s = boardSlot.state.load(std::memory_order_acquire);
+        AssistGroup* grp = nullptr;
+        while ((s & AssistBoardSlot::kActiveBit) != 0 &&
+               (s & AssistBoardSlot::kClosingBit) == 0)
+        {
+            if (boardSlot.state.compare_exchange_weak(
+                    s, s + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+            {
+                grp = boardSlot.group.load(std::memory_order_relaxed);
+                break;
+            }
+        }
+        if (!grp)
+        {
+            continue;
+        }
+
+        uint64_t const pinnedEligible = boardSlot.eligibleMask.load(std::memory_order_relaxed);
+        int const claimedSlot =
+            ((pinnedEligible & myBit) != 0) ? grp->ClaimOfferedSlot() : -1;
+
+        AssistReturnReason reason = AssistReturnReason::None;
+        bool renewed = false;
+        if (claimedSlot > 0)
+        {
+            reason = grp->ExecuteClaimedSlot(
+                static_cast<unsigned>(claimedSlot),
+                ctx,
+                static_cast<unsigned>(shard),
+                quantumDeadlineTicks,
+                &renewed);
+        }
+
+        CountdownLatch* const joinLatch = &grp->m_joinLatch;
+        uint64_t const prev = boardSlot.state.fetch_sub(1, std::memory_order_acq_rel);
+        assert((prev & AssistBoardSlot::kRefMask) >= 1);
+        if (prev == (AssistBoardSlot::kClosingBit | 1ULL))
+        {
+            boardSlot.group.store(nullptr, std::memory_order_relaxed);
+            boardSlot.eligibleMask.store(0, std::memory_order_relaxed);
+            boardSlot.state.store(0, std::memory_order_release);
+            joinLatch->Arrive();
+        }
+
+        if (claimedSlot > 0)
+        {
+            if (outReason)
+            {
+                *outReason = reason;
+            }
+            if (outRenewed)
+            {
+                *outRenewed = renewed;
+            }
+            if (outEligibleMask)
+            {
+                *outEligibleMask = pinnedEligible;
+            }
+            return true;
+        }
+    }
+    return false;
 }
 
 void Grid::StealerLoop(Context* ctx, int shard)
@@ -702,11 +992,67 @@ void Grid::StealerLoop(Context* ctx, int shard)
     uint64_t parks = 0;
     uint64_t pulls = 0;
     int maxIdleRun = 0;
+    uint32_t assistCursor = static_cast<uint32_t>(shard);
+    bool preferAssistNext = false;
 
     while (batchIdx < batchCount || !ctx->IsKilled())
     {
+        // Interleave bounded AssistGroup turns fairly with Erg pulls so neither starves the other,
+        // while keeping batch-held local/stolen Ergs draining whenever no assist group is active.
+        //
+        AssistReturnReason assistReason = AssistReturnReason::None;
+        bool assistRenewed = false;
+        uint64_t assistEligibleMask = 0;
+        auto finishAssistTurn = [&]()
+        {
+            stats.pulls.store(++pulls, std::memory_order_relaxed);
+            interval = m_recheckMin;
+            idleRun = 0;
+            shortTurn = false;
+            lastPullTicks = detail::HwTicks();
+            if (assistRenewed)
+            {
+                // Advertise the renewed offer with WakeEligiblePeers' full seq_cst Dekker fence so
+                // an idle eligible peer wakes even if this stealer next drains a batch of Ergs,
+                // yields for local service pressure, or exits on shutdown.
+                (void)WakeEligiblePeers(shard, assistEligibleMask, 1);
+            }
+            bool const serviceNow =
+                (assistReason == AssistReturnReason::ServicePressure ||
+                 assistReason == AssistReturnReason::QuantumBudget ||
+                 lastPullTicks - runStartTicks >= quantumTicks);
+            if (!ctx->IsKilled() && serviceNow)
+            {
+                Cooperator* const host = ctx->GetCooperator();
+                host->GetUring()->Poll();
+                host->DrainSubmissions();
+                host->DrainContinuationsPaced();
+                ctx->Yield(true);
+                runStartTicks = detail::HwTicks();
+            }
+        };
+
+        bool const checkAssistFirst =
+            preferAssistNext && batchIdx >= batchCount &&
+            m_activeAssistMask.load(std::memory_order_relaxed) != 0;
+        if (checkAssistFirst &&
+            TryRunAssist(
+                ctx,
+                shard,
+                assistCursor,
+                runStartTicks + quantumTicks,
+                &assistReason,
+                &assistRenewed,
+                &assistEligibleMask))
+        {
+            preferAssistNext = false;
+            finishAssistTurn();
+            continue;
+        }
+
         if (Erg* e = pullNext())
         {
+            preferAssistNext = true;
             try
             {
                 RunErg(e);                                   // run-to-completion on this stealer
@@ -725,10 +1071,26 @@ void Grid::StealerLoop(Context* ctx, int shard)
                 // The scheduler batches SQE submission across resumes. Flush and reap here so
                 // this quantum also bounds IO service when the stealer is the only runnable context.
                 //
-                ctx->GetCooperator()->GetUring()->Poll();
+                Cooperator* const host = ctx->GetCooperator();
+                host->GetUring()->Poll();
+                host->DrainSubmissions();
+                host->DrainContinuationsPaced();
                 ctx->Yield(true); // outside RunErg's ThunkScope; force a scheduling opportunity
                 runStartTicks = detail::HwTicks();
             }
+            continue;
+        }
+
+        if (TryRunAssist(
+                ctx,
+                shard,
+                assistCursor,
+                runStartTicks + quantumTicks,
+                &assistReason,
+                &assistRenewed,
+                &assistEligibleMask))
+        {
+            finishAssistTurn();
             continue;
         }
 
@@ -798,7 +1160,9 @@ void Grid::StealerLoop(Context* ctx, int shard)
         if (myBit != 0)
         {
             m_parkedMask.fetch_or(myBit, std::memory_order_seq_cst);
-            if (doorbell.TryAcquire(ctx) || m_shards.AnyMayHaveWork())
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (doorbell.TryAcquire(ctx) || m_shards.AnyMayHaveWork() ||
+                HasEligibleAssistWork(shard))
             {
                 m_parkedMask.fetch_and(~myBit, std::memory_order_relaxed);
                 continue;

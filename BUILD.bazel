@@ -144,6 +144,7 @@ cc_library(
         "tests/test_work_deque.cpp",
         "tests/test_work_pool.cpp",
         "tests/test_grid.cpp",
+        "tests/test_assist.cpp",
         "tests/test_ask_blocking.cpp",
         "tests/test_countdown_latch.cpp",
         "tests/test_cooperate.cpp",
@@ -346,6 +347,7 @@ cc_binary(
     srcs = ["examples/curl_fetch.cpp", "examples/curl_coop.h"],
     copts = COOP_COPTS,
     linkopts = ["-rdynamic"],
+    tags = ["manual"],
     deps = [":coop", "@curl//:curl"],
 )
 
@@ -413,6 +415,7 @@ cc_binary(
     srcs = ["benchmarks/bench_curl.cpp", "examples/curl_coop.h"],
     copts = COOP_COPTS,
     linkopts = ["-rdynamic"],
+    tags = ["manual"],
     deps = [":coop", "@curl//:curl"],
 )
 

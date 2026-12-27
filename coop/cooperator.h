@@ -626,6 +626,23 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
         return !m_yielded.IsEmpty() || !m_pendingContinuations.IsEmpty();
     }
 
+    // True when queued continuations, cross-thread submissions, or pending io_uring SQEs / CQEs /
+    // deferred task_work await service on this cooperator (~2-3ns userspace check, zero syscalls).
+    //
+    bool HasImmediateIoOrSubmissionPressure() const noexcept
+    {
+        return !m_pendingContinuations.IsEmpty() ||
+               m_uring.NeedsPoll() ||
+               HasSubmissions(std::memory_order_relaxed);
+    }
+
+    // True when runnable peer fibers or immediate IO/submission/continuation work await service.
+    //
+    bool HasServicePressure() const noexcept
+    {
+        return !m_yielded.IsEmpty() || HasImmediateIoOrSubmissionPressure();
+    }
+
     size_t BlockedCount() const
     {
         return m_blockedCount;

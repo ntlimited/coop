@@ -10,6 +10,7 @@ build --features=system_include_paths
 build --cxxopt=-std=c++20
 build --jobs=8
 build --@curl//:ssl_lib=openssl
+test --build_tests_only
 test --test_output=errors
 
 build:debug --compilation_mode=dbg

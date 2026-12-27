@@ -27,6 +27,8 @@ namespace detail
 }
 
 class Grid;
+class AssistGroup;
+enum class AssistReturnReason : uint8_t;
 
 // A Grid is the work-sharing domain: a set of cooperators that balance Ergs among themselves by
 // stealing. Each joined cooperator owns one shard (a Deque) and runs a daemon stealer context that
@@ -123,6 +125,13 @@ class Grid
     //
     void WakeIdlePeers(int localShard, size_t maxWakes = 1);
 
+    // Wake up to maxWakes parked stealers whose shard bit is set in `eligibleMask` (excluding
+    // `localShard` when >= 0; safe to call from cooperators external to the Grid with
+    // `localShard == -1`), ordered by LLC -> NUMA -> remote locality relative to the calling
+    // cooperator. Returns the number of parked peers woken.
+    //
+    size_t WakeEligiblePeers(int localShard, uint64_t eligibleMask, size_t maxWakes = 1) noexcept;
+
     // Select a target participant shard for work::ShedContext in locality-tier order (giving the
     // caller's own shard its 1/m_n share without cross-thread traffic) and enqueue a remote
     // ContextErg onto that shard's lock-free contextInbox with coalesced submission notification.
@@ -139,6 +148,22 @@ class Grid
     uint64_t MaxIdleRun() const;
 
   private:
+    friend class AssistGroup;
+
+    static constexpr uint32_t kMaxAssistGroups = 64;
+
+    struct alignas(64) AssistBoardSlot
+    {
+        static constexpr uint64_t kRefMask       = 0xFFFFFFFFULL;
+        static constexpr uint64_t kActiveBit     = uint64_t{1} << 32;
+        static constexpr uint64_t kClosingBit    = uint64_t{1} << 33;
+        static constexpr uint64_t kAllocatingBit = uint64_t{1} << 34;
+
+        std::atomic<uint64_t>     state{0};
+        std::atomic<AssistGroup*> group{nullptr};
+        std::atomic<uint64_t>     eligibleMask{0};
+    };
+
     // Each participant publishes to its own line. Keep statistics off the doorbell lines,
     // which the shedding context and the stealer use on their cooperator.
     //
@@ -148,6 +173,18 @@ class Grid
         std::atomic<uint64_t> pulls{0};
         std::atomic<uint64_t> maxIdleRun{0};
     };
+
+    int  RegisterAssistGroup(AssistGroup* grp, uint64_t eligibleMask) noexcept;
+    bool BeginUnregisterAssistGroup(int boardSlot, AssistGroup* grp) noexcept;
+    bool HasEligibleAssistWork(int shard) noexcept;
+    bool TryRunAssist(
+        Context* ctx,
+        int shard,
+        uint32_t& cursor,
+        uint64_t quantumDeadlineTicks,
+        AssistReturnReason* outReason,
+        bool* outRenewed = nullptr,
+        uint64_t* outEligibleMask = nullptr) noexcept;
 
     void StealerLoop(Context* ctx, int shard);
     void DrainShardErgs(int shard) noexcept;
@@ -171,6 +208,13 @@ class Grid
     // own cache line so idle-park/wake transitions never dirty read-mostly Grid fields.
     //
     alignas(64) std::atomic<uint64_t> m_parkedMask{0};
+
+    // Active AssistGroup scoreboard. When no AssistGroup is registered (m_activeAssistMask == 0),
+    // StealerLoop pays a single shared L1 load and predicted-not-taken branch.
+    //
+    alignas(64) std::atomic<uint64_t> m_activeAssistMask{0};
+    std::atomic<uint32_t>             m_assistAllocCursor{0};
+    AssistBoardSlot                   m_assistBoard[kMaxAssistGroups]{};
 };
 
 } // end namespace work
@@ -296,3 +340,4 @@ inline void ShedContext(Fn&& fn)
 
 #include "parallel.h"
 #include "ask.h"
+#include "assist.h"

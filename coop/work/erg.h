@@ -59,9 +59,70 @@ struct alignas(64) Participation
     RemoteWake               contextWakeEntry{};
     std::atomic<bool>        wakeInFlight{false};
     std::atomic<bool>        stealerActive{false};
+    mutable std::atomic<uint32_t> ownerPinState{0};
     std::atomic<uint32_t>    contextWakeState{0};
     std::atomic<ContextErg*> contextInbox{nullptr};
     detail::ErgPool          ergPool;
+
+    static constexpr uint32_t kOwnerActiveBit = 1u << 31;
+    static constexpr uint32_t kOwnerRefMask   = kOwnerActiveBit - 1u;
+
+    Cooperator* TryPinOwner() const noexcept
+    {
+        uint32_t s = ownerPinState.load(std::memory_order_acquire);
+        while ((s & kOwnerActiveBit) != 0)
+        {
+            if (ownerPinState.compare_exchange_weak(
+                    s, s + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+            {
+                Cooperator* const c = owner.load(std::memory_order_acquire);
+                if (c != nullptr)
+                {
+                    return c;
+                }
+                UnpinOwner();
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    void UnpinOwner() const noexcept
+    {
+        uint32_t const prev = ownerPinState.fetch_sub(1u, std::memory_order_acq_rel);
+        assert((prev & kOwnerRefMask) >= 1u);
+        (void)prev;
+    }
+
+    struct PinnedOwner
+    {
+        Participation const* part{nullptr};
+        Cooperator*          coop{nullptr};
+
+        explicit PinnedOwner(Participation const& p) noexcept
+        : part(&p)
+        , coop(p.TryPinOwner())
+        {
+            if (!coop)
+            {
+                part = nullptr;
+            }
+        }
+
+        ~PinnedOwner()
+        {
+            if (part)
+            {
+                part->UnpinOwner();
+            }
+        }
+
+        PinnedOwner(PinnedOwner const&) = delete;
+        PinnedOwner& operator=(PinnedOwner const&) = delete;
+
+        explicit operator bool() const noexcept { return coop != nullptr; }
+        Cooperator* operator->() const noexcept { return coop; }
+    };
 
     void DrainContextInbox() noexcept;
     void CancelContextInbox() noexcept;

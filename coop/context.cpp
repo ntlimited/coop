@@ -47,9 +47,18 @@ Context::Context(
     m_statistics.samples = 0;
     m_lastRdtsc = 0;
 
-    if (m_daemon)
+    if (m_cooperator)
     {
-        m_cooperator->m_daemonCount++;
+        if (m_daemon)
+        {
+            m_cooperator->m_daemonCount++;
+        }
+        else
+        {
+            m_cooperator->m_liveNonDaemonContexts.store(
+                m_cooperator->m_liveNonDaemonContexts.load(std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+        }
     }
 
 #if COOP_HAVE_TSAN
@@ -81,9 +90,19 @@ Context::~Context()
     {
         Detach();
     }
-    if (m_daemon)
+    if (m_cooperator)
     {
-        m_cooperator->m_daemonCount--;
+        if (m_daemon)
+        {
+            m_cooperator->m_daemonCount--;
+        }
+        else
+        {
+            size_t const prev =
+                m_cooperator->m_liveNonDaemonContexts.load(std::memory_order_relaxed);
+            assert(prev > 0);
+            m_cooperator->m_liveNonDaemonContexts.store(prev - 1, std::memory_order_relaxed);
+        }
     }
     // A context that dies holding a pin leaves the published watermark at or below the true
     // minimum until the next publication heals it. Unlink any live pin from the cooperator's

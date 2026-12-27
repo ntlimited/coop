@@ -606,10 +606,51 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     }
 
     // Live contexts excluding daemons (SpawnConfiguration::daemon) — the "real work"
-    // count a drain waits to reach zero. O(n) in total contexts (Size walks), so a
-    // control-plane query, not a hot-path read.
+    // count a drain waits to reach zero. Maintained in O(1) on the owning thread via
+    // m_liveNonDaemonContexts so both local and cross-thread occupancy checks are O(1).
     //
-    size_t NonDaemonContexts() const { return m_contexts.Size() - m_daemonCount; }
+    size_t NonDaemonContexts() const noexcept
+    {
+        size_t const live = m_liveNonDaemonContexts.load(std::memory_order_relaxed);
+        assert(thread_cooperator != this ||
+               (m_contexts.Size() >= m_daemonCount && live == m_contexts.Size() - m_daemonCount));
+        return live;
+    }
+
+    // Approximate cross-thread read of live non-daemon user contexts on this cooperator.
+    // Written exclusively by the owning cooperator thread on non-daemon Context construction and
+    // destruction; safe to sample lock-free from any thread.
+    //
+    size_t LiveUserContextsApprox() const noexcept
+    {
+        return m_liveNonDaemonContexts.load(std::memory_order_relaxed);
+    }
+
+    // Cross-thread-safe check whether external submissions are queued in m_submissionStack.
+    //
+    bool HasQueuedSubmissionsApprox() const noexcept
+    {
+        SubmissionEntry* const head = m_submissionStack.load(std::memory_order_relaxed);
+        return head != nullptr && head != ClosedSubmissions();
+    }
+
+    // True when no non-daemon user contexts exist and no inbound submissions are queued.
+    // Safe to call cross-thread for advisory placement / admission decisions.
+    //
+    bool IsUnoccupiedApprox() const noexcept
+    {
+        return LiveUserContextsApprox() == 0 && !HasQueuedSubmissionsApprox() && !IsShuttingDown();
+    }
+
+    // True when the cooperator scheduler loop currently has zero runnable CPU fibers and is
+    // parked inside its idle/IO wait (WaitTiered or WaitAndPoll) awaiting an io_uring CQE or
+    // external wakeup. Written exclusively on the idle boundary (zero context-switch overhead) and
+    // safe to sample lock-free cross-thread to distinguish IO-wait bubbles from active CPU spin.
+    //
+    bool IsSchedulerIdleApprox() const noexcept
+    {
+        return m_schedulerIdle.load(std::memory_order_relaxed) && !IsShuttingDown();
+    }
 
     size_t YieldedCount() const
     {
@@ -624,6 +665,29 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     bool HasRunnablePeers() const
     {
         return !m_yielded.IsEmpty() || !m_pendingContinuations.IsEmpty();
+    }
+
+    // True when at least one non-wake context or pending continuation is ready to run.
+    // Excludes the internal eventfd wake drainer so helper stealers distinguish real runnable
+    // application fibers from a sole wake context.
+    //
+    bool HasRunnableApplicationPeers() const noexcept
+    {
+        if (!m_pendingContinuations.IsEmpty())
+        {
+            return true;
+        }
+        if (m_yielded.IsEmpty())
+        {
+            return false;
+        }
+        auto& yielded = const_cast<Context::ContextStateList&>(m_yielded);
+        Context* const first = yielded.Peek();
+        if (first == m_wakeContext && yielded.Next(first) == nullptr)
+        {
+            return false;
+        }
+        return true;
     }
 
     // True when queued continuations, cross-thread submissions, or pending io_uring SQEs / CQEs /
@@ -907,6 +971,8 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     epoch::DistinctPinCache                          m_distinctApplicationPins{};
     epoch::detail::PublishedPinSlot                  m_localPublishedPins{};
     std::atomic<epoch::detail::PublishedPinSlot*>    m_publishedPinSlot{&m_localPublishedPins};
+    std::atomic<size_t>                              m_liveNonDaemonContexts{0};
+    std::atomic<bool>                                m_schedulerIdle{false};
 
     // Per-cooperator epoch manager. Constructed with this* so it can be a member even before
     // thread_cooperator is set. Declared after the watermark and pin-set fields so its constructor

@@ -912,3 +912,144 @@ TEST(AssistGroupTest, KilledOwnerRunOwnerTurnReturnsRetireWithoutLivelock)
     });
 }
 
+// Verify Grid::ParkedPeerCount, Grid::UnoccupiedPeerCount, and Grid::ActiveAssistGroupCount
+// cleanly distinguish:
+//   (1) completely idle peer shards (Unoccupied == true, Parked == true),
+//   (2) peer shards hosting a blocked user fiber (Unoccupied == false, Parked == true — IO bubble),
+//   (3) peer shards actively running CPU work (Unoccupied == false, Parked == false).
+//
+TEST(AssistGroupTest, GridOccupancyDistinguishesIdleBlockedAndCpuBusyPeers)
+{
+    // Declared before GridFixture so captured atomics outlive GridFixture's thread join, and
+    // guarded by RAII StopWorkers so early fatal assertions release both workers before teardown.
+    std::atomic<bool> releaseBlocked{false};
+    std::atomic<bool> blockedEntered{false};
+    std::atomic<bool> stopSpinner{false};
+    std::atomic<bool> spinnerEntered{false};
+
+    GridFixture gf(4);
+    struct StopWorkers
+    {
+        std::atomic<bool>& release;
+        std::atomic<bool>& stop;
+        ~StopWorkers()
+        {
+            release.store(true, std::memory_order_release);
+            stop.store(true, std::memory_order_release);
+        }
+    } stopGuard{releaseBlocked, stopSpinner};
+
+    // Park a blocking user fiber on shard 1 (simulating a peer waiting on an IO / timer event).
+    ASSERT_TRUE(gf.coops[1]->Submit([&](Context* ctx)
+    {
+        blockedEntered.store(true, std::memory_order_release);
+        while (!releaseBlocked.load(std::memory_order_acquire) && !ctx->IsKilled())
+        {
+            time::Sleep(ctx, std::chrono::milliseconds(5));
+        }
+    }));
+
+    // Run an active CPU-yielding user fiber on shard 2.
+    ASSERT_TRUE(gf.coops[2]->Submit([&](Context* ctx)
+    {
+        spinnerEntered.store(true, std::memory_order_release);
+        while (!stopSpinner.load(std::memory_order_acquire) && !ctx->IsKilled())
+        {
+            SpinForTicks(work::AssistTicksFor(std::chrono::microseconds(25)));
+            ctx->Yield(true);
+        }
+    }));
+
+    ASSERT_TRUE(gf.coops[0]->SubmitSync([&](Context* ctx)
+    {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while ((!blockedEntered.load(std::memory_order_acquire) ||
+                !spinnerEntered.load(std::memory_order_acquire)) &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            time::Sleep(ctx, std::chrono::microseconds(100));
+        }
+        ASSERT_TRUE(blockedEntered.load());
+        ASSERT_TRUE(spinnerEntered.load());
+
+        // Let shard 1's stealer and scheduler enter their idle wait while shard 1's user fiber
+        // sleeps, and let shard 3 settle completely unoccupied & idle.
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            uint64_t const idle  = gf.grid.IdlePeerMask(~uint64_t{0}, /*excludeShard=*/0);
+            uint64_t const unocc = gf.grid.UnoccupiedPeerMask(~uint64_t{0}, /*excludeShard=*/0);
+            if ((idle & (1ULL << 1)) != 0 && (idle & (1ULL << 3)) != 0 &&
+                (idle & (1ULL << 2)) == 0 && unocc == (1ULL << 3))
+            {
+                break;
+            }
+            time::Sleep(ctx, std::chrono::microseconds(100));
+        }
+
+        // Shard 0 owns our caller fiber -> not unoccupied, not scheduler-idle.
+        EXPECT_FALSE(gf.grid.IsShardUnoccupied(0));
+        EXPECT_FALSE(gf.coops[0]->IsSchedulerIdleApprox());
+        EXPECT_EQ(gf.coops[0]->LiveUserContextsApprox(), 1u);
+
+        // Shard 1 has a blocked user fiber -> NOT unoccupied for long-lived fibers,
+        // BUT its stealer AND scheduler ARE idle (available for short AssistGroup bubble turns).
+        EXPECT_FALSE(gf.grid.IsShardUnoccupied(1));
+        EXPECT_EQ(gf.coops[1]->LiveUserContextsApprox(), 1u);
+        EXPECT_TRUE(gf.coops[1]->IsSchedulerIdleApprox());
+        EXPECT_NE(gf.grid.IdlePeerMask(~uint64_t{0}, 0) & (1ULL << 1), 0ULL);
+
+        // Shard 2 is actively spinning -> neither unoccupied NOR scheduler-idle, even though its
+        // stealer had nothing to pull from the Grid! WakeEligiblePeers with requireSchedulerIdle
+        // must refuse to send a wakeup to shard 2.
+        EXPECT_FALSE(gf.grid.IsShardUnoccupied(2));
+        EXPECT_EQ(gf.coops[2]->LiveUserContextsApprox(), 1u);
+        EXPECT_FALSE(gf.coops[2]->IsSchedulerIdleApprox());
+        EXPECT_EQ(gf.grid.IdlePeerMask(~uint64_t{0}, 0) & (1ULL << 2), 0ULL);
+        EXPECT_EQ(
+            gf.grid.WakeEligiblePeers(0, 1ULL << 2, 1, /*requireSchedulerIdle=*/true),
+            0u);
+
+        // Shard 3 has zero user fibers -> both unoccupied AND scheduler-idle.
+        EXPECT_TRUE(gf.grid.IsShardUnoccupied(3));
+        EXPECT_EQ(gf.coops[3]->LiveUserContextsApprox(), 0u);
+        EXPECT_TRUE(gf.coops[3]->IsSchedulerIdleApprox());
+        EXPECT_EQ(gf.grid.UnoccupiedPeerCount(~uint64_t{0}, 0), 1u);
+        EXPECT_EQ(gf.grid.IdlePeerMask(~uint64_t{0}, 0), (1ULL << 1) | (1ULL << 3));
+
+        // ActiveAssistGroupCount stays 0 for an owner-only (1-slot) group, rises to 1 when a
+        // multi-slot group registers on the board, and drops back to 0 on Join.
+        EXPECT_EQ(gf.grid.ActiveAssistGroupCount(), 0u);
+        auto noopStep = +[](void*, work::Turn&) noexcept -> work::AssistNext
+        {
+            return work::AssistNext::Retire;
+        };
+        {
+            std::array<work::AssistSlot, 1> ownerOnlySlots{};
+            work::AssistGroup ownerOnly(
+                gf.grid, work::Participants::Mask(1ULL << 3), ownerOnlySlots, noopStep, nullptr);
+            EXPECT_EQ(gf.grid.ActiveAssistGroupCount(), 0u);
+            ownerOnly.Join(ctx);
+        }
+        std::array<work::AssistSlot, 2> slots{};
+        work::AssistGroup group(gf.grid, work::Participants::Mask(1ULL << 3), slots, noopStep, nullptr);
+        EXPECT_EQ(gf.grid.ActiveAssistGroupCount(), 1u);
+        EXPECT_EQ(gf.grid.OfferedAssistGroupCount(), 0u);
+        EXPECT_TRUE(group.UpdateParticipants(work::Participants::Mask((1ULL << 1) | (1ULL << 3))));
+        EXPECT_EQ(group.EligibleParticipants().mask, (1ULL << 1) | (1ULL << 3));
+        EXPECT_TRUE(group.TryOffer(
+            1, std::chrono::microseconds(20), work::AssistWake::Opportunistic));
+        EXPECT_EQ(gf.grid.OfferedAssistGroupCount(), 1u);
+        EXPECT_FALSE(group.UpdateParticipants(work::Participants::Mask(1ULL << 3)));
+        group.Withdraw(1);
+        EXPECT_EQ(gf.grid.OfferedAssistGroupCount(), 0u);
+        EXPECT_TRUE(group.UpdateParticipants(work::Participants::Mask(1ULL << 3)));
+        group.Join(ctx);
+        EXPECT_EQ(gf.grid.ActiveAssistGroupCount(), 0u);
+        EXPECT_EQ(gf.grid.OfferedAssistGroupCount(), 0u);
+
+        releaseBlocked.store(true, std::memory_order_release);
+        stopSpinner.store(true, std::memory_order_release);
+    }));
+}
+
+

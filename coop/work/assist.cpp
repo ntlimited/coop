@@ -35,6 +35,7 @@ AssistGroup::AssistGroup(
     {
         m_slots[i].m_state.store(AssistSlot::kFree, std::memory_order_relaxed);
         m_slots[i].m_lastReturnReason = AssistReturnReason::None;
+        m_slots[i].m_wakeSchedulerIdle = false;
         m_slots[i].m_offers = 0;
         m_slots[i].m_withdrawals = 0;
         m_slots[i].m_turns = 0;
@@ -58,6 +59,7 @@ AssistGroup::AssistGroup(
         gridSize <= 0 ? 0ULL
                       : (gridSize >= 64 ? ~uint64_t{0} : ((uint64_t{1} << gridSize) - 1ULL));
     m_eligible.mask &= validGridMask;
+    m_eligibleMask.store(m_eligible.mask, std::memory_order_release);
 
     if (m_slotCount > 1 && m_eligible.mask != 0)
     {
@@ -98,6 +100,36 @@ AssistGroup::~AssistGroup()
     }
 }
 
+bool AssistGroup::UpdateParticipants(Participants eligible) noexcept
+{
+    if (m_boardSlot < 0 || m_closed.load(std::memory_order_acquire) ||
+        m_offeredMask.load(std::memory_order_acquire) != 0 ||
+        m_activeHelpers.load(std::memory_order_acquire) != 0)
+    {
+        return false;
+    }
+    for (unsigned s = 1; s < m_slotCount; ++s)
+    {
+        if (!m_slots[s].IsFree())
+        {
+            return false;
+        }
+    }
+    int const gridSize = m_grid.Size();
+    uint64_t const validGridMask =
+        gridSize <= 0 ? 0ULL
+                      : (gridSize >= 64 ? ~uint64_t{0} : ((uint64_t{1} << gridSize) - 1ULL));
+    uint64_t const masked = eligible.mask & validGridMask;
+    if (masked == 0)
+    {
+        return false;
+    }
+    m_eligible.mask = masked;
+    m_eligibleMask.store(masked, std::memory_order_seq_cst);
+    m_grid.UpdateAssistParticipants(m_boardSlot, masked);
+    return true;
+}
+
 bool AssistGroup::TryOffer(
     unsigned slot,
     time::Interval maxTurn,
@@ -119,6 +151,7 @@ bool AssistGroup::TryOffer(
     s.m_turnBudgetTicks = budgetTicks > 0 ? budgetTicks : 1;
     s.m_offeredAtTicks = detail::HwTicks();
     s.m_lastReturnReason = AssistReturnReason::None;
+    s.m_wakeSchedulerIdle = (wake == AssistWake::WakeSchedulerIdle);
     ++s.m_offers;
 
     // seq_cst store pairs with Close()'s seq_cst m_closed store + Withdraw()'s seq_cst m_state
@@ -133,14 +166,15 @@ bool AssistGroup::TryOffer(
         return false;
     }
 
-    if (wake == AssistWake::WakeIdle)
+    if (wake == AssistWake::WakeIdle || wake == AssistWake::WakeSchedulerIdle)
     {
+        bool const requireIdle = (wake == AssistWake::WakeSchedulerIdle);
         uint64_t const selfBit =
             (m_ownerShard >= 0 && m_ownerShard < 64) ? (uint64_t{1} << m_ownerShard) : 0ULL;
         size_t woken = 0;
         if ((m_eligible.mask & ~selfBit) != 0)
         {
-            woken = m_grid.WakeEligiblePeers(m_ownerShard, m_eligible.mask, 1);
+            woken = m_grid.WakeEligiblePeers(m_ownerShard, m_eligible.mask, 1, requireIdle);
         }
         if (woken == 0 && selfBit != 0 && (m_eligible.mask & selfBit) != 0)
         {
@@ -237,7 +271,8 @@ AssistNext AssistGroup::RunOwnerTurn(
     Context* const hostCtx = Self();
     unsigned const shard =
         m_ownerShard >= 0 ? static_cast<unsigned>(m_ownerShard) : Turn::kOwnerOutsideGrid;
-    bool const hadYieldedPeers = hostCoop != nullptr && hostCoop->HasRunnablePeers();
+    bool const hadYieldedPeers =
+        hostCoop != nullptr && hostCoop->HasRunnableApplicationPeers();
 
     uint64_t const startTicks = detail::HwTicks();
     uint64_t const budgetTicks = std::max<uint64_t>(1, detail::HwTicksForInterval(maxTurn));
@@ -362,15 +397,23 @@ CountdownLatch::WaitStatus AssistGroup::JoinKill(Context* ctx) noexcept
     return status;
 }
 
-int AssistGroup::ClaimOfferedSlot() noexcept
+int AssistGroup::ClaimOfferedSlot(unsigned shard) noexcept
 {
-    if (m_closed.load(std::memory_order_acquire))
+    if (shard >= 64 || m_closed.load(std::memory_order_acquire))
     {
         return -1;
     }
 
     uint64_t mask = m_offeredMask.load(std::memory_order_acquire) & ~uint64_t{1};
     if (mask == 0)
+    {
+        return -1;
+    }
+    // Load m_eligibleMask AFTER observing m_offeredMask != 0: TryOffer publishes m_offeredMask
+    // with seq_cst after any preceding UpdateParticipants' seq_cst m_eligibleMask store, so a
+    // stealer that pinned the board slot under an older round's mask cannot claim an offer after
+    // being excluded from the new round.
+    if ((m_eligibleMask.load(std::memory_order_acquire) & (uint64_t{1} << shard)) == 0)
     {
         return -1;
     }
@@ -407,16 +450,25 @@ AssistReturnReason AssistGroup::ExecuteClaimedSlot(
     Context* stealerCtx,
     unsigned shard,
     uint64_t quantumDeadlineTicks,
-    bool* outRenewed) noexcept
+    bool* outRenewed,
+    bool* outWakeSchedulerIdle) noexcept
 {
     if (outRenewed)
     {
         *outRenewed = false;
     }
     AssistSlot& s = m_slots[slot];
+    bool const wakeSchedulerIdle = s.m_wakeSchedulerIdle;
+    if (outWakeSchedulerIdle)
+    {
+        *outWakeSchedulerIdle = wakeSchedulerIdle;
+    }
     Cooperator* const hostCoop =
         stealerCtx ? stealerCtx->GetCooperator() : Cooperator::thread_cooperator;
-    bool const hadYieldedPeers = hostCoop != nullptr && hostCoop->HasRunnablePeers();
+    bool const hadYieldedPeers =
+        hostCoop != nullptr && hostCoop->HasRunnableApplicationPeers();
+    bool const allowEntryProgress =
+        !wakeSchedulerIdle || hostCoop == nullptr || hostCoop->LiveUserContextsApprox() == 0;
 
     uint64_t const startTicks = detail::HwTicks();
     uint64_t const delay = startTicks > s.m_offeredAtTicks ? (startTicks - s.m_offeredAtTicks) : 0;
@@ -455,7 +507,8 @@ AssistReturnReason AssistGroup::ExecuteClaimedSlot(
             shard,
             turnDeadline,
             quantumDeadlineTicks,
-            hadYieldedPeers);
+            hadYieldedPeers,
+            allowEntryProgress);
         disposition = m_step(m_context, turn);
         reason = turn.ReturnReason();
     }

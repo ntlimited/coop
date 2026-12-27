@@ -700,6 +700,18 @@ void Cooperator::CheckShutdownInvariant(bool shutdownKillDone, Context::Handle c
 void Cooperator::WaitTiered(bool shutdownKillDone, Context::Handle& submissionDrainer)
 {
     using detail::WakeTier;
+    struct SchedulerIdleScope
+    {
+        std::atomic<bool>& flag;
+        explicit SchedulerIdleScope(std::atomic<bool>& f) noexcept : flag(f)
+        {
+            flag.store(true, std::memory_order_relaxed);
+        }
+        ~SchedulerIdleScope() noexcept
+        {
+            flag.store(false, std::memory_order_relaxed);
+        }
+    } idleScope(m_schedulerIdle);
     ScrubDirtyXState();
     auto ready = [this, shutdownKillDone, &submissionDrainer]
     {
@@ -1446,6 +1458,7 @@ void Cooperator::Launch()
                     // the kernel. Pairs with PushSubmission's seq_cst store/load so busy turns
                     // elide eventfd writes without risking a lost wake.
                     //
+                    m_schedulerIdle.store(true, std::memory_order_relaxed);
                     m_eventfdParked.store(true, std::memory_order_seq_cst);
                     if (HasSubmissions(std::memory_order_seq_cst) ||
                         !m_yielded.IsEmpty() ||
@@ -1453,6 +1466,7 @@ void Cooperator::Launch()
                         (m_shutdown.load(std::memory_order_seq_cst) && !shutdownKillDone))
                     {
                         m_eventfdParked.store(false, std::memory_order_relaxed);
+                        m_schedulerIdle.store(false, std::memory_order_relaxed);
                         DrainSubmissions();
                         if (!m_pendingContinuations.IsEmpty())
                         {
@@ -1465,6 +1479,7 @@ void Cooperator::Launch()
                     m_uring.WaitAndPoll();
                     RcuOnline();
                     m_eventfdParked.store(false, std::memory_order_relaxed);
+                    m_schedulerIdle.store(false, std::memory_order_relaxed);
                 }
                 continue;
             }

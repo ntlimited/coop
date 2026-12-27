@@ -128,9 +128,14 @@ class Grid
     // Wake up to maxWakes parked stealers whose shard bit is set in `eligibleMask` (excluding
     // `localShard` when >= 0; safe to call from cooperators external to the Grid with
     // `localShard == -1`), ordered by LLC -> NUMA -> remote locality relative to the calling
-    // cooperator. Returns the number of parked peers woken.
+    // cooperator. When `requireSchedulerIdle` is true, skips parked stealers whose host cooperator
+    // is actively executing non-daemon CPU fibers. Returns the number of parked peers woken.
     //
-    size_t WakeEligiblePeers(int localShard, uint64_t eligibleMask, size_t maxWakes = 1) noexcept;
+    size_t WakeEligiblePeers(
+        int localShard,
+        uint64_t eligibleMask,
+        size_t maxWakes = 1,
+        bool requireSchedulerIdle = false) noexcept;
 
     // Select a target participant shard for work::ShedContext in locality-tier order (giving the
     // caller's own shard its 1/m_n share without cross-thread traffic) and enqueue a remote
@@ -146,6 +151,60 @@ class Grid
     uint64_t Parks() const;
     uint64_t Pulls() const;
     uint64_t MaxIdleRun() const;
+
+    // Advisory lock-free supply and scoreboard-contention queries for adaptive callers:
+    //
+    // - ParkedPeerMask / ParkedPeerCount: shards (0..63) whose stealer is currently parked in
+    //   StealerLoop. Includes both completely idle shards and shards whose user fibers are
+    //   currently blocked waiting on IO completions (opportunistic short-turn bubble supply).
+    // - IsShardUnoccupied / UnoccupiedPeerMask / UnoccupiedPeerCount: shards (0..63) with an
+    //   active stealer, zero live non-daemon user fibers, zero queued submissions, and empty
+    //   deque/contextInbox (unoccupied capacity suitable for long-lived fiber placement).
+    // - ActiveAssistGroupCount: number of AssistGroups currently registered on m_assistBoard.
+    //
+    uint64_t ParkedPeerMask(
+        uint64_t eligibleMask = ~uint64_t{0}, int excludeShard = -1) const noexcept;
+    uint32_t ParkedPeerCount(
+        uint64_t eligibleMask = ~uint64_t{0}, int excludeShard = -1) const noexcept
+    {
+        return static_cast<uint32_t>(
+            __builtin_popcountll(ParkedPeerMask(eligibleMask, excludeShard)));
+    }
+
+    // Subset of ParkedPeerMask whose cooperator scheduler is also genuinely idle in WaitTiered /
+    // WaitAndPoll (zero runnable CPU fibers). Includes both unoccupied shards and shards whose
+    // user fibers are blocked waiting on IO completions (opportunistic bubble supply), while
+    // excluding shards where a user fiber is actively burning CPU after the stealer parked.
+    //
+    uint64_t IdlePeerMask(
+        uint64_t eligibleMask = ~uint64_t{0}, int excludeShard = -1) const noexcept;
+    uint32_t IdlePeerCount(
+        uint64_t eligibleMask = ~uint64_t{0}, int excludeShard = -1) const noexcept
+    {
+        return static_cast<uint32_t>(
+            __builtin_popcountll(IdlePeerMask(eligibleMask, excludeShard)));
+    }
+
+    bool     IsShardUnoccupied(int shard) const noexcept;
+    uint64_t UnoccupiedPeerMask(
+        uint64_t eligibleMask = ~uint64_t{0}, int excludeShard = -1) const noexcept;
+    uint32_t UnoccupiedPeerCount(
+        uint64_t eligibleMask = ~uint64_t{0}, int excludeShard = -1) const noexcept
+    {
+        return static_cast<uint32_t>(
+            __builtin_popcountll(UnoccupiedPeerMask(eligibleMask, excludeShard)));
+    }
+
+    uint32_t ActiveAssistGroupCount() const noexcept
+    {
+        return static_cast<uint32_t>(
+            __builtin_popcountll(m_activeAssistMask.load(std::memory_order_relaxed)));
+    }
+
+    // Count of registered AssistGroups currently offering or running at least one helper slot
+    // (excludes multi-round sessions sitting idle between rounds).
+    //
+    uint32_t OfferedAssistGroupCount() const noexcept;
 
   private:
     friend class AssistGroup;
@@ -175,6 +234,7 @@ class Grid
     };
 
     int  RegisterAssistGroup(AssistGroup* grp, uint64_t eligibleMask) noexcept;
+    void UpdateAssistParticipants(int boardSlot, uint64_t eligibleMask) noexcept;
     bool BeginUnregisterAssistGroup(int boardSlot, AssistGroup* grp) noexcept;
     bool HasEligibleAssistWork(int shard) noexcept;
     bool TryRunAssist(
@@ -184,7 +244,8 @@ class Grid
         uint64_t quantumDeadlineTicks,
         AssistReturnReason* outReason,
         bool* outRenewed = nullptr,
-        uint64_t* outEligibleMask = nullptr) noexcept;
+        uint64_t* outEligibleMask = nullptr,
+        bool* outWakeSchedulerIdle = nullptr) noexcept;
 
     void StealerLoop(Context* ctx, int shard);
     void DrainShardErgs(int shard) noexcept;

@@ -39,15 +39,22 @@ enum class AssistNext : uint8_t
 
 // Wake policy when publishing a helper offer via AssistGroup::TryOffer().
 //
-//   Opportunistic : Publish the offer to the Grid assist scoreboard without sending a cross-thread
-//                   wakeup; already-active stealers pick it up on their next work check.
-//   WakeIdle      : Wake up to one parked eligible stealer (preferring same-LLC, then same-NUMA,
-//                   then remote-NUMA relative to the caller) so help starts immediately.
+//   Opportunistic     : Publish the offer to the Grid assist scoreboard without sending a
+//                       cross-thread wakeup; already-active stealers pick it up on their next work
+//                       check.
+//   WakeIdle          : Wake up to one parked eligible stealer (preferring same-LLC, then
+//                       same-NUMA, then remote-NUMA relative to the caller) so help starts
+//                       immediately.
+//   WakeSchedulerIdle : Like WakeIdle, but skips parked stealers whose host cooperator is actively
+//                       executing non-daemon CPU fibers (waking only unoccupied shards or shards
+//                       parked in WaitTiered / WaitAndPoll on IO waits), and yields immediately on
+//                       turn entry if a borrowed IO-wait shard's user fiber becomes runnable.
 //
 enum class AssistWake : uint8_t
 {
-    Opportunistic = 0,
-    WakeIdle      = 1,
+    Opportunistic     = 0,
+    WakeIdle          = 1,
+    WakeSchedulerIdle = 2,
 };
 
 // Reason recorded when a bounded Turn completes or requests early return via ShouldReturn().
@@ -150,6 +157,7 @@ struct alignas(64) AssistSlot
 
     std::atomic<uint8_t> m_state{kFree};
     AssistReturnReason   m_lastReturnReason{AssistReturnReason::None};
+    bool                 m_wakeSchedulerIdle{false};
     uint32_t             m_offers{0};
     uint32_t             m_withdrawals{0};
     uint32_t             m_turns{0};
@@ -202,7 +210,8 @@ class Turn
         unsigned shardIdx,
         uint64_t turnDeadlineTicks,
         uint64_t quantumDeadlineTicks,
-        bool hadYieldedPeersAtEntry) noexcept
+        bool hadYieldedPeersAtEntry,
+        bool allowEntryProgress = true) noexcept
     : m_group(group)
     , m_slotPtr(slotPtr)
     , m_hostCoop(hostCoop)
@@ -214,6 +223,7 @@ class Turn
     , m_slot(slotIdx)
     , m_shard(shardIdx)
     , m_hadYieldedPeersAtEntry(hadYieldedPeersAtEntry)
+    , m_allowEntryProgress(allowEntryProgress)
     {
     }
 
@@ -228,6 +238,7 @@ class Turn
     unsigned           m_shard;
     uint32_t           m_checks{0};
     bool               m_hadYieldedPeersAtEntry{false};
+    bool               m_allowEntryProgress{true};
     AssistReturnReason m_reason{AssistReturnReason::None};
 };
 
@@ -279,6 +290,12 @@ class AssistGroup
     unsigned SlotCount() const noexcept { return m_slotCount; }
     Participants EligibleParticipants() const noexcept { return m_eligible; }
     bool IsClosing() const noexcept { return m_closed.load(std::memory_order_acquire); }
+
+    // Update the eligible participant mask between rounds when no helper slots are currently
+    // offered or running. Returns false if the group is closed, unregistered, active/offered, or
+    // the new mask has no valid Grid shards.
+    //
+    bool UpdateParticipants(Participants eligible) noexcept;
 
     // True when `slot` is in Free state; acquire-ordered so any partials written by the slot's
     // prior turns are visible to the owner once this returns true.
@@ -359,17 +376,19 @@ class AssistGroup
                !m_closed.load(std::memory_order_relaxed);
     }
 
-    int ClaimOfferedSlot() noexcept;
+    int ClaimOfferedSlot(unsigned shard) noexcept;
 
     AssistReturnReason ExecuteClaimedSlot(
         unsigned slot,
         Context* stealerCtx,
         unsigned shard,
         uint64_t quantumDeadlineTicks,
-        bool* outRenewed) noexcept;
+        bool* outRenewed,
+        bool* outWakeSchedulerIdle = nullptr) noexcept;
 
     Grid&                 m_grid;
     Participants          m_eligible;
+    std::atomic<uint64_t> m_eligibleMask{0};
     AssistSlot*           m_slots{nullptr};
     unsigned              m_slotCount{0};
     AssistStep            m_step{nullptr};
@@ -407,8 +426,15 @@ inline bool Turn::ShouldReturn() noexcept
     uint32_t const checkIdx = m_checks++;
     if (m_hostCoop != nullptr)
     {
+        // On the owner context (slot 0), non-bubble offers, or unoccupied helper shards, allow at
+        // least one unit of progress before yielding to pre-existing yielded peers. On a
+        // WakeSchedulerIdle slot borrowing an IO-wait bubble shard (LiveUserContextsApprox() > 0),
+        // m_allowEntryProgress is false so we yield immediately even on checkIdx == 0 if that user
+        // fiber has already become runnable.
+        bool const skipEntryYieldedCheck =
+            m_hadYieldedPeersAtEntry && checkIdx == 0 && m_allowEntryProgress;
         if (m_hostCoop->HasImmediateIoOrSubmissionPressure() ||
-            ((!m_hadYieldedPeersAtEntry || checkIdx > 0) && m_hostCoop->HasRunnablePeers()))
+            (!skipEntryYieldedCheck && m_hostCoop->HasRunnableApplicationPeers()))
         {
             m_reason = AssistReturnReason::ServicePressure;
             return true;

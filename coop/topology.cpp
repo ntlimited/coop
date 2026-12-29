@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <map>
+#include <random>
 #include <string>
 
 #include "topology.h"
@@ -485,6 +486,38 @@ std::vector<int> CpuPlacementOrder(Topology const& topology, CpuPolicy policy)
     return order;
 }
 
+namespace
+{
+
+// COOP_CPU_START: the position in the placement cycle where automatic assignment begins.
+// Unset begins at the first position. Processes sharing a machine all begin there and
+// crowd that CPU, so "random" draws a position per process; a decimal number gives a
+// repeatable one, taken modulo the cycle length.
+//
+size_t PlacementStart(size_t cycleLength)
+{
+    char const* env = getenv("COOP_CPU_START");
+    if (!env) return 0;
+    if (strcmp(env, "random") == 0)
+    {
+        if (cycleLength == 0) return 0;
+        std::random_device rd;
+        return (static_cast<size_t>(rd()) << 32 ^ rd()) % cycleLength;
+    }
+    char* end = nullptr;
+    errno = 0;
+    unsigned long long value = *env >= '0' && *env <= '9' ? strtoull(env, &end, 10) : 0;
+    if (!end || *end || errno)
+    {
+        fprintf(stderr, "Invalid COOP_CPU_START '%s'; expected random or a non-negative "
+                        "decimal position\n", env);
+        abort();
+    }
+    return cycleLength == 0 ? 0 : static_cast<size_t>(value % cycleLength);
+}
+
+} // end anonymous namespace
+
 int NextRoundRobinCpu()
 {
     static auto const order = []()
@@ -505,9 +538,10 @@ int NextRoundRobinCpu()
         }
         return CpuPlacementOrder(GetTopology(), policy);
     }();
+    static size_t const start = PlacementStart(order.size());
     if (order.empty()) return -1;
     size_t idx = s_roundRobinCounter.fetch_add(1, std::memory_order_relaxed);
-    return order[idx % order.size()];
+    return order[(start + idx % order.size()) % order.size()];
 }
 
 int PinThread(int cpu_id)

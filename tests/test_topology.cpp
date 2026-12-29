@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cerrno>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <sched.h>
 #include <sys/wait.h>
@@ -752,11 +754,114 @@ TEST(TopologyTest, EnvPlacementPoliciesCycle)
         EXPECT_EQ(
             RunWithEnv("TopologySubTest.PlacementPolicyCycle", {{"COOP_TEST_POLICY_CYCLE", "1"},
                                                                 {"COOP_CPU_POLICY", policy},
+                                                                {"COOP_CPU_START", nullptr},
                                                                 {"COOP_NO_PIN", nullptr},
                                                                 {"COOP_CPUS", nullptr},
                                                                 {"COOP_NUMA_NODE", nullptr}}),
             0);
     }
+}
+
+// Processes sharing a machine would otherwise all begin at the first allowed CPU and
+// crowd it, so the start of the cycle is configurable while its order is not.
+//
+TEST(TopologySubTest, PlacementStart)
+{
+    char const* expected = getenv("COOP_TEST_EXPECTED_START");
+    if (!expected)
+        GTEST_SKIP();
+    auto order = coop::CpuPlacementOrder(coop::GetTopology(), EnvironmentPolicy());
+    ASSERT_FALSE(order.empty());
+    size_t start = strtoull(expected, nullptr, 10) % order.size();
+    for (size_t i = 0; i < order.size() * 2 + 1; ++i)
+        EXPECT_EQ(coop::NextRoundRobinCpu(), order[(start + i) % order.size()]);
+}
+
+TEST(TopologyTest, EnvCpuStartRotatesTheCycle)
+{
+    for (char const* policy : {"cpu-order", "cores-first", "siblings-first", "no-smt"})
+    {
+        for (char const* start : {"0", "1", "1000003"})
+        {
+            SCOPED_TRACE(std::string(policy) + "/COOP_CPU_START=" + start);
+            EXPECT_EQ(RunWithEnv("TopologySubTest.PlacementStart",
+                                 {{"COOP_TEST_EXPECTED_START", start},
+                                  {"COOP_CPU_START", start},
+                                  {"COOP_CPU_POLICY", policy},
+                                  {"COOP_CPUS", nullptr},
+                                  {"COOP_NUMA_NODE", nullptr}}),
+                      0);
+        }
+    }
+}
+
+// Exits with the cycle position this process started at, plus a marker that keeps it
+// apart from gtest's own exit codes. Positions past the exit code's range are folded.
+//
+constexpr int kStartExitBase = 100;
+constexpr size_t kStartExitRange = 100;
+
+TEST(TopologySubTest, RandomPlacementStart)
+{
+    if (!getenv("COOP_TEST_RANDOM_START"))
+        GTEST_SKIP();
+    auto order = coop::CpuPlacementOrder(coop::GetTopology(), EnvironmentPolicy());
+    ASSERT_FALSE(order.empty());
+    int first = coop::NextRoundRobinCpu();
+    size_t start = std::find(order.begin(), order.end(), first) - order.begin();
+    ASSERT_LT(start, order.size());
+    for (size_t i = 1; i < order.size() * 2 + 1; ++i)
+        ASSERT_EQ(coop::NextRoundRobinCpu(), order[(start + i) % order.size()]);
+    _exit(kStartExitBase + static_cast<int>(start % kStartExitRange));
+}
+
+TEST(TopologyTest, EnvCpuStartRandomDiffersAcrossProcesses)
+{
+    if (coop::CpuPlacementOrder(coop::GetTopology(), coop::CpuPolicy::CpuOrder).size() < 2)
+        GTEST_SKIP() << "requires two allowed CPUs";
+
+    // With two CPUs, 32 processes agree by chance once in 2^31 runs.
+    //
+    std::set<int> starts;
+    for (int i = 0; i < 32; ++i)
+    {
+        int code = RunWithEnv("TopologySubTest.RandomPlacementStart",
+                              {{"COOP_TEST_RANDOM_START", "1"},
+                               {"COOP_CPU_START", "random"},
+                               {"COOP_CPU_POLICY", nullptr},
+                               {"COOP_CPUS", nullptr},
+                               {"COOP_NUMA_NODE", nullptr}});
+        ASSERT_GE(code, kStartExitBase);
+        ASSERT_LT(code, kStartExitBase + static_cast<int>(kStartExitRange));
+        starts.insert(code);
+    }
+    EXPECT_GT(starts.size(), 1u);
+}
+
+TEST(TopologySubTest, InvalidPlacementStart)
+{
+    if (!getenv("COOP_CPU_START"))
+        GTEST_SKIP();
+    coop::NextRoundRobinCpu();
+}
+
+TEST(TopologyTest, InvalidCpuStartFailsLoudly)
+{
+    for (char const* start : {"", "typo", "-1", "+1", " 1", "3x", "99999999999999999999999"})
+    {
+        SCOPED_TRACE(start);
+        EXPECT_NE(RunWithEnv("TopologySubTest.InvalidPlacementStart",
+                             {{"COOP_CPU_START", start}, {"COOP_CPU_POLICY", nullptr}}),
+                  0);
+    }
+
+    // A typo is reported even when no CPU is selected and nothing would be pinned.
+    //
+    EXPECT_NE(RunWithEnv("TopologySubTest.InvalidPlacementStart",
+                         {{"COOP_CPU_START", "typo"},
+                          {"COOP_NUMA_NODE", "9999"},
+                          {"COOP_CPU_POLICY", nullptr}}),
+              0);
 }
 
 TEST(TopologySubTest, PinningPrecedence)
@@ -852,6 +957,7 @@ TEST(TopologyTest, EnvNoPinAndExplicitAffinityTakePrecedence)
                                   {"COOP_CPUS", automaticCpu.c_str()},
                                   {"COOP_NUMA_NODE", nullptr},
                                   {"COOP_CPU_POLICY", policy},
+                                  {"COOP_CPU_START", nullptr},
                                   {"COOP_NO_PIN", noPin}}),
                       0);
         }

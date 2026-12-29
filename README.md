@@ -324,6 +324,17 @@ not exist selects no CPUs. These environment rules do not relax strict sysfs
 validation. An empty allowed set after environment filtering prints a diagnostic
 and produces no automatic pinning; it never broadens the requested selection.
 
+Every process begins the cycle at its first position, so processes sharing a
+machine, such as tests run in parallel, all pin their first cooperator to the
+same CPU. `COOP_CPU_START` moves where the cycle begins without changing its
+order: `random` draws a position per process, and a non-negative decimal number
+picks a repeatable one, taken modulo the cycle length. Anything else, including an
+empty value, prints a diagnostic and aborts at the first automatic assignment. Under
+a cgroup cpuset or `COOP_CPUS`, the cycle and therefore the start cover only the
+allowed CPUs. A random start spreads processes but cannot see load: for work that
+shares a machine with unrelated processes, `COOP_NO_PIN=1` lets the kernel move
+threads to idle CPUs.
+
 Topology and placement configuration are sampled once at first use; set variables
 before starting cooperators. An unrecognized or empty `COOP_CPU_POLICY` prints a
 diagnostic and aborts at the first automatic assignment. Explicit

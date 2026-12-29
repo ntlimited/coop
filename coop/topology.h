@@ -52,7 +52,8 @@ bool ParseCpuList(char const* str, cpu_set_t& out);
 Topology DiscoverTopology(cpu_set_t const& available, char const* sysfsRoot);
 }
 
-// Returns the next CPU in the COOP_CPU_POLICY assignment cycle. Thread-safe.
+// Returns the next CPU in the COOP_CPU_POLICY assignment cycle, beginning at the position
+// COOP_CPU_START names (default the first; "random" differs per process). Thread-safe.
 // Environment and topology are sampled once, on first use.
 //
 int NextRoundRobinCpu();

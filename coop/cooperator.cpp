@@ -297,8 +297,7 @@ Cooperator::Cooperator(CooperatorConfiguration const& config)
     // Virtual time cannot use kernel timers; force the userspace queue and seed the clock
     // at a fixed non-zero base (a year of microseconds) so deadlines are plausible values.
     //
-    m_virtualTime = config.virtualTime;
-    if (m_virtualTime)
+    if (VirtualTime())
     {
         m_config.timerMode = TimerMode::UserspaceQueue;
         m_virtualNowUs = 1000000LL * 60 * 60 * 24 * 365;
@@ -1437,7 +1436,7 @@ void Cooperator::Launch()
                 // completions; advancing the clock never synthesizes an IO result. A requeued
                 // timer can therefore keep this mode from parking the thread.
                 //
-                if (m_virtualTime && !m_timers.Empty())
+                if (VirtualTime() && !m_timers.Empty())
                 {
                     int64_t nearest = m_timers.MinDeadlineUs();
                     if (nearest > m_virtualNowUs)
@@ -2231,7 +2230,7 @@ void Cooperator::ServiceExpiredTimers()
     // An obsolete timer can expire without releasing a sleeper (its original sleep was cancelled).
     // Restore the nearest-deadline invariant before any subsequent monitor or kernel wait.
     // Virtual time advances the queue directly and must never arm a real kernel timer.
-    if (!m_virtualTime)
+    if (!VirtualTime())
         ArmNearestTimer();
 }
 
@@ -2489,17 +2488,16 @@ void Cooperator::BoundarySafeKill(Context::Handle* handle, const bool crossed /*
     {
         assert(!crossed);
 
-        // Cross the thread boundary: submit work onto the cooperator and block until it
-        // completes. SubmitSync guarantees the kill logic runs before we return.
+        // Only shutdown provides a second path to wake a kill-aware waiter. A refused
+        // allocation or spawn on a live target would otherwise strand the waiter and its joiner.
         //
         if (!SubmitSync([handle, cause](Context* ctx)
         {
             ctx->GetCooperator()->BoundarySafeKill(handle, true /* crossed */, cause);
-        }))
+        }) && !IsShuttingDown())
         {
-            // Cooperator is shutting down; the kill will be handled by the shutdown sweep
-            //
-            return;
+            fputs("coop: Handle::Kill lost cross-thread kill: submission refused\n", stderr);
+            abort();
         }
         return;
     }

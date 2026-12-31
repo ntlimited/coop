@@ -21,6 +21,7 @@
 #include "detail/submission_entry.h"
 #include "launchable.h"
 #include "stack_pool.h"
+#include "storage_allocator.h"
 #include "perf/counters.h"
 #include "prng.h"
 #include "io/uring.h"
@@ -183,20 +184,28 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
         return Launch<T>(s_defaultConfiguration, h, std::forward<Args&&>(args)...);
     }
 
+    // The callable overloads of Cooperate, Submit and SubmitSync borrow an optional
+    // allocator for the queue node and its capture. Without one they use nothrow new.
+    // Storage refusal returns false before moving the callable. Capture construction
+    // can itself throw. Release runs on the target after child join, on the draining
+    // thread for queued refusal, or on the submitter if admission closes during enqueue.
+    // Target stacks use stackPool independently. Self-Cooperate needs no queue node.
+    //
     // Cooperate dispatches work from a cooperative context onto this (possibly different)
     // cooperator. If a CooperateHandle is provided, the handle's signal fires once the target
     // cooperator has attempted to spawn the work — check handle->m_spawnOk for success.
     // The handle does NOT signal work completion; that is the caller's responsibility.
     //
-    // Returns false immediately if the target is shutting down (handle is NOT signaled in
-    // this case). Returns true if the submission was enqueued (handle will be signaled).
+    // For remote calls false means admission failed and the handle is untouched.
+    // True means enqueued and the handle will be signaled, including on spawn failure.
     //
     // Must be called from a cooperative context (assert on thread_cooperator).
     // For external-thread dispatch, use Submit.
     //
     template<typename Fn>
     bool Cooperate(Fn&& fn, CooperateHandle* handle = nullptr,
-                   SpawnConfiguration const& config = s_defaultConfiguration);
+                   SpawnConfiguration const& config = s_defaultConfiguration,
+                   StorageAllocator const* storage = nullptr);
 
     // Caller-owned one-shot storage, queued from any thread. Wait or IsRetired joins
     // completion/cancellation. Refusal completes the slot; accepted work may finish before
@@ -204,18 +213,20 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     bool Cooperate(CooperateSubmission& submission);
 
     // Submit queues work from an external thread onto this cooperator. The cooperator wakes via
-    // eventfd and spawns a context to execute the lambda. Fire-and-forget — the lambda is
-    // heap-allocated and freed after execution. Returns false if the cooperator is shutting down.
+    // eventfd and spawns a context to execute the lambda. True means queued. A later
+    // refusal to spawn destroys the callable without invoking it.
     //
     template<typename Fn>
-    bool Submit(Fn&& fn, SpawnConfiguration const& config = s_defaultConfiguration);
+    bool Submit(Fn&& fn, SpawnConfiguration const& config = s_defaultConfiguration,
+                StorageAllocator const* storage = nullptr);
 
     // SubmitSync queues work and blocks the calling thread until the spawned context completes.
     // The caller's lambda lifetime is guaranteed (caller is blocked). Returns false if the
     // cooperator is shutting down before enqueue, or if queued work cannot be spawned and run.
     //
     template<typename Fn>
-    bool SubmitSync(Fn&& fn, SpawnConfiguration const& config = s_defaultConfiguration);
+    bool SubmitSync(Fn&& fn, SpawnConfiguration const& config = s_defaultConfiguration,
+                    StorageAllocator const* storage = nullptr);
 
     // Legacy Submit with pthread_create-style function pointer + void* arg. Wraps to the
     // template Submit internally.
@@ -463,13 +474,13 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     //
     int64_t NowUs() const
     {
-        return m_virtualTime ? m_virtualNowUs : time::MonotonicMicros();
+        return VirtualTime() ? m_virtualNowUs : time::MonotonicMicros();
     }
     int64_t NowUsCeil() const
     {
-        return m_virtualTime ? m_virtualNowUs : time::MonotonicMicrosCeil();
+        return VirtualTime() ? m_virtualNowUs : time::MonotonicMicrosCeil();
     }
-    bool VirtualTime() const { return m_virtualTime; }
+    bool VirtualTime() const { return m_config.virtualTime; }
     int64_t VirtualNowUs() const { return m_virtualNowUs; }
 
     // The cooperator's deterministic PRNG and the seed it was constructed with. In a simulation
@@ -758,7 +769,6 @@ struct Cooperator : EmbeddedListHookups<Cooperator, int, COOPERATOR_LIST_REGISTR
     int m_cpuId{-1};
     int m_numaNode{-1};
     CooperatorConfiguration m_config;
-    bool m_virtualTime{false};
     int64_t m_virtualNowUs{0};
 
     uint64_t m_seed{0};

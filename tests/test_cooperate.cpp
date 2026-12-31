@@ -1,9 +1,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <optional>
 #include <stdexcept>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <thread>
 #include <utility>
@@ -19,6 +21,7 @@
 #include "coop/http/transport.h"
 #include "coop/cooperate.h"
 #include "coop/cooperate_submission.h"
+#include "coop/coordinate_with.h"
 #include "test_helpers.h"
 #include "coop/context.h"
 #include "coop/context_var.h"
@@ -32,6 +35,8 @@ std::array<std::atomic<pid_t>, 8> allocationProbeThreads{};
 std::array<std::atomic<unsigned>, 8> allocationProbeCounts{};
 
 #if !COOP_HAVE_TSAN
+std::atomic<pid_t> refuseNothrowNew{0};
+
 __attribute__((no_sanitize("thread")))
 void RecordSubmissionAllocation()
 {
@@ -132,7 +137,12 @@ COOP_WRAP_NEW(_Znam)
 #define COOP_WRAP_NOTHROW_NEW(name) \
     extern "C" void* __real_##name(size_t, std::nothrow_t const&) noexcept; \
     extern "C" __attribute__((no_sanitize("thread"))) void* __wrap_##name(size_t size, std::nothrow_t const& tag) noexcept \
-    { RecordSubmissionAllocation(); return __real_##name(size, tag); }
+    { \
+        RecordSubmissionAllocation(); \
+        pid_t const tid = refuseNothrowNew.load(std::memory_order_relaxed); \
+        if (tid && tid == syscall(SYS_gettid)) return nullptr; \
+        return __real_##name(size, tag); \
+    }
 COOP_WRAP_NOTHROW_NEW(_ZnwmRKSt9nothrow_t)
 COOP_WRAP_NOTHROW_NEW(_ZnamRKSt9nothrow_t)
 #undef COOP_WRAP_NOTHROW_NEW
@@ -178,6 +188,10 @@ struct CooperateSubmissionTestAccess
     }
     static bool Waiting(CooperateSubmission& submission)
     { return submission.m_waiting.load(std::memory_order_acquire); }
+    static bool LatchReady(CooperateSubmission const& submission)
+    { return submission.m_done.IsReady(); }
+    static void FailNextStackAllocation(Cooperator& target)
+    { target.m_stackPool.FailNextAllocationForTesting(); }
     static void DrainRemaining(Cooperator& target) { target.DrainRemainingSubmissions(); }
     static bool HasSubmissions(Cooperator& target)
     { return target.HasSubmissions(std::memory_order_acquire); }
@@ -1501,4 +1515,369 @@ TEST(CooperateDeathTest, FinalDrainDestroysCallableBeforeLegacyCooperateReply)
         CheckFinalDrainReply(true);
         _exit(::testing::Test::HasFailure() ? 1 : 0);
     }, testing::ExitedWithCode(0), "");
+}
+
+namespace
+{
+// A one-entry pool. The producer keeps the owner alive past the target's last release.
+// Recording the request also checks the alignment of the complete type-erased node.
+//
+struct SubmissionPool
+{
+    alignas(256) unsigned char slot[1024];
+    size_t bytes = 0;
+    size_t alignment = 0;
+    pid_t producer = 0;
+    pid_t consumer = 0;
+    bool refuse = false;
+    bool matched = true;
+    unsigned requests = 0;
+    unsigned returns = 0;
+
+    coop::StorageAllocator allocator{
+        this,
+        [](void* state, size_t bytes, size_t alignment) noexcept -> void*
+        {
+            auto& pool = *static_cast<SubmissionPool*>(state);
+            ++pool.requests;
+            if (pool.refuse || bytes > sizeof(pool.slot) || alignment > alignof(SubmissionPool))
+                return nullptr;
+            pool.producer = syscall(SYS_gettid);
+            pool.bytes = bytes;
+            pool.alignment = alignment;
+            return pool.slot;
+        },
+        [](void* state, void* ptr, size_t bytes, size_t alignment) noexcept
+        {
+            auto& pool = *static_cast<SubmissionPool*>(state);
+            pool.consumer = syscall(SYS_gettid);
+            pool.matched &= ptr == pool.slot && bytes == pool.bytes && alignment == pool.alignment;
+            ++pool.returns;
+        }};
+};
+
+struct alignas(256) AlignedBody
+{
+    unsigned* runs;
+    void operator()(coop::Context*) { ++*runs; }
+};
+} // namespace
+
+TEST(CooperateTest, AllocatorBackedCallsAvoidHeapOnBothThreads)
+{
+    SubmissionPool async, sync, withHandle, withoutHandle;
+    unsigned runs = 0;
+    unsigned externalAllocs, ownerAllocs = 0, callerAllocs = 0;
+    coop::Cooperator target;
+    {
+        coop::Thread thread(&target);
+        // Prime the target stack cache before measuring the complete enqueue-to-reply path.
+        EXPECT_TRUE(target.SubmitSync([](coop::Context*) { test::BeginThreadAllocationProbe(1); }));
+        auto const& config = coop::s_defaultConfiguration;
+        bool queued, completed;
+        {
+            SubmissionAllocationProbe probe(0);
+            queued = target.Submit(AlignedBody{&runs}, config, &async.allocator);
+            completed = target.SubmitSync(AlignedBody{&runs}, config, &sync.allocator);
+            externalAllocs = probe.Count();
+        }
+        EXPECT_TRUE(queued);
+        EXPECT_TRUE(completed);
+        EXPECT_EQ(sync.returns, 1u);
+        test::RunInCooperator([&](coop::Context* ctx)
+        {
+            coop::CooperateHandle handle(ctx);
+            SubmissionAllocationProbe probe(0);
+            bool const sent = target.Cooperate(AlignedBody{&runs}, nullptr, config,
+                                               &withoutHandle.allocator);
+            bool const spawned = target.Cooperate(AlignedBody{&runs}, &handle, config,
+                                                  &withHandle.allocator) && handle.Wait(ctx);
+            callerAllocs = probe.Count();
+            EXPECT_TRUE(sent);
+            EXPECT_TRUE(spawned);
+        });
+        EXPECT_TRUE(target.SubmitSync([&](coop::Context*)
+        {
+            ownerAllocs = test::EndThreadAllocationProbe(1);
+        }));
+        target.Shutdown();
+    }
+    EXPECT_EQ(externalAllocs, 0u);
+    EXPECT_EQ(ownerAllocs, 0u);
+    EXPECT_EQ(callerAllocs, 0u);
+    EXPECT_EQ(runs, 4u);
+    for (auto* pool : {&async, &sync, &withHandle, &withoutHandle})
+    {
+        EXPECT_EQ(pool->requests, 1u);
+        EXPECT_EQ(pool->returns, 1u);
+        EXPECT_EQ(pool->alignment, alignof(AlignedBody));
+        EXPECT_EQ(pool->bytes, sizeof(coop::TypedSubmission<AlignedBody>));
+        EXPECT_TRUE(pool->matched);
+        EXPECT_NE(pool->producer, pool->consumer);
+    }
+}
+
+namespace
+{
+// Spawn enters the independent child immediately. By the synchronous reply the child
+// is parked in a kill-aware wait and the external caller can safely use its handle.
+//
+void KillBlockedChild(bool refuseStack)
+{
+    coop::Context::Handle handle;
+    coop::Cooperator target;
+    coop::Thread thread(&target);
+    if (!target.SubmitSync([&](coop::Context*)
+    {
+        auto config = coop::s_defaultConfiguration;
+        config.detached = true;
+        if (!target.Spawn(config, [](coop::Context* child)
+        {
+            coop::Coordinator held;
+            held.TryAcquire(child);
+            coop::CoordinateWithKill(child, &held);
+        }, &handle))
+            std::_Exit(1);
+        if (refuseStack)
+            coop::CooperateSubmissionTestAccess::FailNextStackAllocation(target);
+    }))
+        std::_Exit(1);
+
+#if !COOP_HAVE_TSAN
+    if (!refuseStack)
+        refuseNothrowNew.store(syscall(SYS_gettid));
+#endif
+    handle.Kill();
+    std::_Exit(0);
+}
+} // namespace
+
+TEST(CooperateDeathTest, ExternalKillRefusedStack)
+{
+    EXPECT_EXIT(KillBlockedChild(true), testing::KilledBySignal(SIGABRT),
+                "Handle::Kill lost cross-thread kill");
+}
+
+#if !COOP_HAVE_TSAN
+TEST(CooperateDeathTest, ExternalKillRefusedNode)
+{
+    EXPECT_EXIT(KillBlockedChild(false), testing::KilledBySignal(SIGABRT),
+                "Handle::Kill lost cross-thread kill");
+}
+
+TEST(CooperateTest, DefaultNodeAllocationFailureReturnsFalse)
+{
+    coop::Cooperator target;
+    coop::Thread thread(&target);
+    auto body = [](coop::Context*) { FAIL(); };
+    refuseNothrowNew.store(syscall(SYS_gettid));
+    bool const queued = target.Submit(body);
+    bool const ran = target.SubmitSync(body);
+    refuseNothrowNew.store(0);
+    target.Shutdown();
+    EXPECT_FALSE(queued);
+    EXPECT_FALSE(ran);
+}
+#endif
+
+TEST(CooperateTest, AllocatorRefusalDoesNotPublishOrMoveCapture)
+{
+    coop::Cooperator target;
+    coop::Thread thread(&target);
+    SubmissionPool pool;
+    pool.refuse = true;
+    struct Body
+    {
+        std::unique_ptr<int> hold = std::make_unique<int>(5);
+        void operator()(coop::Context*) { FAIL(); }
+    } body;
+    auto const& config = coop::s_defaultConfiguration;
+    EXPECT_FALSE(target.Submit(std::move(body), config, &pool.allocator));
+    EXPECT_FALSE(target.SubmitSync(std::move(body), config, &pool.allocator));
+    test::RunInCooperator([&](coop::Context* ctx)
+    {
+        coop::CooperateHandle handle(ctx);
+        EXPECT_FALSE(target.Cooperate(std::move(body), &handle, config, &pool.allocator));
+        EXPECT_FALSE(handle.m_completion.IsReady());
+    });
+    target.Shutdown();
+    EXPECT_NE(body.hold, nullptr);
+    EXPECT_EQ(pool.requests, 3u);
+    EXPECT_EQ(pool.returns, 0u);
+}
+
+TEST(CooperateTest, AdmissionClosedAfterAllocationReturnsStorageToProducer)
+{
+    SubmissionPool pool;
+    coop::Cooperator target;
+    struct CloseOnMove
+    {
+        coop::Cooperator& target;
+        explicit CloseOnMove(coop::Cooperator& co) : target(co) {}
+        CloseOnMove(CloseOnMove&& other) : target(other.target) { target.Shutdown(); }
+        void operator()(coop::Context*) { FAIL(); }
+    };
+    EXPECT_FALSE(target.Submit(CloseOnMove(target), coop::s_defaultConfiguration, &pool.allocator));
+    EXPECT_EQ(pool.requests, 1u);
+    EXPECT_EQ(pool.returns, 1u);
+    EXPECT_TRUE(pool.matched);
+    EXPECT_EQ(pool.consumer, pool.producer);
+}
+
+TEST(CooperateTest, AllocatorReturnsStorageOnCaptureExceptionAndShutdown)
+{
+    SubmissionPool pool;
+    struct ThrowOnMove
+    {
+        ThrowOnMove() = default;
+        ThrowOnMove(ThrowOnMove&&) { throw 1; }
+        void operator()(coop::Context*) { FAIL(); }
+    };
+    unsigned runs = 0;
+    {
+        coop::Cooperator target;
+        auto const& config = coop::s_defaultConfiguration;
+        EXPECT_THROW(target.Submit(ThrowOnMove{}, config, &pool.allocator), int);
+        EXPECT_EQ(pool.returns, 1u);
+        EXPECT_TRUE(target.Submit(AlignedBody{&runs}, config, &pool.allocator));
+        target.Shutdown();
+    }
+    EXPECT_EQ(runs, 0u);
+    EXPECT_TRUE(pool.matched);
+    EXPECT_EQ(pool.requests, 2u);
+    EXPECT_EQ(pool.returns, 2u);
+}
+
+namespace
+{
+using Slot = coop::CooperateSubmission;
+
+struct RecycledWork
+{
+    std::optional<Slot> slot;
+    std::binary_semaphore returned{0};
+    unsigned bodies = 0;
+    unsigned completions = 0;
+    unsigned retirements = 0;
+    bool ordered = true;
+    Slot::Status result = Slot::Status::Idle;
+
+    Slot& Prepare()
+    {
+        return slot.emplace([](coop::Context*, void* state)
+        {
+            ++static_cast<RecycledWork*>(state)->bodies;
+        }, this, [](void* state, Slot::Status status)
+        {
+            auto& work = *static_cast<RecycledWork*>(state);
+            work.ordered &= !coop::CooperateSubmissionTestAccess::LatchReady(*work.slot);
+            work.result = status;
+            ++work.completions;
+        });
+    }
+
+    static void Retire(void* state, Slot::Status status) noexcept
+    {
+        auto& work = *static_cast<RecycledWork*>(state);
+        work.ordered &= coop::CooperateSubmissionTestAccess::LatchReady(*work.slot) &&
+                        work.result == status && work.completions == work.retirements + 1;
+        work.slot.reset();
+        ++work.retirements;
+        work.returned.release();
+    }
+};
+} // namespace
+
+#ifndef NDEBUG
+TEST(CooperateDeathTest, DetachedSlotRequiresExclusiveTransfer)
+{
+    Slot slot([](coop::Context*, void*) {}, nullptr);
+    coop::Cooperator target;
+    auto retire = [](void*, Slot::Status) noexcept {};
+    ASSERT_TRUE(slot.SubmitDetached(target, retire));
+    EXPECT_DEATH(slot.SubmitDetached(target, retire), "cannot resubmit a detached slot");
+    EXPECT_DEATH(slot.Cancel(), "cannot cancel a detached slot");
+    EXPECT_DEATH(slot.IsRetired(), "cannot poll a detached slot");
+}
+#endif
+
+TEST(CooperateTest, DetachedRetirementRecyclesImmediatelyWithoutHeap)
+{
+    RecycledWork work;
+    coop::Cooperator target;
+    constexpr unsigned rounds = 256;
+    unsigned ownerAllocs = 0;
+    {
+        coop::Thread thread(&target);
+        EXPECT_TRUE(target.SubmitSync([](coop::Context*) { test::BeginThreadAllocationProbe(1); }));
+        unsigned submitAllocs;
+        {
+            SubmissionAllocationProbe probe(0);
+            for (unsigned i = 0; i < rounds; ++i)
+            {
+                EXPECT_TRUE(work.Prepare().SubmitDetached(target, RecycledWork::Retire));
+                work.returned.acquire();
+            }
+            submitAllocs = probe.Count();
+        }
+        EXPECT_TRUE(target.SubmitSync([&](coop::Context*)
+        {
+            ownerAllocs = test::EndThreadAllocationProbe(1);
+        }));
+        target.Shutdown();
+        EXPECT_EQ(submitAllocs, 0u);
+    }
+    EXPECT_EQ(ownerAllocs, 0u);
+    EXPECT_TRUE(work.ordered);
+    EXPECT_EQ(work.result, Slot::Status::Completed);
+    EXPECT_EQ(work.bodies, rounds);
+    EXPECT_EQ(work.retirements, rounds);
+}
+
+TEST(CooperateTest, DetachedRetirementCanDeleteContainingRecord)
+{
+    // ASan can catch any further slot or state access, including on the submitter.
+    struct Record
+    {
+        std::atomic<unsigned>* retired;
+        Slot slot{[](coop::Context*, void*) {}, this};
+
+        static void Retire(void* state, Slot::Status) noexcept
+        {
+            auto* record = static_cast<Record*>(state);
+            ++*record->retired;
+            delete record;
+        }
+    };
+    std::atomic<unsigned> retired{0};
+    {
+        coop::Cooperator target;
+        {
+            coop::Thread thread(&target);
+            for (int i = 0; i < 256; ++i)
+                EXPECT_TRUE((new Record{&retired})->slot.SubmitDetached(target, Record::Retire));
+            target.Shutdown();
+        }
+        EXPECT_FALSE((new Record{&retired})->slot.SubmitDetached(target, Record::Retire));
+    }
+    EXPECT_EQ(retired.load(), 257u);
+}
+
+TEST(CooperateTest, DetachedRetirementOnQueuedAndImmediateRefusal)
+{
+    RecycledWork queued, refused;
+    {
+        coop::Cooperator target;
+        EXPECT_TRUE(queued.Prepare().SubmitDetached(target, RecycledWork::Retire));
+        target.Shutdown();
+        EXPECT_FALSE(refused.Prepare().SubmitDetached(target, RecycledWork::Retire));
+        EXPECT_EQ(refused.retirements, 1u);
+    }
+    for (auto* work : {&queued, &refused})
+    {
+        EXPECT_TRUE(work->ordered);
+        EXPECT_EQ(work->result, Slot::Status::Refused);
+        EXPECT_EQ(work->bodies, 0u);
+        EXPECT_EQ(work->retirements, 1u);
+    }
 }

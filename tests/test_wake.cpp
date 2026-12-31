@@ -1649,7 +1649,7 @@ TEST(LockFreeSubmissionTest, MultiProducerMixedSubmissionsAndDispatchRaceShutdow
             config.wakeSemiColdUs = 0;
 
             coop::Cooperator co(config);
-            coop::Thread thread(&co);
+            std::thread owner([&] { co.Launch(); });
 
             std::atomic<int> acceptedNotes{0};
             std::atomic<int> invokedNotes{0};
@@ -1742,6 +1742,11 @@ TEST(LockFreeSubmissionTest, MultiProducerMixedSubmissionsAndDispatchRaceShutdow
             EXPECT_FALSE(co.Submit([](coop::Context*) {}));
             EXPECT_FALSE(co.SubmitSync([](coop::Context*) {}));
             EXPECT_FALSE(coop::Dispatch(&co, []() noexcept {}));
+
+            // A producer can exit with an accepted notification still in the queue.
+            // Join the owner's final drain before reading or destroying the counters.
+            //
+            owner.join();
             EXPECT_EQ(invokedNotes.load(std::memory_order_relaxed),
                       acceptedNotes.load(std::memory_order_relaxed));
         }

@@ -12,15 +12,16 @@ struct Cooperator;
 struct Context;
 
 // Caller-owned, one-shot cross-cooperator work and completion storage. Construct before
-// publication and retain the slot and borrowed state through Wait or IsRetired. Keep the
-// target alive through completion; destroying an unlaunched target retires its queued submissions.
+// publication and retain the slot and borrowed state through Wait or IsRetired, or transfer
+// exclusive ownership to the retirement callback with SubmitDetached. Keep the target alive
+// through both submission return and retirement. Destroying an unlaunched target retires its queue.
 // An accepted submission may finish before Cooperate returns. Wait joins the body, every
 // attached child subtree, context-variable/callable teardown, context retirement, the
 // completion callback and any queued cancellation notification.
 // Returning from the body cancels remaining attached children, as ordinary context exit does.
-// Detached work must not borrow this storage. Retire any concurrent API calls before
-// destroying the slot. With no active Wait, any thread may free the slot and borrowed state
-// after IsRetired returns true. With a waiter, join that API call before freeing its storage.
+// Detached child contexts must not borrow this storage. For ordinary Cooperate, any
+// thread can free the slot and borrowed state after IsRetired returns true and all
+// concurrent API calls (including Wait) have returned.
 // Destruction before retirement terminates the process, including in release builds.
 // No library allocation occurs on submission, cancellation or completion; spawning the target
 // context retains ordinary stack allocation.
@@ -54,9 +55,20 @@ public:
     CooperateSubmission(CooperateSubmission const&) = delete;
     CooperateSubmission& operator=(CooperateSubmission const&) = delete;
 
-    // May run on any thread while target storage remains alive. Cancellation before the
-    // target claims Running prevents body invocation; cancellation after that claim requests
-    // its context's kill, including during context-variable and child cleanup.
+    // Exclude other users before transferring an Idle slot exclusively to retire.
+    // Only retire may reclaim it, even on immediate admission refusal.
+    // Like Cooperate, true means queued. The ordinary completion runs first. Then retire
+    // receives the same state and status after the last slot access and may destroy or
+    // reconstruct the slot immediately, possibly before SubmitDetached returns. It must
+    // neither block nor yield. The submitter must not access the transferred slot again
+    // (including Wait, Cancel or polling). Submitting a non-Idle slot is a programming error.
+    //
+    using Retirement = void (*)(void*, Status) noexcept;
+    bool SubmitDetached(Cooperator& target, Retirement retire);
+
+    // For ordinary Cooperate, may run on any thread while target storage remains alive.
+    // Cancellation before the target claims Running prevents body invocation. After that
+    // claim it requests a kill, including during context-variable and child cleanup.
     // Cancel alone does not retire storage. Repeated cancellation is harmless.
     //
     void Cancel();
@@ -72,7 +84,7 @@ public:
     // Observation only: a terminal status does not replace the retirement boundary.
     Status GetStatus() const { return m_status.load(std::memory_order_acquire); }
 
-    // Thread-safe, nonblocking retirement boundary, including the callback and queued
+    // For ordinary Cooperate, nonblocking retirement boundary including completion and queued
     // cancellation notifications. False while a cooperative Wait is active. The caller
     // must prevent new API calls and join existing calls before freeing slot/state storage.
     // An Idle slot is already safe to destroy; this probe returns true for it as well.
@@ -87,20 +99,23 @@ private:
         explicit Cancellation(CooperateSubmission*);
     };
 
+    bool Submit(Cooperator& target, Retirement retire);
     void Run(Context*);
     void Retired();
     void Finish(Status);
     void Release();
     void DeliverCancellation();
+    bool RetirementComplete() const;
 
     Body m_body;
     void* m_state;
     Completion m_onComplete;
-    std::atomic<Status> m_status{Status::Idle};
-    std::atomic<bool> m_waiting{false};
+    Retirement m_onRetire{nullptr};
     std::mutex m_lock;
     Cooperator* m_target{nullptr};
     Context* m_runningContext{nullptr};
+    std::atomic<Status> m_status{Status::Idle};
+    std::atomic<bool> m_waiting{false};
     bool m_cancelled{false};
     bool m_cancelQueued{false};
     unsigned m_borrowers{1};

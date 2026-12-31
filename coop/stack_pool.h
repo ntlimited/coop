@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "detail/asan_fiber.h"
+#include "storage_allocator.h"
 
 namespace coop
 {
@@ -58,6 +59,13 @@ struct StackPoolConfiguration
     // 2 MiB THP first-touch page-zeroing latency; enable for long-lived server cooperators.
     //
     bool useHugepageSlabs = false;
+
+    // Optional owner for all out-of-line storage, including retention rings, slab
+    // descriptors and stack backing. Must outlive the pool. Slabs request 2 MiB size
+    // and alignment (the owner controls hugepage policy). Guarded blocks must support
+    // mprotect on their outer pages. No system allocator fallback on refusal.
+    //
+    StorageAllocator const* storage = nullptr;
 };
 
 // A size-class allocator for context stack segments, owned by Cooperator (single-threaded, no
@@ -251,12 +259,13 @@ struct StackPool
     uint32_t ComputeBucketCap(int index) const;
 
     bool EnsureSlabSlot();
-    static uint8_t* MapHugeSlab();
+    uint8_t* MapHugeSlab();
+    void FreeSlab(void* base);
     void* AllocateFromSlab(int bucketIdx, size_t stackSize);
     bool FreeToSlab(void* ptr, int bucketIdx);
 
-    static void* AllocateGuarded(size_t stackSize);
-    static void FreeGuarded(void* ptr, size_t stackSize);
+    void* AllocateGuarded(size_t stackSize);
+    void FreeGuarded(void* ptr, size_t stackSize);
 
     void* RawAllocate(int bucketIdx, size_t stackSize);
     void RawFree(void* ptr, int bucketIdx, size_t stackSize);

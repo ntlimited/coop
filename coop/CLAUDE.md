@@ -40,6 +40,13 @@ falls back to `RawAllocate` (guard-page `mmap`, 2 MiB hugepage slab sub-allocati
 appends `ptr` to the ring without dereferencing or unpoisoning it, evicting the oldest entry at
 the ring head via `RawFree` when the bucket is at capacity.
 
+A non-null `stackPool.storage` supplies stack blocks, aligned slabs, descriptor tables and
+expanded rings for the pool lifetime. Cached hits never call the allocator. Ring allocation
+failure retains the inline capacity. Refused stack or slab growth fails the spawn without
+a heap retry. Guarded blocks include both guard pages and require page-aligned storage
+that supports `mprotect`. The pool restores write access before returning them. The owner
+chooses hugepage policy for 2 MiB slabs.
+
 Stack sizes in `SpawnConfiguration` are transparently rounded up, so contexts may get slightly
 more stack than requested (strictly better).
 
@@ -254,7 +261,7 @@ already unwound; callers must still join children before destroying any state th
 User destructors, kill hooks and completion callbacks must not throw.
 
 Caller-owned submissions freeze `Status::Failed` when their body throws and join attached children
-before publishing retirement. Legacy heap submissions cancel and join attached children on either
+before publishing retirement. Typed submissions cancel and join attached children on either
 exit path before destroying their callable; `SubmitSync` publishes false on failure after that
 destruction. Asynchronous and legacy Cooperate admission results retain their existing meaning and
 do not become body-success results.
@@ -295,8 +302,9 @@ absolute addresses for each allocated type. ContextVar rejects alignment above 1
 CooperatorVar rejects alignment above its 64-byte inline-storage contract at compile time.
 Detached continuations with extended alignment use matching aligned new/delete outside the
 size-only pool; ordinary continuations keep their existing pool and reuse path. Frame-hosted
-continuation result storage uses `alignas(Stored)`. Ordinary typed new (including submitted work
-and ergs) obtains extended alignment from the C++ allocator automatically.
+continuation result storage uses `alignas(Stored)`. Default typed new obtains extended alignment
+from the C++ allocator automatically.
+Custom submission storage receives the complete node size and alignment.
 
 Submission-drainer stack allocation failure closes admission before entering the
 scheduler. Queued work is rejected through the ordinary final-drain completion

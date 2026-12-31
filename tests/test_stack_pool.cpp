@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <unistd.h>
 #include <vector>
@@ -534,4 +535,138 @@ TEST(StackPoolArenaTest, MicroConfigurationSpawnsAndPools4KiBMicrostacks)
     });
     EXPECT_TRUE(ok);
     cooperator.Shutdown();
+}
+
+namespace
+{
+// Record every outstanding block so growth, eviction and destruction must agree
+// on the owner, byte count and alignment. Only one thread accesses this at a time.
+//
+struct StackStorage
+{
+    struct Block
+    {
+        void* ptr;
+        size_t size;
+        size_t alignment;
+    };
+    Block blocks[64]{};
+    unsigned live = 0;
+    unsigned refusals = 0;
+    bool refuse = false;
+
+    coop::StorageAllocator allocator{
+        this,
+        [](void* state, size_t size, size_t alignment) noexcept -> void*
+        {
+            auto& owner = *static_cast<StackStorage*>(state);
+            if (owner.refuse)
+            {
+                ++owner.refusals;
+                return nullptr;
+            }
+            void* ptr = nullptr;
+            if (owner.live == 64 || posix_memalign(&ptr, alignment, size))
+                return nullptr;
+            owner.blocks[owner.live++] = {ptr, size, alignment};
+            return ptr;
+        },
+        [](void* state, void* ptr, size_t size, size_t alignment) noexcept
+        {
+            auto& owner = *static_cast<StackStorage*>(state);
+            for (unsigned i = 0; i < owner.live; ++i)
+            {
+                if (owner.blocks[i].ptr != ptr) continue;
+                EXPECT_EQ(size, owner.blocks[i].size);
+                EXPECT_EQ(alignment, owner.blocks[i].alignment);
+                // Guarded allocations must be writable again at both ends.
+                static_cast<volatile char*>(ptr)[0] = 0;
+                static_cast<volatile char*>(ptr)[size - 1] = 0;
+                owner.blocks[i] = owner.blocks[--owner.live];
+                std::free(ptr);
+                return;
+            }
+            ADD_FAILURE() << "unowned stack pool block";
+        }};
+};
+} // namespace
+
+TEST(StackPoolArenaTest, StorageOwnerCoversSlabGrowthRingsAndSpill)
+{
+    StackStorage owner;
+    {
+        coop::StackPool pool({.guardPages = false, .retentionShift = 2,
+                              .useHugepageSlabs = true, .storage = &owner.allocator});
+        unsigned const rings = owner.live;
+        ASSERT_GT(rings, 0u);
+        constexpr size_t size = coop::StackPool::MAX_SLAB_STACK_SIZE;
+        constexpr size_t perSlab = coop::StackPool::SLAB_SIZE / (size + sizeof(coop::Context));
+        void* stacks[129];
+        ASSERT_EQ(pool.GetBucketCap(size), 64u);
+        for (size_t i = 0; i < 129; ++i)
+        {
+            if (i == 8 * perSlab || i == 16 * perSlab)
+            {
+                // Refuse descriptor growth. No spill, no loss of the prior table.
+                owner.refuse = true;
+                unsigned allocations;
+                void* ptr;
+                {
+                    test::ScopedAllocationProbe probe(0);
+                    ptr = pool.Allocate(size);
+                    allocations = probe.Count();
+                }
+                EXPECT_EQ(ptr, nullptr);
+                EXPECT_EQ(allocations, 0u);
+                EXPECT_EQ(pool.GetStats().liveSlabSegments, i);
+                owner.refuse = false;
+            }
+            stacks[i] = pool.Allocate(size);
+            ASSERT_NE(stacks[i], nullptr);
+            EXPECT_EQ(pool.IsSlabBacked(stacks[i]), i < 128);
+        }
+        EXPECT_EQ(owner.refusals, 2u);
+        EXPECT_EQ(owner.live, rings + pool.GetStats().activeSlabs + 2); // table and spill
+        for (auto* ptr : stacks)
+            pool.Free(ptr, size);
+        pool.Drain();
+        EXPECT_EQ(owner.live, rings + 1); // retained table
+    }
+    EXPECT_EQ(owner.live, 0u);
+}
+
+TEST(StackPoolArenaTest, StorageOwnerCoversGuardedAndUnpooledBlocks)
+{
+    StackStorage owner;
+    coop::StackPool pool({.guardPages = false, .guardPageMinStackSize = 65536,
+                          .storage = &owner.allocator});
+    for (size_t size : {16384u, 65536u, 2097152u})
+    {
+        auto* ptr = pool.Allocate(size);
+        ASSERT_NE(ptr, nullptr);
+        EXPECT_EQ(owner.live, 1u);
+        pool.Free(ptr, size);
+        pool.Drain();
+        EXPECT_EQ(owner.live, 0u);
+    }
+}
+
+TEST(StackPoolArenaTest, StorageRefusalReachesSynchronousCaller)
+{
+    StackStorage owner;
+    {
+        auto config = coop::s_defaultCooperatorConfiguration;
+        config.stackPool.guardPages = false;
+        config.stackPool.storage = &owner.allocator;
+        coop::Cooperator target(config);
+        coop::Thread thread(&target);
+        EXPECT_TRUE(target.SubmitSync([&](coop::Context*) { owner.refuse = true; }));
+        auto large = coop::s_defaultConfiguration;
+        large.stackSize = 2 * coop::StackPool::MAX_POOLED_STACK;
+        EXPECT_FALSE(target.SubmitSync([](coop::Context*) { FAIL(); }, large));
+        EXPECT_TRUE(target.SubmitSync([](coop::Context*) {})); // cached stack
+        target.Shutdown();
+    }
+    EXPECT_EQ(owner.refusals, 1u);
+    EXPECT_EQ(owner.live, 0u);
 }

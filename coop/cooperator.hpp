@@ -272,17 +272,24 @@ LaunchResult<T> Cooperator::Launch(SpawnConfiguration const& config, Context::Ha
     return { *live ? launchable : nullptr, true };
 }
 
-// Type-erased submission entry that owns a lambda of type Fn. Allocated on the heap by Submit,
-// freed after the cooperator spawns and executes the contained lambda.
+// A queued callable owns its captures through the child join or final refusal.
+// Keep the owner pointer before the capture so it can use alignment padding.
+// Default submissions pay for neither that pointer nor a branch at destruction.
 //
-template<typename Fn>
+template<typename Fn, bool Custom = false>
 struct TypedSubmission : Cooperator::SubmissionEntry
 {
+    struct Heap {};
+    [[no_unique_address]] std::conditional_t<Custom, StorageAllocator const*, Heap> m_owner;
     Fn m_fn;
 
-    explicit TypedSubmission(Fn&& fn, SpawnConfiguration const& config)
-    : m_fn(std::move(fn))
+    template<typename F>
+    TypedSubmission(F&& fn, SpawnConfiguration const& config,
+                    StorageAllocator const* owner = nullptr)
+    : m_fn(std::forward<F>(fn))
     {
+        if constexpr (Custom)
+            m_owner = owner;
         m_config = config;
         m_invoke = [](SubmissionEntry* self, Context* ctx)
         {
@@ -290,14 +297,49 @@ struct TypedSubmission : Cooperator::SubmissionEntry
         };
         m_destroy = [](SubmissionEntry* self)
         {
-            delete static_cast<TypedSubmission*>(self);
+            auto* node = static_cast<TypedSubmission*>(self);
+            if constexpr (Custom)
+            {
+                auto* storage = node->m_owner;
+                node->~TypedSubmission();
+                storage->Deallocate(node, sizeof(TypedSubmission), alignof(TypedSubmission));
+            }
+            else
+                delete node;
         };
     }
 };
 
+namespace detail
+{
+template<typename Fn>
+SubmissionEntry* MakeSubmission(Fn&& fn, SpawnConfiguration const& config,
+                                StorageAllocator const* storage)
+{
+    using Body = std::decay_t<Fn>;
+    if (!storage)
+        return new (std::nothrow) TypedSubmission<Body>(std::forward<Fn>(fn), config);
+
+    using Entry = TypedSubmission<Body, true>;
+    void* ptr = storage->Allocate(sizeof(Entry), alignof(Entry));
+    if (!ptr)
+        return nullptr;
+    try
+    {
+        return ::new (ptr) Entry(std::forward<Fn>(fn), config, storage);
+    }
+    catch (...)
+    {
+        storage->Deallocate(ptr, sizeof(Entry), alignof(Entry));
+        throw;
+    }
+}
+} // namespace detail
+
 template<typename Fn>
 bool Cooperator::Cooperate(Fn&& fn, CooperateHandle* handle,
-                           SpawnConfiguration const& config)
+                           SpawnConfiguration const& config,
+                           StorageAllocator const* storage)
 {
     assert(thread_cooperator
            && "Cooperate is for cross-cooperator dispatch; use Submit from external threads");
@@ -319,8 +361,7 @@ bool Cooperator::Cooperate(Fn&& fn, CooperateHandle* handle,
     if (m_shutdown.load(std::memory_order_relaxed))
         return false;
 
-    using DecayFn = std::decay_t<Fn>;
-    auto* entry = new (std::nothrow) TypedSubmission<DecayFn>(std::forward<Fn>(fn), config);
+    auto* entry = detail::MakeSubmission(std::forward<Fn>(fn), config, storage);
     if (!entry)
     {
         return false;
@@ -344,15 +385,17 @@ bool Cooperator::Cooperate(Fn&& fn, CooperateHandle* handle,
 }
 
 template<typename Fn>
-bool Cooperator::Submit(Fn&& fn, SpawnConfiguration const& config)
+bool Cooperator::Submit(Fn&& fn, SpawnConfiguration const& config,
+                         StorageAllocator const* storage)
 {
     if (m_shutdown.load(std::memory_order_relaxed))
     {
         return false;
     }
 
-    using DecayFn = std::decay_t<Fn>;
-    auto* entry = new TypedSubmission<DecayFn>(std::forward<Fn>(fn), config);
+    auto* entry = detail::MakeSubmission(std::forward<Fn>(fn), config, storage);
+    if (!entry)
+        return false;
     if (!PushSubmission(entry))
     {
         entry->m_destroy(entry);
@@ -362,7 +405,8 @@ bool Cooperator::Submit(Fn&& fn, SpawnConfiguration const& config)
 }
 
 template<typename Fn>
-bool Cooperator::SubmitSync(Fn&& fn, SpawnConfiguration const& config)
+bool Cooperator::SubmitSync(Fn&& fn, SpawnConfiguration const& config,
+                             StorageAllocator const* storage)
 {
     if (m_shutdown.load(std::memory_order_relaxed))
     {
@@ -372,8 +416,9 @@ bool Cooperator::SubmitSync(Fn&& fn, SpawnConfiguration const& config)
     std::binary_semaphore done(0);
     bool completionOk = false;
 
-    using DecayFn = std::decay_t<Fn>;
-    auto* entry = new TypedSubmission<DecayFn>(std::forward<Fn>(fn), config);
+    auto* entry = detail::MakeSubmission(std::forward<Fn>(fn), config, storage);
+    if (!entry)
+        return false;
     entry->m_completion = &done;
     entry->m_completionOk = &completionOk;
     if (!PushSubmission(entry))

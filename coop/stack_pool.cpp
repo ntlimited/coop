@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sys/mman.h>
@@ -14,6 +15,15 @@ namespace coop
 
 namespace
 {
+
+template<typename T>
+void FreeArray(StorageAllocator const* storage, T* ptr, size_t count)
+{
+    if (storage)
+        storage->Deallocate(ptr, count * sizeof(T), alignof(T));
+    else
+        std::free(ptr);
+}
 
 size_t SystemPageSize()
 {
@@ -52,7 +62,10 @@ StackPool::StackPool(StackPoolConfiguration const& config)
         else
         {
             uint32_t const ringSize = RoundUpPowerOfTwoU32(cap);
-            auto** dynamicSlots = static_cast<void**>(std::calloc(ringSize, sizeof(void*)));
+            // Only occupied slots are read. On refusal retain the smaller inline ring.
+            auto** dynamicSlots = static_cast<void**>(config.storage
+                ? config.storage->Allocate(ringSize * sizeof(void*), alignof(void*))
+                : std::calloc(ringSize, sizeof(void*)));
             if (dynamicSlots)
             {
                 bucket.slots = dynamicSlots;
@@ -75,15 +88,14 @@ StackPool::~StackPool()
 
     for (uint32_t i = 0; i < m_slabCount; i++)
     {
-        COOP_ASAN_UNPOISON(m_slabs[i].base, SLAB_SIZE);
-        munmap(m_slabs[i].base, SLAB_SIZE);
+        FreeSlab(m_slabs[i].base);
     }
     m_slabCount = 0;
     m_liveSlabSegments = 0;
 
     if (m_slabs != m_inlineSlabs)
     {
-        std::free(m_slabs);
+        FreeArray(m_config.storage, m_slabs, m_slabCapacity);
         m_slabs = m_inlineSlabs;
     }
 
@@ -91,7 +103,7 @@ StackPool::~StackPool()
     {
         if (m_buckets[i].slots != m_buckets[i].inlineSlots)
         {
-            std::free(m_buckets[i].slots);
+            FreeArray(m_config.storage, m_buckets[i].slots, m_buckets[i].mask + 1);
             m_buckets[i].slots = m_buckets[i].inlineSlots;
         }
     }
@@ -280,7 +292,9 @@ bool StackPool::EnsureSlabSlot()
     }
 
     uint32_t const nextCap = m_slabCapacity * 2;
-    auto* next = static_cast<Slab*>(std::malloc(nextCap * sizeof(Slab)));
+    auto* next = static_cast<Slab*>(m_config.storage
+        ? m_config.storage->Allocate(nextCap * sizeof(Slab), alignof(Slab))
+        : std::malloc(nextCap * sizeof(Slab)));
     if (!next)
     {
         return false;
@@ -289,7 +303,7 @@ bool StackPool::EnsureSlabSlot()
     std::memcpy(next, m_slabs, m_slabCount * sizeof(Slab));
     if (m_slabs != m_inlineSlabs)
     {
-        std::free(m_slabs);
+        FreeArray(m_config.storage, m_slabs, m_slabCapacity);
     }
     m_slabs = next;
     m_slabCapacity = nextCap;
@@ -298,6 +312,9 @@ bool StackPool::EnsureSlabSlot()
 
 uint8_t* StackPool::MapHugeSlab()
 {
+    if (m_config.storage)
+        return static_cast<uint8_t*>(m_config.storage->Allocate(SLAB_SIZE, SLAB_SIZE));
+
     // Over-allocate 4 MiB and trim prefix/suffix so the retained 2 MiB arena starts on an
     // exact 2 MiB boundary regardless of ASLR. MADV_HUGEPAGE then allows the kernel to back
     // the entire arena with a single PMD hugepage when THP is enabled, while remaining purely
@@ -331,20 +348,18 @@ uint8_t* StackPool::MapHugeSlab()
     return base;
 }
 
+void StackPool::FreeSlab(void* base)
+{
+    COOP_ASAN_UNPOISON(base, SLAB_SIZE);
+    if (m_config.storage)
+        m_config.storage->Deallocate(base, SLAB_SIZE, SLAB_SIZE);
+    else
+        munmap(base, SLAB_SIZE);
+}
+
 void* StackPool::AllocateFromSlab(int bucketIdx, size_t stackSize)
 {
     auto& bucket = m_buckets[bucketIdx];
-
-    // Bound slab-carved segments per bucket to twice its retention cap (covering both cached
-    // and active steady-state working sets). Unbounded concurrency bursts spill to heap
-    // allocation so burst memory frees back immediately on context exit without pinning
-    // sparsely populated 2 MiB arenas.
-    //
-    uint32_t const slabLimit = bucket.cap * 2;
-    if (bucket.liveSlabSegments >= slabLimit)
-    {
-        return nullptr;
-    }
 
     size_t const usable = (sizeof(Context) + stackSize + alignof(Context) - 1)
                         & ~(alignof(Context) - 1);
@@ -403,7 +418,7 @@ bool StackPool::FreeToSlab(void* ptr, int bucketIdx)
 
             if (m_slabs[i].liveCount == 0)
             {
-                munmap(m_slabs[i].base, SLAB_SIZE);
+                FreeSlab(m_slabs[i].base);
                 for (uint32_t j = i + 1; j < m_slabCount; j++)
                 {
                     m_slabs[j - 1] = m_slabs[j];
@@ -431,9 +446,10 @@ void* StackPool::AllocateGuarded(size_t stackSize)
     size_t const usableAligned = (usable + pageSize - 1) & ~(pageSize - 1);
     size_t const total = pageSize + usableAligned + pageSize;
 
-    void* base = mmap(nullptr, total, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (base == MAP_FAILED)
+    void* base = m_config.storage
+        ? m_config.storage->Allocate(total, pageSize)
+        : mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m_config.storage ? !base : base == MAP_FAILED)
     {
         return nullptr;
     }
@@ -441,7 +457,7 @@ void* StackPool::AllocateGuarded(size_t stackSize)
     if (mprotect(base, pageSize, PROT_NONE) != 0 ||
         mprotect(static_cast<uint8_t*>(base) + pageSize + usableAligned, pageSize, PROT_NONE) != 0)
     {
-        munmap(base, total);
+        FreeGuarded(static_cast<uint8_t*>(base) + pageSize, stackSize);
         return nullptr;
     }
 
@@ -456,7 +472,19 @@ void StackPool::FreeGuarded(void* ptr, size_t stackSize)
     size_t const total = pageSize + usableAligned + pageSize;
 
     void* base = static_cast<uint8_t*>(ptr) - pageSize;
-    munmap(base, total);
+    if (!m_config.storage)
+    {
+        munmap(base, total);
+        return;
+    }
+
+    // Return the entire allocation writable, including after partial guard setup.
+    if (mprotect(base, total, PROT_READ | PROT_WRITE) != 0)
+    {
+        std::fputs("cannot restore guarded stack storage for deallocation\n", stderr);
+        std::abort();
+    }
+    m_config.storage->Deallocate(base, total, pageSize);
 }
 
 void* StackPool::RawAllocate(int bucketIdx, size_t stackSize)
@@ -474,12 +502,16 @@ void* StackPool::RawAllocate(int bucketIdx, size_t stackSize)
         return AllocateGuarded(stackSize);
     }
 
-    if (m_config.useHugepageSlabs && bucketIdx >= 0 && stackSize <= MAX_SLAB_STACK_SIZE)
+    // Bound slab carving to twice the retention cap. Bursts beyond the cap use
+    // individual segments. A failed slab or metadata charge must respect the owner's
+    // refusal, even if a smaller individual allocation might succeed.
+    //
+    if (m_config.useHugepageSlabs && bucketIdx >= 0 && stackSize <= MAX_SLAB_STACK_SIZE &&
+        m_buckets[bucketIdx].liveSlabSegments < m_buckets[bucketIdx].cap * 2)
     {
-        if (void* slabPtr = AllocateFromSlab(bucketIdx, stackSize))
-        {
+        void* slabPtr = AllocateFromSlab(bucketIdx, stackSize);
+        if (slabPtr || m_config.storage)
             return slabPtr;
-        }
     }
 
 #if COOP_HAVE_ASAN || COOP_HAVE_TSAN
@@ -492,6 +524,9 @@ void* StackPool::RawAllocate(int bucketIdx, size_t stackSize)
         return nullptr;
     }
 #endif
+
+    if (m_config.storage)
+        return m_config.storage->Allocate(sizeof(Context) + stackSize, alignof(Context));
 
     void* storage = nullptr;
     int const err = posix_memalign(&storage, alignof(Context), sizeof(Context) + stackSize);
@@ -521,7 +556,10 @@ void StackPool::RawFree(void* ptr, int bucketIdx, size_t stackSize)
         return;
     }
 
-    free(ptr);
+    if (m_config.storage)
+        m_config.storage->Deallocate(ptr, sizeof(Context) + stackSize, alignof(Context));
+    else
+        free(ptr);
 }
 
 } // end namespace coop

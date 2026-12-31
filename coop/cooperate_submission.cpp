@@ -30,7 +30,7 @@ CooperateSubmission::CooperateSubmission(Body body, void* state, Completion comp
 
 CooperateSubmission::~CooperateSubmission()
 {
-    if (!IsRetired())
+    if (GetStatus() != Status::Idle && !RetirementComplete())
     {
         std::fputs("caller-owned submission destroyed before retirement\n", stderr);
         std::abort();
@@ -39,16 +39,31 @@ CooperateSubmission::~CooperateSubmission()
 
 bool Cooperator::Cooperate(CooperateSubmission& submission)
 {
+    return submission.Submit(*this, nullptr);
+}
+
+bool CooperateSubmission::SubmitDetached(Cooperator& target, Retirement retire)
+{
+    assert(retire);
+    return Submit(target, retire);
+}
+
+bool CooperateSubmission::Submit(Cooperator& target, Retirement retire)
+{
     {
-        std::lock_guard<std::mutex> lock(submission.m_lock);
-        if (submission.GetStatus() != CooperateSubmission::Status::Idle)
+        std::lock_guard<std::mutex> lock(m_lock);
+        if (GetStatus() != Status::Idle)
+        {
+            assert(!retire && !m_onRetire && "cannot resubmit a detached slot");
             return false;
-        submission.m_target = this;
-        submission.m_status.store(CooperateSubmission::Status::Queued, std::memory_order_release);
+        }
+        m_target = &target;
+        m_onRetire = retire;
+        m_status.store(Status::Queued, std::memory_order_release);
     }
-    if (!PushSubmission(&submission))
+    if (!target.PushSubmission(this))
     {
-        submission.Finish(CooperateSubmission::Status::Refused);
+        Finish(Status::Refused);
         return false;
     }
     return true;
@@ -57,6 +72,7 @@ bool Cooperator::Cooperate(CooperateSubmission& submission)
 void CooperateSubmission::Cancel()
 {
     std::lock_guard<std::mutex> lock(m_lock);
+    assert(!m_onRetire && "cannot cancel a detached slot");
     auto const status = GetStatus();
     if (status != Status::Idle && status != Status::Queued && status != Status::Running)
         return;
@@ -150,6 +166,7 @@ void CooperateSubmission::Finish(Status result)
 void CooperateSubmission::Release()
 {
     Completion completion;
+    Retirement retire;
     void* state;
     Status result;
     {
@@ -160,12 +177,15 @@ void CooperateSubmission::Release()
         result = m_result;
         m_status.store(result, std::memory_order_release);
         completion = m_onComplete;
+        retire = m_onRetire;
         state = m_state;
     }
     if (completion)
         completion(state, result);
     // Last access: another cooperator may retire this object as soon as Arrive publishes.
     m_done.Arrive();
+    if (retire)
+        retire(state, result);
 }
 
 CooperateSubmission::Status CooperateSubmission::Wait(Context* ctx)
@@ -174,6 +194,7 @@ CooperateSubmission::Status CooperateSubmission::Wait(Context* ctx)
         std::lock_guard<std::mutex> lock(m_lock);
         if (GetStatus() == Status::Idle)
             return Status::Idle;
+        assert(!m_onRetire && "a detached submission has no waiter");
         if (m_waiting.exchange(true, std::memory_order_acq_rel))
         {
             std::fputs("caller-owned submission permits one cooperative waiter\n", stderr);
@@ -190,8 +211,15 @@ CooperateSubmission::Status CooperateSubmission::Wait(Context* ctx)
 
 bool CooperateSubmission::IsRetired() const
 {
-    return GetStatus() == Status::Idle ||
-        (m_done.IsReady() && !m_waiting.load(std::memory_order_acquire));
+    if (GetStatus() == Status::Idle)
+        return true;
+    assert(!m_onRetire && "cannot poll a detached slot");
+    return RetirementComplete();
+}
+
+bool CooperateSubmission::RetirementComplete() const
+{
+    return m_done.IsReady() && !m_waiting.load(std::memory_order_acquire);
 }
 
 CooperateSubmission::Status CooperateSubmission::CancelAndWait(Context* ctx)

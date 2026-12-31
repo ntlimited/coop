@@ -148,6 +148,7 @@ Both are available as free functions (prefer these) or as `Cooperator` methods.
 ### Submit (`coop/cooperator.h`)
 Cross-thread API for queuing work onto a cooperator from external threads. Uses eventfd for
 wake notification by default and an intrusive linked list (unbounded, no capacity limit).
+The scheduler drains submissions on every iteration, after polling and between resume batches.
 `CooperatorConfiguration::tieredWake` opts into an experimental store/monitor/MSG_RING
 notification protocol; it retains the same queue and admission rules and is disabled by
 default. See `docs/tiered_wake_01.md` for the protocol, resource budgets and limitations.
@@ -157,7 +158,7 @@ to notify.
 ```cpp
 // Fire-and-forget with lambda (heap-allocated, freed after execution)
 cooperator.Submit([&](Context* ctx) { ... });
-cooperator.Submit(config, [&](Context* ctx) { ... });
+cooperator.Submit([&](Context* ctx) { ... }, config);
 
 // Blocking: caller blocks until the spawned context completes
 cooperator.SubmitSync([&](Context* ctx) { ... });
@@ -187,12 +188,34 @@ the target until retirement; destroying an unlaunched target retires its queue. 
 not borrow caller storage. A slot is not reusable: repeated submission returns false unchanged.
 Idle Wait returns Idle; concurrent waiters and destruction before retirement terminate in all builds.
 
-`Submit` returns false if the cooperator is shutting down. `SubmitSync` returns false without
-blocking on shutdown, and also reports false when its body throws. Accepted callable storage is
-destroyed before that completion is published. Attached child subtrees are cancelled and joined
-before callable destruction on both success and failure. Submissions are drained on every scheduler
-iteration (after each Poll and resume batch), giving tighter pickup guarantees than the previous
-semaphore-based system.
+A pool can instead transfer an idle slot with `slot.SubmitDetached(target, retire)`.
+The nonblocking `noexcept` retirement callback receives the same state and status after
+completion and the last latch access. It can destroy the enclosing record or reconstruct
+the slot immediately. Transfer is exclusive, including when admission fails synchronously.
+Do not wait, cancel, poll or touch the transferred slot. Keep the target alive through
+submission return and retirement. Detached here describes ownership of the slot. Attached
+children still join normally.
+
+The callable overloads accept a borrowed `StorageAllocator` for the node and captures.
+For example, a consumer that accounts all memory can use a bounded pool per caller.
+```cpp
+target.Submit(std::move(task), config, &pool);
+target.SubmitSync(std::move(syncTask), config, &pool);
+target.Cooperate(std::move(remoteTask), &handle, config, &pool);
+```
+The allocator must support concurrent producers and cross-thread release. Keep it alive
+until all storage is returned. A spawn handle alone cannot establish this. Allocation
+refusal (including default nothrow new) or closed admission returns false. Construction
+of the user's callable may itself throw. Remote asynchronous success means queued.
+A later spawn failure destroys the callable and reports false to a supplied handle.
+`SubmitSync` also returns false on spawn or body failure. Both success and failure join
+attached children and destroy the callable before the synchronous reply.
+An external `Context::Handle::Kill()` relies on the shutdown sweep if the target is shutting
+down. Otherwise, a failed synchronous kill submission diagnoses the lost kill and aborts.
+
+Configure `CooperatorConfiguration::stackPool.storage` separately to account target stacks
+and pool metadata. Stacks can remain cached across requests. The submission allocator
+does not cover allocations inside the user's code or cooperator initialization.
 
 ### Launchable (`coop/launchable.h`)
 OOP alternative to lambda spawning. Subclass, implement `virtual void Launch() final`. Instance is
